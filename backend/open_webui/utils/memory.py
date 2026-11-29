@@ -36,7 +36,10 @@ def clean_memory_path(path: str | None) -> str | None:
 
 
 def memory_vector_text(content: str, path: str | None = None) -> str:
-    path = clean_memory_path(path)
+    # Fork: the scope marker says who may read a memory, not what it is about, so it is not embedded.
+    from open_webui.utils.memory_system.scope import split_memory_path
+
+    path = split_memory_path(clean_memory_path(path))[2]
     return f'{path}\n{content}' if path else content
 
 
@@ -393,6 +396,12 @@ async def recall_memories(request, messages: list[dict], user, model: dict | Non
     if target is None:
         return ''
 
+    # Fork: the personal context layer renders scoped, layered memory context instead.
+    from open_webui.utils.memory_system.context import build_personal_context, personal_context_enabled
+
+    if await personal_context_enabled():
+        return await build_personal_context(request, messages, user, model, sent=sent, event_emitter=event_emitter)
+
     query_config = await Config.get_many('memories.query_message_limit', 'memories.query_char_limit')
     query = build_memory_query(
         messages,
@@ -539,6 +548,13 @@ async def review_memory_after_turn(
         'user.permissions',
     )
     if not config.get('memories.enable') or not config.get('memories.background_review.enable'):
+        return
+
+    # Fork: the stock review reads and rewrites memories without regard to scope. With the personal
+    # context layer on, memories are written by the bio tool and the post-chat extractor instead.
+    from open_webui.utils.memory_system.context import personal_context_enabled
+
+    if await personal_context_enabled():
         return
 
     try:

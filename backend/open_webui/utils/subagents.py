@@ -44,6 +44,7 @@ When done, end with a clear summary:
 
 MUTATING_MEMORY_TOOLS = {
     'add_memory',
+    'bio',
     'delete_memory',
     'replace_memory_content',
     'update_memory',

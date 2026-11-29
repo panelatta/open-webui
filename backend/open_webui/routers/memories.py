@@ -134,7 +134,7 @@ class MemoryOperationModel(BaseModel):
 
 class UpdateMemoriesForm(BaseModel):
     operations: list[MemoryOperationModel]
-    source: Literal['tool', 'background_review'] | None = None
+    source: Literal['tool', 'background_review', 'bio', 'post_chat_extractor', 'dreaming'] | None = None
 
 
 class SearchMemoriesForm(BaseModel):

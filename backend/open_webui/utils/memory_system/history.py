@@ -1,0 +1,604 @@
+"""Past conversations as a memory source: recent content and on-demand search.
+
+Everything here reads ``chat`` and ``chat_message`` only. Search is purely lexical, so it
+never calls an embedding model; the caller supplies the keywords.
+
+Conversations are partitioned by scope: a conversation held with a model that has a
+private memory scope belongs to that scope, every other conversation is global.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from open_webui.utils.memory_system.scope import GLOBAL_SCOPE, model_scope, normalize_scope
+
+log = logging.getLogger(__name__)
+
+_DETAILS_RE = re.compile(r'<details\b[^>]*>.*?</details>', re.S | re.I)
+_MEMORY_CONTEXT_RE = re.compile(r'<memory_context>.*?</memory_context>', re.S)
+_WS_RE = re.compile(r'\s+')
+_TERM_RE = re.compile(r'[a-z0-9][a-z0-9._+#-]+|[㐀-鿿぀-ヿ]+')
+_CJK_RE = re.compile(r'[㐀-鿿぀-ヿ]')
+
+MAX_KEYWORDS = 16
+SNIPPET_CHARS = 320
+REPLY_CHARS = 300
+CORPUS_TTL_SECONDS = 120
+
+# user_id -> (loaded_at, messages, chats)
+_corpus_cache: dict[str, tuple[float, list, dict]] = {}
+
+
+# ---------------------------------------------------------------------------
+# Text and time helpers
+# ---------------------------------------------------------------------------
+
+
+def message_text(content) -> str:
+    """Plain text of a stored message content (a string or a list of blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get('type') in {'text', 'input_text', 'output_text'}:
+                parts.append(str(item.get('text') or ''))
+        return '\n'.join(part for part in parts if part)
+    return ''
+
+
+def clean_text(text: str, *, assistant: bool = False) -> str:
+    text = _MEMORY_CONTEXT_RE.sub('', text or '')
+    if assistant:
+        # Reasoning and tool output are folded into <details> blocks; they are not the reply.
+        text = _DETAILS_RE.sub('', text)
+    return _WS_RE.sub(' ', text).strip()
+
+
+def clip(text: str, limit: int) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip() + '…'
+
+
+def to_seconds(value) -> int:
+    """Timestamps are stored in seconds; tolerate milliseconds and nanoseconds."""
+    try:
+        ts = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if ts > 10**16:
+        return ts // 10**9
+    if ts > 10**11:
+        return ts // 10**3
+    return ts
+
+
+def user_timezone(user) -> ZoneInfo | timezone:
+    name = getattr(user, 'timezone', None) if not isinstance(user, dict) else user.get('timezone')
+    if name:
+        try:
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    return timezone.utc
+
+
+def format_ts(ts, tz, fmt: str = '%Y-%m-%d') -> str:
+    seconds = to_seconds(ts)
+    if not seconds:
+        return ''
+    return datetime.fromtimestamp(seconds, tz).strftime(fmt)
+
+
+def parse_date(value: str | None, tz, *, end_of_day: bool = False) -> int | None:
+    value = (value or '').strip()
+    if not value:
+        return None
+    try:
+        day = datetime.strptime(value[:10], '%Y-%m-%d').replace(tzinfo=tz)
+    except ValueError:
+        return None
+    return int(day.timestamp()) + (86399 if end_of_day else 0)
+
+
+# ---------------------------------------------------------------------------
+# Scope of a conversation
+# ---------------------------------------------------------------------------
+
+
+async def private_model_scopes(request) -> dict[str, str]:
+    """model id -> private scope, for every model configured with one (active or not)."""
+    scopes: dict[str, str] = {}
+    try:
+        models = getattr(request.app.state, 'MODELS', None) or {}
+        for model_id, model in models.items():
+            scope = model_scope(model)
+            if scope != GLOBAL_SCOPE:
+                scopes[model_id] = scope
+    except Exception as e:
+        log.debug('Could not read loaded models for memory scopes: %s', e)
+
+    try:
+        from open_webui.models.models import Models
+
+        for row in await Models.get_all_models():
+            meta = row.meta.model_dump() if hasattr(row.meta, 'model_dump') else (row.meta or {})
+            config = meta.get('memory_system') if isinstance(meta, dict) else None
+            scope = normalize_scope((config or {}).get('scope')) if isinstance(config, dict) else GLOBAL_SCOPE
+            if scope != GLOBAL_SCOPE:
+                scopes[row.id] = scope
+    except Exception as e:
+        log.debug('Could not read stored models for memory scopes: %s', e)
+
+    return scopes
+
+
+async def private_chat_scopes(user_id: str, model_scopes: dict[str, str]) -> dict[str, str]:
+    """chat id -> private scope, for chats that include a reply from a scoped model."""
+    if not model_scopes:
+        return {}
+
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.chat_messages import ChatMessage
+    from sqlalchemy import select
+
+    async with get_async_db_context() as db:
+        result = await db.execute(
+            select(ChatMessage.chat_id, ChatMessage.model_id)
+            .where(ChatMessage.user_id == user_id, ChatMessage.model_id.in_(list(model_scopes)))
+            .distinct()
+        )
+        rows = result.all()
+
+    scopes: dict[str, str] = {}
+    for chat_id, model_id in rows:
+        scopes.setdefault(chat_id, model_scopes[model_id])
+    return scopes
+
+
+def chat_in_scope(chat_id: str, scope: str, chat_scopes: dict[str, str]) -> bool:
+    return chat_scopes.get(chat_id, GLOBAL_SCOPE) == scope
+
+
+# ---------------------------------------------------------------------------
+# Recent conversation content
+# ---------------------------------------------------------------------------
+
+
+async def recent_conversations(
+    user_id: str,
+    *,
+    scope: str,
+    chat_scopes: dict[str, str],
+    exclude_chat_id: str | None = None,
+    max_chats: int = 30,
+    days: int = 14,
+    now: float | None = None,
+) -> list[dict]:
+    """Most recently active conversations in this scope with the user's own messages."""
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.chat_messages import ChatMessage
+    from open_webui.models.chats import Chat
+    from sqlalchemy import select
+
+    cutoff = int((now or time.time()) - days * 86400)
+    async with get_async_db_context() as db:
+        result = await db.execute(
+            select(Chat.id, Chat.title, Chat.updated_at, Chat.meta)
+            .where(Chat.user_id == user_id, Chat.archived == False, Chat.updated_at >= cutoff)  # noqa: E712
+            .order_by(Chat.updated_at.desc())
+            .limit(max_chats * 4 + 20)
+        )
+        chats = []
+        for chat_id, title, updated_at, meta in result.all():
+            if chat_id == exclude_chat_id or not chat_in_scope(chat_id, scope, chat_scopes):
+                continue
+            if isinstance(meta, dict) and meta.get('internal'):
+                continue
+            chats.append({'id': chat_id, 'title': title or '', 'timestamp': to_seconds(updated_at), 'messages': []})
+            if len(chats) >= max_chats:
+                break
+
+        if not chats:
+            return []
+
+        by_id = {chat['id']: chat for chat in chats}
+        result = await db.execute(
+            select(ChatMessage.chat_id, ChatMessage.content, ChatMessage.created_at)
+            .where(ChatMessage.chat_id.in_(list(by_id)), ChatMessage.role == 'user')
+            .order_by(ChatMessage.created_at)
+        )
+        for chat_id, content, created_at in result.all():
+            text = clean_text(message_text(content))
+            if not text:
+                continue
+            chat = by_id[chat_id]
+            if chat['messages'] and chat['messages'][-1] == text:
+                continue
+            chat['messages'].append(text)
+            chat['timestamp'] = max(chat['timestamp'], to_seconds(created_at))
+
+    conversations = [chat for chat in chats if chat['messages']]
+    conversations.sort(key=lambda chat: chat['timestamp'], reverse=True)
+    return conversations
+
+
+def render_recent_conversations(
+    conversations: list[dict],
+    tz,
+    *,
+    char_limit: int = 6000,
+    message_chars: int = 280,
+    max_messages: int = 5,
+) -> list[str]:
+    """One line per conversation: ``- 2026-11-29T21:03 title:||||message||||message``."""
+    lines: list[str] = []
+    used = 0
+    for chat in conversations:
+        messages = chat['messages']
+        if len(messages) > max_messages:
+            # Keep how the conversation opened and where it ended up.
+            messages = [messages[0], *messages[-(max_messages - 1) :]]
+        body = '||||'.join(clip(message, message_chars) for message in messages)
+        line = f'- {format_ts(chat["timestamp"], tz, "%Y-%m-%dT%H:%M")} {clip(chat["title"], 80)}:||||{body}'
+        if lines and used + len(line) + 1 > char_limit:
+            break
+        lines.append(clip(line, char_limit))
+        used += len(line) + 1
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Search over past conversations
+# ---------------------------------------------------------------------------
+
+
+def fallback_terms(query: str) -> list[str]:
+    """Search terms from free text, for callers that supplied no keywords."""
+    terms: list[str] = []
+    for token in _TERM_RE.findall((query or '').lower()):
+        if _CJK_RE.match(token):
+            if len(token) <= 4:
+                candidates = [token]
+            else:
+                candidates = [token[idx : idx + 2] for idx in range(len(token) - 1)]
+        else:
+            candidates = [token]
+        for candidate in candidates:
+            if len(candidate) >= 2 and candidate not in terms:
+                terms.append(candidate)
+    return terms[: MAX_KEYWORDS * 2]
+
+
+def normalize_keywords(keywords, query: str = '') -> list[str]:
+    terms: list[str] = []
+    if isinstance(keywords, str):
+        keywords = re.split(r'[,，、;；\n]+', keywords)
+    for keyword in keywords or []:
+        term = _WS_RE.sub(' ', str(keyword or '')).strip().lower()
+        if len(term) >= 2 and term not in terms:
+            terms.append(term)
+    if not terms:
+        terms = fallback_terms(query)
+    return terms[:MAX_KEYWORDS] if keywords else terms
+
+
+def _snippet(text: str, lowered: str, terms: list[str]) -> str:
+    if len(text) <= SNIPPET_CHARS:
+        return text
+    position = min((lowered.find(term) for term in terms if term in lowered), default=0)
+    start = max(0, position - SNIPPET_CHARS // 3)
+    end = min(len(text), start + SNIPPET_CHARS)
+    start = max(0, end - SNIPPET_CHARS)
+    return ('…' if start else '') + text[start:end].strip() + ('…' if end < len(text) else '')
+
+
+def rank_conversations(
+    messages: list[tuple],
+    chats: dict[str, dict],
+    keywords: list[str],
+    *,
+    count: int = 8,
+    start_ts: int | None = None,
+    end_ts: int | None = None,
+    now: float | None = None,
+    snippets_per_chat: int = 3,
+) -> list[dict]:
+    """Rank conversations by keyword evidence in the user's own messages and in titles.
+
+    ``messages`` are ``(message_id, chat_id, created_at, text, lowered_text)`` tuples.
+    A keyword counts more the fewer conversations contain it, so supplying several
+    alternative spellings or translations of the same idea is cheap.
+    """
+    if not keywords:
+        return []
+
+    now = now or time.time()
+    chat_terms: dict[str, dict[str, int]] = {}
+    chat_hits: dict[str, list[tuple[int, set[str]]]] = {}
+    chats_seen: set[str] = set()
+
+    for index, (_, chat_id, created_at, _, lowered) in enumerate(messages):
+        if chat_id not in chats:
+            continue
+        if start_ts is not None and created_at < start_ts:
+            continue
+        if end_ts is not None and created_at > end_ts:
+            continue
+        chats_seen.add(chat_id)
+        matched = {term for term in keywords if term in lowered}
+        if not matched:
+            continue
+        counts = chat_terms.setdefault(chat_id, {})
+        for term in matched:
+            counts[term] = counts.get(term, 0) + lowered.count(term)
+        chat_hits.setdefault(chat_id, []).append((index, matched))
+
+    title_terms: dict[str, set[str]] = {}
+    for chat_id in chats_seen:
+        title = (chats[chat_id].get('title') or '').lower()
+        matched = {term for term in keywords if term in title}
+        if matched:
+            title_terms[chat_id] = matched
+
+    total = max(1, len(chats_seen))
+    frequency: dict[str, int] = {}
+    for chat_id in chats_seen:
+        for term in set(chat_terms.get(chat_id, {})) | title_terms.get(chat_id, set()):
+            frequency[term] = frequency.get(term, 0) + 1
+    weight = {term: math.log(1 + total / (1 + frequency.get(term, 0))) for term in keywords}
+
+    ranked = []
+    for chat_id in set(chat_terms) | set(title_terms):
+        counts = chat_terms.get(chat_id, {})
+        matched = set(counts) | title_terms.get(chat_id, set())
+        score = sum(weight[term] * (1 + math.log(1 + tf)) for term, tf in counts.items())
+        score += sum(0.6 * weight[term] for term in title_terms.get(chat_id, set()))
+        score *= 1 + 0.5 * len(matched) / len(keywords)
+        latest = max(
+            (messages[index][2] for index, _ in chat_hits.get(chat_id, [])),
+            default=chats[chat_id].get('updated_at') or 0,
+        )
+        age_days = max(0.0, (now - latest) / 86400)
+        score += 0.05 * math.exp(-age_days / 180)
+        ranked.append((score, latest, chat_id, matched))
+
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    results = []
+    for score, latest, chat_id, matched in ranked[: max(1, min(count or 8, 20))]:
+        hits = sorted(
+            chat_hits.get(chat_id, []),
+            key=lambda hit: (sum(weight[term] for term in hit[1]), messages[hit[0]][2]),
+            reverse=True,
+        )[:snippets_per_chat]
+        hits.sort(key=lambda hit: messages[hit[0]][2])
+        snippets = []
+        for index, terms in hits:
+            message_id, _, created_at, text, lowered = messages[index]
+            ordered = sorted(terms, key=lambda term: weight[term], reverse=True)
+            snippets.append(
+                {'message_id': message_id, 'timestamp': created_at, 'text': _snippet(text, lowered, ordered)}
+            )
+        results.append(
+            {
+                'chat_id': chat_id,
+                'title': chats[chat_id].get('title') or '',
+                'timestamp': latest,
+                'score': round(score, 3),
+                'matched_keywords': sorted(matched, key=keywords.index),
+                'snippets': snippets,
+            }
+        )
+    return results
+
+
+async def load_corpus(user_id: str) -> tuple[list[tuple], dict[str, dict]]:
+    """All of the user's own messages and chat titles, cached briefly.
+
+    A full pass over the user's messages is cheap (tens of thousands of short rows) and keeps
+    the search independent of the database engine and of any index.
+    """
+    cached = _corpus_cache.get(user_id)
+    if cached and time.time() - cached[0] < CORPUS_TTL_SECONDS:
+        return cached[1], cached[2]
+
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.chat_messages import ChatMessage
+    from open_webui.models.chats import Chat
+    from sqlalchemy import select
+
+    async with get_async_db_context() as db:
+        result = await db.execute(select(Chat.id, Chat.title, Chat.updated_at, Chat.meta).where(Chat.user_id == user_id))
+        chats = {
+            chat_id: {'title': title or '', 'updated_at': to_seconds(updated_at)}
+            for chat_id, title, updated_at, meta in result.all()
+            if not (isinstance(meta, dict) and meta.get('internal'))
+        }
+        result = await db.execute(
+            select(ChatMessage.id, ChatMessage.chat_id, ChatMessage.created_at, ChatMessage.content)
+            .where(ChatMessage.user_id == user_id, ChatMessage.role == 'user')
+            .order_by(ChatMessage.created_at)
+        )
+        messages = []
+        for message_id, chat_id, created_at, content in result.all():
+            text = clean_text(message_text(content))
+            if text and chat_id in chats:
+                messages.append((message_id, chat_id, to_seconds(created_at), text, text.lower()))
+
+    _corpus_cache.clear()
+    _corpus_cache[user_id] = (time.time(), messages, chats)
+    return messages, chats
+
+
+async def _attach_replies(results: list[dict]) -> None:
+    """Add the opening of the assistant's reply to each matched user message."""
+    message_ids = [snippet['message_id'] for result in results for snippet in result['snippets']]
+    if not message_ids:
+        return
+
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.chat_messages import ChatMessage
+    from sqlalchemy import select
+
+    replies: dict[str, str] = {}
+    async with get_async_db_context() as db:
+        result = await db.execute(
+            select(ChatMessage.parent_id, ChatMessage.content)
+            .where(ChatMessage.parent_id.in_(message_ids), ChatMessage.role == 'assistant')
+            .order_by(ChatMessage.created_at.desc())
+        )
+        for parent_id, content in result.all():
+            text = clean_text(message_text(content), assistant=True)
+            if text:
+                replies[parent_id] = clip(text, REPLY_CHARS)
+
+    for result in results:
+        for snippet in result['snippets']:
+            if snippet['message_id'] in replies:
+                snippet['reply'] = replies[snippet['message_id']]
+
+
+async def search_conversations(
+    user_id: str,
+    *,
+    scope: str,
+    chat_scopes: dict[str, str],
+    keywords: list[str],
+    exclude_chat_id: str | None = None,
+    start_ts: int | None = None,
+    end_ts: int | None = None,
+    count: int = 8,
+) -> tuple[list[dict], int]:
+    """Return ``(results, number_of_conversations_searched)``."""
+    messages, chats = await load_corpus(user_id)
+    visible = {
+        chat_id: chat
+        for chat_id, chat in chats.items()
+        if chat_id != exclude_chat_id and chat_in_scope(chat_id, scope, chat_scopes)
+    }
+    results = rank_conversations(messages, visible, keywords, count=count, start_ts=start_ts, end_ts=end_ts)
+    await _attach_replies(results)
+    return results, len(visible)
+
+
+async def read_conversation(
+    user_id: str,
+    chat_id: str,
+    *,
+    scope: str,
+    chat_scopes: dict[str, str],
+    focus: str = '',
+    max_chars: int = 9000,
+    user_chars: int = 1200,
+    assistant_chars: int = 2000,
+) -> dict | None:
+    """The current branch of one past conversation, trimmed to a budget.
+
+    Returns None when the conversation does not exist, is not the user's, or is outside
+    the caller's scope.
+    """
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.chat_messages import ChatMessage
+    from open_webui.models.chats import Chat
+    from sqlalchemy import select
+
+    async with get_async_db_context() as db:
+        result = await db.execute(
+            select(Chat.id, Chat.title, Chat.created_at, Chat.updated_at, Chat.current_message_id).where(
+                Chat.id == chat_id, Chat.user_id == user_id
+            )
+        )
+        chat = result.first()
+        if not chat or not chat_in_scope(chat_id, scope, chat_scopes):
+            return None
+
+        result = await db.execute(
+            select(
+                ChatMessage.id, ChatMessage.parent_id, ChatMessage.role, ChatMessage.content, ChatMessage.created_at
+            )
+            .where(ChatMessage.chat_id == chat_id, ChatMessage.role.in_(['user', 'assistant']))
+            .order_by(ChatMessage.created_at)
+        )
+        rows = result.all()
+
+    by_id = {row[0]: row for row in rows}
+    branch = []
+    current = chat[4]
+    seen = set()
+    while current and current in by_id and current not in seen:
+        seen.add(current)
+        branch.append(by_id[current])
+        current = by_id[current][1]
+    branch.reverse()
+    if not branch:
+        branch = rows
+
+    items = []
+    for _, _, role, content, created_at in branch:
+        text = clean_text(message_text(content), assistant=role == 'assistant')
+        if not text:
+            continue
+        items.append(
+            {
+                'role': role,
+                'timestamp': to_seconds(created_at),
+                'text': clip(text, assistant_chars if role == 'assistant' else user_chars),
+            }
+        )
+
+    total = len(items)
+    kept = _fit_messages(items, focus, max_chars)
+    return {
+        'chat_id': chat[0],
+        'title': chat[1] or '',
+        'created_at': to_seconds(chat[2]),
+        'updated_at': to_seconds(chat[3]),
+        'messages': kept,
+        'total_messages': total,
+        'omitted_messages': total - len(kept),
+    }
+
+
+def _fit_messages(items: list[dict], focus: str, max_chars: int) -> list[dict]:
+    if sum(len(item['text']) for item in items) <= max_chars:
+        return items
+
+    terms = normalize_keywords(None, focus) if focus else []
+    whole = focus.strip().lower()
+    anchor = None
+    if whole:
+        for index, item in enumerate(items):
+            lowered = item['text'].lower()
+            if whole in lowered or (terms and sum(term in lowered for term in terms) * 2 >= len(terms)):
+                anchor = index
+                break
+
+    if anchor is None:
+        # No focus: keep how it started and, mostly, how it ended.
+        order = [0, *range(len(items) - 1, 0, -1)]
+    else:
+        order = [anchor]
+        for step in range(1, len(items)):
+            for index in (anchor + step, anchor - step):
+                if 0 <= index < len(items):
+                    order.append(index)
+
+    chosen: set[int] = set()
+    used = 0
+    for index in order:
+        size = len(items[index]['text'])
+        if chosen and used + size > max_chars:
+            if anchor is None:
+                break
+            continue
+        chosen.add(index)
+        used += size
+    return [item for index, item in enumerate(items) if index in chosen]

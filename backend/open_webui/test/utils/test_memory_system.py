@@ -1,0 +1,509 @@
+import asyncio
+import json
+from datetime import timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from open_webui.utils.memory_system import context, dream, history, scope, tools
+
+DAY = 86400
+NOW = 1_800_000_000
+
+
+def _memory(memory_id, content, *, path=None, memory_type='user', created_at=NOW, meta=None):
+    return SimpleNamespace(
+        id=memory_id,
+        content=content,
+        path=path,
+        type=memory_type,
+        meta=meta,
+        created_at=created_at,
+        updated_at=created_at,
+    )
+
+
+def _model(**memory_system):
+    return {'id': 'm', 'info': {'meta': {'memory_system': memory_system} if memory_system else {}}}
+
+
+PASTOR = _model(scope='pastor', extractor={'enabled': True})
+PLAIN = _model()
+
+
+# --- scope ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    'path, expected',
+    [
+        (None, ('global', False, '')),
+        ('', ('global', False, '')),
+        ('work/tools', ('global', False, 'work/tools')),
+        ('profile/工作', ('global', True, '工作')),
+        ('profile', ('global', True, '')),
+        ('@pastor', ('pastor', False, '')),
+        ('@Pastor/family', ('pastor', False, 'family')),
+        ('@pastor/profile/信仰', ('pastor', True, '信仰')),
+        ('@', ('_invalid', False, '')),
+        ('@bad name/x', ('_invalid', False, 'x')),
+        ('pastor/notes', ('global', False, 'pastor/notes')),
+    ],
+)
+def test_split_memory_path(path, expected):
+    assert scope.split_memory_path(path) == expected
+
+
+def test_malformed_scope_marker_is_never_global_and_never_a_model_scope():
+    assert scope.memory_scope(_memory('x', 'c', path='@bad name')) not in scope.visible_scopes('global')
+    assert scope.normalize_scope('_invalid') == 'global'
+
+
+@pytest.mark.parametrize(
+    'value, expected',
+    [('pastor', 'pastor'), ('@Pastor ', 'pastor'), ('', 'global'), (None, 'global'), ('global', 'global'), ('a b', 'global')],
+)
+def test_normalize_scope(value, expected):
+    assert scope.normalize_scope(value) == expected
+
+
+def test_model_configuration():
+    assert scope.model_scope(PASTOR) == 'pastor'
+    assert scope.model_scope(PLAIN) == 'global'
+    assert scope.model_scope(None) == 'global'
+    assert scope.model_extractor_config(PASTOR) == {'enabled': True}
+    assert scope.model_extractor_config(_model(extractor=True)) == {}
+    assert scope.model_extractor_config(_model(extractor={'enabled': False})) is None
+    assert scope.model_extractor_config(PLAIN) is None
+    assert scope.model_layer_enabled(_model(layers={'recent': False}), 'recent') is False
+    assert scope.model_layer_enabled(PLAIN, 'recent') is True
+    assert scope.scope_root_path('global') is None
+    assert scope.scope_root_path('pastor') == '@pastor'
+    assert scope.profile_path('global', '工作') == 'profile/工作'
+    assert scope.profile_path('pastor', '信仰') == '@pastor/profile/信仰'
+
+
+# --- selection and rendering ---------------------------------------------------------------
+
+MEMORIES = [
+    _memory('g2', 'User prefers concise answers.', created_at=NOW),
+    _memory('g1', '[2024-10-14]. User works on databases.', created_at=NOW - 400 * DAY),
+    _memory('p1', 'User leads a small group.', path='@pastor', created_at=NOW - DAY),
+    _memory('pc', 'User prays in the morning.', path='@pastor', memory_type='context'),
+    _memory('gc', 'User uses a Mac.', memory_type='context'),
+    _memory('other', 'User plays chess.', path='@coach'),
+    _memory('prof-b', '后端工程师', path='profile/02-工作', memory_type='context'),
+    _memory('prof-a', '住在新加坡', path='profile/01-基本情况', memory_type='context'),
+    _memory('pprof', '每周参加聚会', path='@pastor/profile/信仰', memory_type='context'),
+]
+
+
+def test_saved_memories_are_scoped_and_oldest_first():
+    assert [m.id for m in context.select_saved_memories(MEMORIES, 'global')] == ['g1', 'g2']
+    assert [m.id for m in context.select_saved_memories(MEMORIES, 'pastor')] == ['g1', 'p1', 'g2']
+
+
+def test_context_memories_are_scoped():
+    assert set(context.select_context_memories(MEMORIES, 'global')) == {'gc'}
+    assert set(context.select_context_memories(MEMORIES, 'pastor')) == {'gc', 'pc'}
+
+
+def test_profile_sections_follow_scope_and_order():
+    assert [m.id for m in context.select_profile_sections(MEMORIES, 'global')] == ['prof-a', 'prof-b']
+    assert [m.id for m in context.select_profile_sections(MEMORIES, 'pastor')] == ['pprof']
+    assert [m.id for m in context.select_profile_sections(MEMORIES, 'pastor', include_global=True)] == [
+        'prof-a',
+        'prof-b',
+        'pprof',
+    ]
+    rendered = context.render_profile(context.select_profile_sections(MEMORIES, 'global'), 1000)
+    assert rendered == '[基本情况]\n住在新加坡\n\n[工作]\n后端工程师'
+
+
+def test_saved_memory_line_dates_without_doubling_an_existing_date():
+    assert context.saved_memory_line(MEMORIES[1], timezone.utc) == '- [2024-10-14]. User works on databases.'
+    assert context.saved_memory_line(MEMORIES[0], timezone.utc) == '- [2027-01-15] User prefers concise answers.'
+    assert context.saved_memory_line(MEMORIES[2], timezone.utc).endswith('User leads a small group.')
+    assert '@pastor' not in context.saved_memory_line(MEMORIES[2], timezone.utc)
+
+
+def test_keep_newest_lines_drops_the_oldest_first():
+    lines = ['- a' * 10, '- b' * 10, '- c' * 10]
+    assert context.keep_newest_lines(lines, 70) == lines[1:]
+    assert context.keep_newest_lines(lines, 10) == [lines[2][:10]]
+    assert context.keep_newest_lines(lines, 1000) == lines
+
+
+def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conversations=(), config=None):
+    values = dict(context.DEFAULTS)
+    values['memories.user_char_limit'] = 20000
+    values.update(config or {})
+    calls = SimpleNamespace(
+        query=AsyncMock(return_value=SimpleNamespace(ids=[list(recalled)])),
+        recent=AsyncMock(return_value=list(conversations)),
+    )
+
+    async def get_many(*keys):
+        return {key: values.get(key) for key in keys}
+
+    monkeypatch.setattr(context.Config, 'get_many', get_many)
+    monkeypatch.setattr(context.Memories, 'get_memories_by_user_id', AsyncMock(return_value=list(memories)))
+    monkeypatch.setattr(context, 'private_model_scopes', AsyncMock(return_value={}))
+    monkeypatch.setattr(context, 'private_chat_scopes', AsyncMock(return_value={}))
+    monkeypatch.setattr(context, 'recent_conversations', calls.recent)
+    import open_webui.routers.memories as memories_router
+
+    monkeypatch.setattr(memories_router, 'query_memory', calls.query)
+
+    request = SimpleNamespace(state=SimpleNamespace(metadata={'chat_id': 'current'}))
+    user = SimpleNamespace(id='u1', timezone='UTC', role='admin')
+    text = asyncio.run(
+        context.build_personal_context(request, [{'role': 'user', 'content': 'hello'}], user, model, sent=sent)
+    )
+    return text, calls
+
+
+RECENT = [{'id': 'c1', 'title': '备份方案', 'timestamp': NOW, 'messages': ['怎么备份数据库', '用挂载卷']}]
+
+
+def test_full_context_for_a_global_model(monkeypatch):
+    text, calls = _build(monkeypatch, PLAIN, recalled=['pc', 'gc', 'g1'], conversations=RECENT)
+
+    assert text.startswith('<memory_context>\n') and text.endswith('\n</memory_context>')
+    saved, profile, relevant, recent = (
+        text.index(context.SAVED_HEADING),
+        text.index(context.PROFILE_HEADING),
+        text.index(context.RELEVANT_HEADING),
+        text.index(context.RECENT_HEADING),
+    )
+    assert saved < profile < relevant < recent
+    assert '- [2027-01-15] User prefers concise answers.' in text
+    assert '[工作]\n后端工程师' in text
+    assert '- User uses a Mac.' in text
+    assert '- 2027-01-15T08:00 备份方案:||||怎么备份数据库||||用挂载卷' in text
+    for private in ('small group', 'prays in the morning', 'chess', '每周参加聚会'):
+        assert private not in text
+    assert calls.recent.await_args.kwargs['scope'] == 'global'
+    assert calls.recent.await_args.kwargs['exclude_chat_id'] == 'current'
+
+
+def test_full_context_for_a_scoped_model(monkeypatch):
+    text, calls = _build(monkeypatch, PASTOR, recalled=['pc', 'other', 'gc'], conversations=RECENT)
+
+    assert 'User leads a small group.' in text and 'User prefers concise answers.' in text
+    assert '- User prays in the morning.' in text and '- User uses a Mac.' in text
+    assert '[信仰]\n每周参加聚会' in text
+    assert '后端工程师' not in text and 'chess' not in text
+    assert calls.recent.await_args.kwargs['scope'] == 'pastor'
+
+
+def test_layers_can_be_switched_off_per_model(monkeypatch):
+    model = _model(layers={'recent': False, 'profile': False, 'relevant': False})
+    text, calls = _build(monkeypatch, model, recalled=['gc'], conversations=RECENT)
+
+    assert context.SAVED_HEADING in text
+    for heading in (context.PROFILE_HEADING, context.RELEVANT_HEADING, context.RECENT_HEADING):
+        assert heading not in text
+    calls.query.assert_not_awaited()
+    calls.recent.assert_not_awaited()
+
+
+def test_no_vector_query_without_context_memories_in_scope(monkeypatch):
+    memories = [memory for memory in MEMORIES if memory.id != 'gc']
+    _, calls = _build(monkeypatch, PLAIN, memories=memories)
+
+    calls.query.assert_not_awaited()
+
+
+def test_later_turns_only_carry_lines_not_sent_before(monkeypatch):
+    first, _ = _build(monkeypatch, PLAIN, recalled=['gc'], conversations=RECENT)
+
+    again, calls = _build(monkeypatch, PLAIN, sent=f'{first}\n', recalled=['gc'], conversations=RECENT)
+    assert again == ''
+    calls.recent.assert_not_awaited()
+
+    grown = [*MEMORIES, _memory('g3', 'User moved to Tokyo.', created_at=NOW + DAY)]
+    delta, _ = _build(monkeypatch, PLAIN, sent=f'{first}\n', memories=grown, recalled=['gc'], conversations=RECENT)
+    assert '- [2027-01-16] User moved to Tokyo.' in delta
+    assert 'concise answers' not in delta
+    assert context.PROFILE_HEADING not in delta and context.RECENT_HEADING not in delta
+
+
+def test_empty_context_is_an_empty_string(monkeypatch):
+    text, _ = _build(monkeypatch, PLAIN, memories=[])
+    assert text == ''
+
+
+# --- recent conversations -------------------------------------------------------------------
+
+
+def test_render_recent_conversations_trims_messages_and_respects_the_budget():
+    conversations = [
+        {'id': 'a', 'title': 'T1', 'timestamp': NOW, 'messages': [f'm{i}' for i in range(8)]},
+        {'id': 'b', 'title': 'T2', 'timestamp': NOW - DAY, 'messages': ['x' * 500]},
+        {'id': 'c', 'title': 'T3', 'timestamp': NOW - 2 * DAY, 'messages': ['y' * 500]},
+    ]
+    lines = history.render_recent_conversations(conversations, timezone.utc, char_limit=250, message_chars=100)
+
+    assert lines[0] == '- 2027-01-15T08:00 T1:||||m0||||m4||||m5||||m6||||m7'
+    assert lines[1].endswith('…') and len(lines[1]) < 140
+    assert len(lines) == 2
+
+
+def test_text_helpers():
+    assert history.message_text([{'type': 'text', 'text': 'a'}, {'type': 'image_url'}, {'type': 'text', 'text': 'b'}]) == 'a\nb'
+    assert history.clean_text('x <memory_context>secret</memory_context>  y') == 'x y'
+    assert history.clean_text('<details type="reasoning">think</details> answer', assistant=True) == 'answer'
+    assert history.to_seconds(NOW * 1000) == NOW and history.to_seconds(NOW * 10**9) == NOW
+    assert history.parse_date('2027-01-15', timezone.utc) == NOW - 8 * 3600
+    assert history.parse_date('bad', timezone.utc) is None
+
+
+# --- search ---------------------------------------------------------------------------------
+
+
+def _corpus():
+    rows = [
+        ('m1', 'c1', NOW - 200 * DAY, 'MacBook 的电池续航突然变差，一小时掉 30%'),
+        ('m2', 'c1', NOW - 200 * DAY + 60, '重置 SMC 之后还是这样'),
+        ('m3', 'c2', NOW - 5 * DAY, '帮我写一个数据库备份脚本'),
+        ('m4', 'c3', NOW - 2 * DAY, '今天吃什么'),
+        ('m5', 'c4', NOW - 300 * DAY, '续航这个词是什么意思'),
+        ('m6', 'c5', NOW - DAY, 'private battery talk'),
+    ]
+    messages = [(mid, cid, ts, text, text.lower()) for mid, cid, ts, text in rows]
+    chats = {
+        'c1': {'title': '电池问题排查', 'updated_at': NOW - 200 * DAY},
+        'c2': {'title': '备份脚本', 'updated_at': NOW - 5 * DAY},
+        'c3': {'title': '晚饭', 'updated_at': NOW - 2 * DAY},
+        'c4': {'title': '词语解释', 'updated_at': NOW - 300 * DAY},
+    }
+    return messages, chats
+
+
+def test_rank_conversations_prefers_more_and_rarer_keyword_evidence():
+    messages, chats = _corpus()
+    results = history.rank_conversations(messages, chats, ['续航', '电池', 'macbook', 'battery'], now=NOW)
+
+    assert [result['chat_id'] for result in results] == ['c1', 'c4']
+    top = results[0]
+    assert top['matched_keywords'] == ['续航', '电池', 'macbook']
+    assert top['snippets'][0]['text'].startswith('MacBook 的电池续航')
+    assert top['snippets'][0]['message_id'] == 'm1'
+
+
+def test_rank_conversations_matches_titles_and_honours_dates_and_scope():
+    messages, chats = _corpus()
+
+    assert [r['chat_id'] for r in history.rank_conversations(messages, chats, ['排查'], now=NOW)] == ['c1']
+    assert history.rank_conversations(messages, chats, ['battery'], now=NOW) == []
+    recent_only = history.rank_conversations(messages, chats, ['续航', '备份'], start_ts=NOW - 30 * DAY, now=NOW)
+    assert [r['chat_id'] for r in recent_only] == ['c2']
+    assert history.rank_conversations(messages, chats, [], now=NOW) == []
+
+
+def test_keywords_are_normalised_with_a_fallback_from_the_query():
+    assert history.normalize_keywords([' MacBook ', '续航', 'a', 'macbook']) == ['macbook', '续航']
+    assert history.normalize_keywords('续航, battery；电池') == ['续航', 'battery', '电池']
+    assert history.normalize_keywords(None, '电池续航变差 MacBook') == ['电池', '池续', '续航', '航变', '变差', 'macbook']
+
+
+def test_long_snippets_are_centred_on_the_match():
+    text = 'a' * 500 + ' 续航 ' + 'b' * 500
+    snippet = history._snippet(text, text.lower(), ['续航'])
+    assert '续航' in snippet and snippet.startswith('…') and snippet.endswith('…')
+    assert len(snippet) <= history.SNIPPET_CHARS + 2
+
+
+def test_fit_messages_keeps_the_part_around_the_focus():
+    items = [{'role': 'user', 'timestamp': i, 'text': f'{i}:' + 'x' * 98} for i in range(10)]
+    items[6]['text'] = '6: 这里讨论续航 ' + 'x' * 80
+
+    assert history._fit_messages(items, '', 10_000) == items
+    ends = history._fit_messages(items, '', 300)
+    assert [item['timestamp'] for item in ends] == [0, 8, 9]
+    focused = history._fit_messages(items, '续航', 300)
+    assert [item['timestamp'] for item in focused] == [5, 6, 7]
+
+
+def test_chat_in_scope_partitions_conversations():
+    chat_scopes = {'p': 'pastor'}
+    assert history.chat_in_scope('p', 'pastor', chat_scopes)
+    assert not history.chat_in_scope('p', 'global', chat_scopes)
+    assert history.chat_in_scope('g', 'global', chat_scopes)
+    assert not history.chat_in_scope('g', 'pastor', chat_scopes)
+
+
+# --- tools ----------------------------------------------------------------------------------
+
+
+def test_find_saved_memory():
+    memories = [
+        _memory('a', '[2024-10-14]. User works on databases.'),
+        _memory('b', '用户计划 2027 年 3 月搬到东京'),
+        _memory('c', '用户计划 2027 年 5 月去大阪旅行'),
+    ]
+    assert tools.find_saved_memory('User works on databases', memories)[0].id == 'a'
+    assert tools.find_saved_memory('- [2024-10-14] User works on databases.', memories)[0].id == 'a'
+    assert tools.find_saved_memory('搬到东京', memories)[0].id == 'b'
+    match, candidates = tools.find_saved_memory('用户计划 2027 年', memories)
+    assert match is None and len(candidates) == 2
+    match, candidates = tools.find_saved_memory('completely unrelated text', memories)
+    assert match is None
+    assert tools.find_saved_memory('', memories) == (None, [])
+
+
+def _bio(monkeypatch, *, model=PLAIN, limit=20000, memories=None, **kwargs):
+    update = AsyncMock(return_value=[])
+    import open_webui.routers.memories as memories_router
+
+    monkeypatch.setattr(memories_router, 'update_memories', update)
+    monkeypatch.setattr(tools.Config, 'get', AsyncMock(return_value=limit))
+    monkeypatch.setattr(
+        tools.Memories,
+        'get_memories_by_user_id',
+        AsyncMock(return_value=list(MEMORIES if memories is None else memories)),
+    )
+    request = SimpleNamespace(state=SimpleNamespace(metadata={'model': model}))
+    user = {'id': 'u1', 'name': 'U', 'email': 'u@example.com', 'role': 'admin', 'last_active_at': 0, 'updated_at': 0, 'created_at': 0}
+    result = asyncio.run(tools.bio(__request__=request, __user__=user, **kwargs))
+    operations = [op.model_dump() for call in update.await_args_list for op in call.args[1].operations]
+    sources = [call.args[1].source for call in update.await_args_list]
+    return result, operations, sources
+
+
+def test_bio_saves_a_global_memory(monkeypatch):
+    result, operations, sources = _bio(monkeypatch, content='User moved to Tokyo.')
+
+    assert result.startswith(tools.BIO_SUCCESS)
+    assert sources == ['bio']
+    assert [(op['action'], op['type'], op['path'], op['content']) for op in operations] == [
+        ('add', 'user', None, 'User moved to Tokyo.')
+    ]
+
+
+def test_bio_writes_into_the_model_scope(monkeypatch):
+    _, operations, _ = _bio(monkeypatch, model=_model(scope='pastor'), content='User fasts on Fridays.')
+    assert operations[0]['path'] == '@pastor'
+
+
+def test_bio_replaces_a_memory_in_one_call(monkeypatch):
+    _, operations, _ = _bio(monkeypatch, content='User prefers detailed answers.', forget='User prefers concise answers')
+
+    assert [(op['action'], op.get('id')) for op in operations] == [('remove', 'g2'), ('add', None)]
+
+
+def test_bio_cannot_forget_outside_its_scope_or_guess(monkeypatch):
+    result, operations, _ = _bio(monkeypatch, forget='User leads a small group.')
+    assert 'error' in json.loads(result) and operations == []
+
+    result, operations, _ = _bio(monkeypatch, model=_model(scope='pastor'), forget='User prefers concise answers.')
+    assert 'error' in json.loads(result) and operations == []
+
+
+def test_bio_skips_duplicates_and_refuses_when_full(monkeypatch):
+    result, operations, _ = _bio(monkeypatch, content='user prefers concise answers')
+    assert result.startswith(tools.BIO_SUCCESS) and operations == []
+
+    result, operations, _ = _bio(monkeypatch, limit=250, content='x' * 240)
+    assert 'full' in json.loads(result)['error'] and operations == []
+
+    result, operations, _ = _bio(monkeypatch)
+    assert 'error' in json.loads(result) and operations == []
+
+
+def _tool_names(monkeypatch, model, *, enabled=True, history_search=True, chats_enabled=True):
+    monkeypatch.setattr(tools, 'personal_context_enabled', AsyncMock(return_value=enabled))
+    monkeypatch.setattr(tools.Config, 'get', AsyncMock(return_value=history_search))
+    result = asyncio.run(tools.personal_context_tools(model, chats_enabled=chats_enabled))
+    return None if result is None else [func.__name__ for func in result]
+
+
+def test_tool_selection(monkeypatch):
+    assert _tool_names(monkeypatch, PLAIN, enabled=False) is None
+    assert _tool_names(monkeypatch, PLAIN) == ['bio', 'personal_context_search', 'personal_context_open']
+    assert _tool_names(monkeypatch, PLAIN, chats_enabled=False) == ['bio']
+    assert _tool_names(monkeypatch, PLAIN, history_search=False) == ['bio']
+    assert _tool_names(monkeypatch, PASTOR, chats_enabled=False) == ['search_memories']
+    assert _tool_names(monkeypatch, _model(scope='pastor'), chats_enabled=False) == ['bio', 'search_memories']
+    assert _tool_names(monkeypatch, _model(layers={'bio': False, 'history_search': False})) == []
+
+
+def test_scoped_search_memories_never_returns_other_scopes(monkeypatch):
+    monkeypatch.setattr(tools.Memories, 'get_memories_by_user_id', AsyncMock(return_value=list(MEMORIES)))
+    user = {'id': 'u1', 'name': 'U', 'email': 'u@example.com', 'role': 'admin', 'last_active_at': 0, 'updated_at': 0, 'created_at': 0}
+
+    def search(model, query):
+        request = SimpleNamespace(state=SimpleNamespace(metadata={'model': model}))
+        return json.loads(asyncio.run(tools.search_memories(query=query, count=50, __request__=request, __user__=user)))
+
+    everything = [row['content'] for row in search(PASTOR, '')]
+    assert 'User prays in the morning.' in everything and 'User uses a Mac.' in everything
+    assert all('chess' not in content and '聚会' not in content and '工程师' not in content for content in everything)
+    assert [row['content'] for row in search(PASTOR, 'prays morning')][0] == 'User prays in the morning.'
+    assert search(PASTOR, 'nonexistentword') == []
+    assert all('small group' not in row['content'] for row in search(PLAIN, ''))
+
+
+# --- dreaming -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    'path', [None, 'work/tools', 'profile/01-工作', '@pastor', '@Pastor/family', '@pastor/profile/信仰', '@', '@bad name/x']
+)
+def test_dream_script_uses_the_same_scope_rules(path):
+    assert dream.split_memory_path(path) == scope.split_memory_path(path)
+
+
+def test_dream_profile_paths_sort_in_reading_order_and_render_without_the_prefix():
+    assert dream.profile_path('global', 1, '基本情况') == 'profile/01-基本情况'
+    assert dream.profile_path('pastor', 12, '信仰 / 生活') == '@pastor/profile/12-信仰 生活'
+    assert dream.section_title('@pastor/profile/12-信仰 生活') == '信仰 生活'
+    assert scope.split_memory_path(dream.profile_path('pastor', 3, 'x')) == ('pastor', True, '03-x')
+
+
+def test_dream_consolidation_only_accepts_well_formed_groups():
+    rows = [{'id': f'r{i}', 'content': f'User fact {i}.'} for i in range(1, 6)]
+    groups = dream.validate_consolidation(
+        rows,
+        [
+            {'ids': ['r1', 'r2', 'r1'], 'content': 'User fact 1 and 2.'},
+            {'ids': ['r2', 'r3'], 'content': 'User fact 3, dated 2026-04.'},
+            {'ids': ['r4'], 'content': 'User fact 4.'},
+            {'ids': ['unknown'], 'content': 'Invented.'},
+            {'ids': ['r5'], 'content': '  '},
+            'garbage',
+        ],
+    )
+    assert groups == [
+        {'ids': ['r1', 'r2'], 'content': 'User fact 1 and 2.'},
+        {'ids': ['r3'], 'content': 'User fact 3, dated 2026-04.'},
+    ]
+    assert dream.validate_consolidation(rows, None) == []
+
+
+def test_dream_consolidation_rejects_merges_that_grow_too_long():
+    rows = [{'id': 'a', 'content': 'x' * 50}, {'id': 'b', 'content': 'y' * 60}, {'id': 'c', 'content': 'z' * 500}]
+    too_long = [{'ids': ['a', 'b'], 'content': 'm' * 120}]
+    assert dream.validate_consolidation(rows, too_long, 100) == []
+    assert len(dream.validate_consolidation(rows, too_long, 200)) == 1
+    # A merge may be as long as its longest source, and a single rewrite is never length-checked.
+    assert len(dream.validate_consolidation(rows, [{'ids': ['a', 'c'], 'content': 'm' * 480}], 100)) == 1
+    assert len(dream.validate_consolidation(rows, [{'ids': ['c'], 'content': 'm' * 600}], 100)) == 1
+
+
+def test_dream_text_helpers():
+    assert dream.parse_json_object('noise {"a": 1} tail') == {'a': 1}
+    assert dream.parse_json_object('[1]') is None and dream.parse_json_object('{bad') is None
+    assert len(dream.clip_middle('x' * 1000, 100)) < 130
+    assert dream.clean_text('<details>r</details> a\n b', assistant=True) == 'a b'
+
+
+def test_scope_marker_is_not_part_of_the_embedded_text():
+    from open_webui.utils.memory import memory_vector_text
+
+    assert memory_vector_text('User prays.', '@pastor') == 'User prays.'
+    assert memory_vector_text('User prays.', '@pastor/family') == 'family\nUser prays.'
+    assert memory_vector_text('User codes.', 'work/tools') == 'work/tools\nUser codes.'
+    assert memory_vector_text('User codes.', None) == 'User codes.'

@@ -1,0 +1,991 @@
+#!/usr/bin/env python3
+"""Offline "dreaming" for the personal context layer.
+
+Runs outside the server, on the host or in the container, with the standard library only:
+
+    python3 dream.py plan         --scope global
+    python3 dream.py profile      --scope global [--since-days 30] [--max-chats 200] [--apply]
+    python3 dream.py consolidate  --scope pastor [--apply]
+    python3 dream.py apply        --proposal FILE
+    python3 dream.py rollback     --archive FILE --yes
+
+It reads conversations straight from the SQLite database (read-only), calls a chat model
+through the local Open WebUI API, and writes memories back through the memories API so the
+vector index stays in step. Nothing is written unless ``--apply`` or ``apply`` is used; a
+run otherwise ends in a proposal file for review.
+
+profile       Distils the profile of a scope from its conversations. Each conversation is
+              digested once into dated facts (cached in the state database); the facts are
+              then folded into the profile oldest first, so newer information wins. The
+              result is stored as ``profile/<NN-title>`` memory rows of that scope.
+consolidate   Merges duplicate and overlapping context memories of a scope (for example what
+              the post-chat extractor wrote) and dates what is time-bound. A merged memory
+              keeps the id and creation time of its oldest source.
+
+Every apply first archives the affected memory rows; ``rollback`` restores an archive.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+GLOBAL_SCOPE = 'global'
+PROFILE_SEGMENT = 'profile'
+DEFAULT_DB_PATHS = ('/srv/gpt-playground/openwebui/data/webui.db', '/app/backend/data/webui.db')
+DEFAULT_BASE_URLS = ('http://127.0.0.1:3000', 'http://127.0.0.1:8080')
+DEFAULT_MODEL = 'gpt-5.6-sol'
+DEFAULT_SECTIONS = (
+    '基本情况',
+    '工作与职业',
+    '技术栈与工具',
+    '设备与环境',
+    '进行中的项目与事务',
+    '健康与生活',
+    '家庭与人际',
+    '兴趣与日常',
+    '沟通偏好与对助手的要求',
+    '计划与日程',
+)
+
+_DETAILS_RE = re.compile(r'<details\b[^>]*>.*?</details>', re.S | re.I)
+_MEMORY_CONTEXT_RE = re.compile(r'<memory_context>.*?</memory_context>', re.S)
+_WS_RE = re.compile(r'\s+')
+_SCOPE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
+_ORDER_RE = re.compile(r'^\d+[-_. ]+')
+
+
+def log(message: str) -> None:
+    print(f'[{datetime.now().strftime("%H:%M:%S")}] {message}', file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Scope rules (kept in step with scope.py; this file must stay importable on its own)
+# ---------------------------------------------------------------------------
+
+
+def split_memory_path(path):
+    parts = [part for part in (path or '').split('/') if part.strip()]
+    scope = GLOBAL_SCOPE
+    if parts and parts[0].startswith('@'):
+        name = parts[0][1:].strip().lower()
+        scope = name if _SCOPE_RE.match(name) else '_invalid'
+        parts = parts[1:]
+    is_profile = bool(parts) and parts[0].strip().lower() == PROFILE_SEGMENT
+    return scope, is_profile, '/'.join(parts[1:] if is_profile else parts)
+
+
+def scope_root_path(scope):
+    return None if scope == GLOBAL_SCOPE else f'@{scope}'
+
+
+def profile_path(scope, index, title):
+    title = re.sub(r'[/\s]+', ' ', title or '').strip() or f'section-{index}'
+    parts = [part for part in (scope_root_path(scope), PROFILE_SEGMENT, f'{index:02d}-{title}') if part]
+    return '/'.join(parts)
+
+
+def section_title(path):
+    return _ORDER_RE.sub('', split_memory_path(path)[2])
+
+
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
+
+
+def message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(
+            str(item.get('text') or '')
+            for item in content
+            if isinstance(item, dict) and item.get('type') in {'text', 'input_text', 'output_text'}
+        )
+    return ''
+
+
+def clean_text(text: str, assistant: bool = False) -> str:
+    text = _MEMORY_CONTEXT_RE.sub('', text or '')
+    if assistant:
+        text = _DETAILS_RE.sub('', text)
+    return _WS_RE.sub(' ', text).strip()
+
+
+def clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: max(1, limit - 1)].rstrip() + '…'
+
+
+def clip_middle(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit * 3 // 5
+    return text[:head].rstrip() + '\n…（中间省略）…\n' + text[-(limit - head) :].lstrip()
+
+
+def to_seconds(value) -> int:
+    try:
+        ts = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if ts > 10**16:
+        return ts // 10**9
+    if ts > 10**11:
+        return ts // 10**3
+    return ts
+
+
+def parse_json_object(text: str):
+    if not text:
+        return None
+    start, end = text.find('{'), text.rfind('}')
+    if start == -1 or end <= start:
+        return None
+    try:
+        value = json.loads(text[start : end + 1])
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Open WebUI access
+# ---------------------------------------------------------------------------
+
+
+class Source:
+    """Read-only view of the Open WebUI database."""
+
+    def __init__(self, path: str, user_id: str | None = None):
+        self.path = path
+        self.db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        users = self.db.execute('select id, role, timezone, settings from user').fetchall()
+        if user_id:
+            users = [row for row in users if row['id'] == user_id]
+        elif len(users) > 1:
+            users = [row for row in users if row['role'] == 'admin']
+        if len(users) != 1:
+            raise SystemExit('Could not pick a single user; pass --user-id.')
+        self.user = users[0]
+        self.user_id = self.user['id']
+        self.tz = timezone.utc
+        if ZoneInfo and self.user['timezone']:
+            try:
+                self.tz = ZoneInfo(self.user['timezone'])
+            except Exception:
+                pass
+
+    def date(self, ts, fmt='%Y-%m-%d') -> str:
+        seconds = to_seconds(ts)
+        return datetime.fromtimestamp(seconds, self.tz).strftime(fmt) if seconds else ''
+
+    def api_key(self) -> str | None:
+        row = self.db.execute(
+            'select key from api_key where user_id = ? order by updated_at desc limit 1', (self.user_id,)
+        ).fetchone()
+        return row['key'] if row else None
+
+    def custom_instructions(self) -> str:
+        try:
+            settings = json.loads(self.user['settings'] or '{}')
+        except ValueError:
+            return ''
+        return str(((settings or {}).get('ui') or {}).get('system') or '').strip()
+
+    def private_model_scopes(self) -> dict[str, str]:
+        scopes = {}
+        for row in self.db.execute('select id, meta from model'):
+            try:
+                config = (json.loads(row['meta'] or '{}') or {}).get('memory_system') or {}
+            except ValueError:
+                continue
+            scope = str((config or {}).get('scope') or '').strip().lower().lstrip('@')
+            if scope and scope != GLOBAL_SCOPE and _SCOPE_RE.match(scope):
+                scopes[row['id']] = scope
+        return scopes
+
+    def chat_scopes(self) -> dict[str, str]:
+        model_scopes = self.private_model_scopes()
+        if not model_scopes:
+            return {}
+        marks = ','.join('?' for _ in model_scopes)
+        rows = self.db.execute(
+            f'select distinct chat_id, model_id from chat_message where user_id = ? and model_id in ({marks})',
+            (self.user_id, *model_scopes),
+        )
+        scopes = {}
+        for row in rows:
+            scopes.setdefault(row['chat_id'], model_scopes[row['model_id']])
+        return scopes
+
+    def chats(self, scope: str) -> list[dict]:
+        chat_scopes = self.chat_scopes()
+        chats = []
+        for row in self.db.execute(
+            'select id, title, created_at, updated_at, meta, current_message_id from chat where user_id = ?',
+            (self.user_id,),
+        ):
+            if chat_scopes.get(row['id'], GLOBAL_SCOPE) != scope:
+                continue
+            try:
+                if (json.loads(row['meta'] or '{}') or {}).get('internal'):
+                    continue
+            except ValueError:
+                pass
+            chats.append(
+                {
+                    'id': row['id'],
+                    'title': row['title'] or '',
+                    'created_at': to_seconds(row['created_at']),
+                    'updated_at': to_seconds(row['updated_at']),
+                    'current_message_id': row['current_message_id'],
+                }
+            )
+        return chats
+
+    def transcript(self, chat: dict, *, user_chars=1200, assistant_chars=400, total_chars=6000) -> str:
+        rows = self.db.execute(
+            "select id, parent_id, role, content from chat_message where chat_id = ? and role in ('user','assistant') "
+            'order by created_at',
+            (chat['id'],),
+        ).fetchall()
+        by_id = {row['id']: row for row in rows}
+        branch, current, seen = [], chat.get('current_message_id'), set()
+        while current and current in by_id and current not in seen:
+            seen.add(current)
+            branch.append(by_id[current])
+            current = by_id[current]['parent_id']
+        branch.reverse()
+        lines = []
+        for row in branch or rows:
+            try:
+                content = json.loads(row['content']) if row['content'] else ''
+            except ValueError:
+                content = row['content']
+            assistant = row['role'] == 'assistant'
+            text = clean_text(message_text(content), assistant=assistant)
+            if text:
+                lines.append(f'{row["role"]}: {clip(text, assistant_chars if assistant else user_chars)}')
+        if not any(line.startswith('user:') for line in lines):
+            return ''
+        return clip_middle('\n'.join(lines), total_chars)
+
+    def memories(self) -> list[dict]:
+        rows = self.db.execute(
+            'select id, type, path, content, meta, created_at, updated_at from memory where user_id = ?',
+            (self.user_id,),
+        )
+        return [dict(row) for row in rows]
+
+
+class Api:
+    def __init__(self, base_url: str, api_key: str, timeout: int = 600):
+        self.base_url = base_url.rstrip('/')
+        self.api_key = api_key
+        self.timeout = timeout
+
+    def request(self, method: str, path: str, payload=None):
+        data = json.dumps(payload).encode('utf-8') if payload is not None else None
+        request = urllib.request.Request(
+            f'{self.base_url}{path}',
+            data=data,
+            method=method,
+            headers={'Authorization': f'Bearer {self.api_key}', 'Content-Type': 'application/json'},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = response.read().decode('utf-8', 'replace')
+        except urllib.error.HTTPError as e:
+            detail = re.sub(r'<[^>]+>|\s+', ' ', e.read().decode('utf-8', 'replace'))[:200]
+            raise RuntimeError(f'{method} {path} failed: HTTP {e.code} {detail.strip()}') from None
+        return json.loads(body) if body else None
+
+    def stream_completion(self, payload: dict) -> str:
+        """Run a chat completion as a stream and return the assembled text.
+
+        Streaming keeps bytes flowing, so a long generation is not cut off by an idle timeout
+        on the way (a reverse proxy typically gives up on a silent request after about 100 s).
+        """
+        request = urllib.request.Request(
+            f'{self.base_url}/api/chat/completions',
+            data=json.dumps({**payload, 'stream': True}).encode('utf-8'),
+            method='POST',
+            headers={'Authorization': f'Bearer {self.api_key}', 'Content-Type': 'application/json'},
+        )
+        parts = []
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                for raw in response:
+                    line = raw.decode('utf-8', 'replace').strip()
+                    if not line.startswith('data:'):
+                        continue
+                    data = line[5:].strip()
+                    if data == '[DONE]':
+                        break
+                    try:
+                        event = json.loads(data)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get('error'):
+                        raise RuntimeError(f'upstream error: {str(event["error"])[:200]}')
+                    choices = event.get('choices') or [{}]
+                    delta = choices[0].get('delta') or choices[0].get('message') or {}
+                    if isinstance(delta.get('content'), str):
+                        parts.append(delta['content'])
+        except urllib.error.HTTPError as e:
+            detail = re.sub(r'<[^>]+>|\s+', ' ', e.read().decode('utf-8', 'replace'))[:120]
+            raise RuntimeError(f'HTTP {e.code} {detail.strip()}') from None
+        return ''.join(parts)
+
+    def complete_json(self, model: str, prompt: str, *, reasoning_effort: str | None = None, attempts: int = 3):
+        """Ask the model for a JSON object; retry on transport errors and unparseable output."""
+        payload = {'model': model, 'messages': [{'role': 'user', 'content': prompt}]}
+        if reasoning_effort:
+            payload['reasoning_effort'] = reasoning_effort
+        error = None
+        for attempt in range(attempts):
+            try:
+                parsed = parse_json_object(_DETAILS_RE.sub('', self.stream_completion(payload)))
+                if parsed is not None:
+                    return parsed
+                error = 'the model did not return a JSON object'
+            except Exception as e:  # network, proxy capacity, timeouts
+                error = str(e)
+            log(f'  model call failed ({error}); attempt {attempt + 1} of {attempts}')
+            time.sleep(5 * (attempt + 1))
+        raise RuntimeError(f'model call failed: {error}')
+
+    def update_memories(self, operations: list[dict]) -> list[dict]:
+        if not operations:
+            return []
+        return self.request('POST', '/api/v1/memories/update', {'operations': operations, 'source': 'dreaming'})
+
+
+# ---------------------------------------------------------------------------
+# State: digests, proposals, archives
+# ---------------------------------------------------------------------------
+
+
+class State:
+    def __init__(self, directory: str):
+        self.directory = directory
+        for name in ('proposals', 'archive'):
+            os.makedirs(os.path.join(directory, name), mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        self.db = sqlite3.connect(os.path.join(directory, 'dream.db'))
+        os.chmod(os.path.join(directory, 'dream.db'), 0o600)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute(
+            'create table if not exists digest ('
+            'chat_id text primary key, scope text not null, chat_updated_at integer not null, '
+            'chat_date text, digested_at integer not null, model text, facts text not null, folded_at integer)'
+        )
+        self.db.commit()
+
+    def digests(self, scope: str) -> dict[str, sqlite3.Row]:
+        return {row['chat_id']: row for row in self.db.execute('select * from digest where scope = ?', (scope,))}
+
+    def save_digest(self, chat: dict, scope: str, chat_date: str, model: str, facts: list[dict]) -> None:
+        self.db.execute(
+            'insert or replace into digest (chat_id, scope, chat_updated_at, chat_date, digested_at, model, facts, '
+            'folded_at) values (?, ?, ?, ?, ?, ?, ?, null)',
+            (chat['id'], scope, chat['updated_at'], chat_date, int(time.time()), model, json.dumps(facts, ensure_ascii=False)),
+        )
+        self.db.commit()
+
+    def mark_folded(self, chat_ids: list[str]) -> None:
+        now = int(time.time())
+        self.db.executemany('update digest set folded_at = ? where chat_id = ?', [(now, chat_id) for chat_id in chat_ids])
+        self.db.commit()
+
+    def write(self, kind: str, name: str, payload: dict) -> str:
+        path = os.path.join(self.directory, kind, name)
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.chmod(path, 0o600)
+        return path
+
+    def write_text(self, kind: str, name: str, text: str) -> str:
+        path = os.path.join(self.directory, kind, name)
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.chmod(path, 0o600)
+        return path
+
+
+# ---------------------------------------------------------------------------
+# Prompts
+# ---------------------------------------------------------------------------
+
+DIGEST_PROMPT = """你在为一位用户维护长期记忆。下面是这位用户与 AI 助手的若干段历史对话，每段有 id、日期、标题和内容（内容可能被截断，assistant 的回复只保留了开头）。
+
+请逐段提取“今后的对话里值得知道的、关于这位用户本人的信息”。
+
+规则：
+- 只依据用户自己说的话。assistant 的回复只用来理解上下文，不能当作关于用户的事实。
+- kind 为 stated 表示用户明说，inferred 表示从用户的提问和做法合理推断。
+- 值得提取：身份与背景、工作与项目、技术栈与工具、设备与环境、居住与出行、健康与生活习惯、家庭与人际、兴趣、长期偏好与对助手的要求、正在进行的事、带日期的计划与决定、重要事件及其结果。
+- 不要提取：问答内容本身（某个知识问题的答案）、寒暄、密码密钥等凭证、与用户本人无关的第三方信息、只对那一次对话有用的细节。
+- 每条写成一句能独立读懂的短句，用用户的语言，专有名词保留原文，以“用户”开头。涉及时间的写出具体日期或年月，以该段对话的日期为准。
+- 大多数单纯的知识问答应当返回空数组；只有当它反映出持续的关注或处境时才写一条。
+- 不要编造，不要把推断写成确定的事实。{sensitive_rule}
+
+只输出 JSON，不要解释：
+{{"conversations":[{{"id":"对话 id","facts":[{{"text":"用户……","kind":"stated","category":"工作"}}]}}]}}
+每段对话都必须出现在 conversations 里，没有可提取内容的 facts 为空数组。
+
+对话：
+{conversations}
+"""
+
+PROFILE_PROMPT = """你在维护一份关于用户的长期档案。它会在今后每次对话开始时提供给 AI 助手作为背景，所以要准确、紧凑、不过时。
+
+输入有四部分：
+1. 当前档案（可能为空）。
+2. 用户明确保存的记忆：权威信息，会另行原样提供给助手。档案不得与之矛盾，也不要重复其中已有的内容；只有新事实对它们有补充或更新时，才写入补充或更新的部分。
+3. 用户的自定义指令：已经单独生效，只用来避免重复，不要把其中的要求再写进档案。
+4. 一批新事实，按时间排序，来自 {date_from} 至 {date_to} 的对话。stated 是用户明说的，inferred 是推断的。
+
+请输出更新后的完整档案。
+
+要求：
+- 用用户的语言书写，专有名词保留原文。写成紧凑的“字段：内容”条目，同一字段的多项用“；”分隔，需要时用“- ”列表。不写客套话，不写给助手的指令。
+- 有时效的信息在条目里写明年月或日期，例如“2026-06 起……”“（2025 年中入职）”。
+- 计划写成计划，并注明是截至何时的说法。日期已过（今天是 {today}）而没有后续信息的计划，改写为“曾计划……（结果未知）”，或者删除。
+- 新旧信息冲突时以较新的为准。被取代的旧信息删除；仍有参考价值的可以写成“此前……”。
+- stated 优先于 inferred。inferred 的内容只有反复出现或很有把握时才写入，并且不要写成确定的事实。
+- 不要编造，不要加入输入里没有的信息。
+- 稳定、常用的信息优先，零散的一次性细节不进档案。{sensitive_rule}
+- 全部内容合计不超过 {char_limit} 个字符。超出时先删最旧、最不重要的条目。
+- 使用下列分节标题，没有内容的节省略，确有必要可以增加一节：{sections}
+
+只输出 JSON，不要解释：
+{{"sections":[{{"title":"分节标题","content":"条目……"}}]}}
+
+【当前档案】
+{profile}
+
+【用户明确保存的记忆】
+{saved}
+
+【用户的自定义指令】
+{instructions}
+
+【新事实】
+{facts}
+"""
+
+CONSOLIDATE_PROMPT = """下面是关于同一位用户的一组长期记忆，每条有 id、首次记录日期、最后更新日期和内容。它们是逐次对话后陆续写入的，其中有重复和相互重叠的条目。每一轮对话只会按相关性取出其中几条给助手看，所以每条都应当短小、只讲一件事。
+
+请整理这组记忆：
+- 只合并说的是同一件事的条目：同一个事实、同一个偏好、同一段经历、同一种反应。仅仅主题相近（例如都与工作有关、都与信仰有关）不算重复，不要合并。
+- 合并不是把几条拼接起来。合并后的内容要去掉重复的表述，同时保留各条里所有不同的具体信息，不得丢失事实，不得添加原文没有的内容。
+- 合并后的一条不得超过 {max_chars} 个字符。如果做不到，说明这些条目讲的不是同一件事，就不要合并。
+- 互不重复的条目保持独立，不要把它们列进输出。
+- 相互矛盾时以最后更新日期较新的为准，并把较旧的说法写成“此前……”。
+- 有时效的事实（事件、阶段性的状态、某段时间的处境）在句子里写明年月，依据是该条的日期。长期稳定的事实不必写日期。
+- 保持原有的写法：简洁的第三人称，以 "User ..." 开头，使用原来的语言。
+- 每个 id 最多出现在一个 item 里。
+
+只输出 JSON，不要解释。没有需要合并的条目时 items 为空数组：
+{{"items":[{{"ids":["id1","id2"],"content":"User ..."}}]}}
+
+记忆：
+{memories}
+"""
+
+SENSITIVE_RULE = '\n- 不要写入健康状况、性取向、政治或宗教观点、族裔、犯罪记录等敏感信息。'
+
+
+# ---------------------------------------------------------------------------
+# profile
+# ---------------------------------------------------------------------------
+
+
+def pending_chats(source: Source, state: State, scope: str, since_days: int | None) -> list[dict]:
+    digests = state.digests(scope)
+    cutoff = time.time() - since_days * 86400 if since_days else 0
+    pending = []
+    for chat in source.chats(scope):
+        if chat['updated_at'] < cutoff:
+            continue
+        digest = digests.get(chat['id'])
+        if digest is None or digest['chat_updated_at'] < chat['updated_at']:
+            pending.append(chat)
+    pending.sort(key=lambda chat: chat['updated_at'], reverse=True)
+    return pending
+
+
+def digest_chats(source, api, state, args, chats: list[dict]) -> int:
+    """Digest conversations in batches, newest first. Returns the number of model calls made."""
+    batch, size, calls, done = [], 0, 0, 0
+
+    def flush():
+        nonlocal batch, size, calls, done
+        if not batch:
+            return
+        # Short ids are cheaper and harder for the model to mangle than UUIDs.
+        blocks = '\n\n'.join(
+            f'### 对话 id=c{number} 日期={source.date(chat["created_at"])} 标题={clip(chat["title"], 80)}\n{text}'
+            for number, (chat, text) in enumerate(batch, 1)
+        )
+        prompt = DIGEST_PROMPT.format(
+            conversations=blocks, sensitive_rule=SENSITIVE_RULE if args.no_sensitive else ''
+        )
+        result = api.complete_json(args.model, prompt, reasoning_effort=args.reasoning_effort)
+        calls += 1
+        by_id = {
+            str(item.get('id')): item.get('facts') or []
+            for item in result.get('conversations') or []
+            if isinstance(item, dict)
+        }
+        for number, (chat, _) in enumerate(batch, 1):
+            facts = [
+                {
+                    'text': clip(clean_text(str(fact.get('text') or '')), 400),
+                    'kind': 'inferred' if fact.get('kind') == 'inferred' else 'stated',
+                    'category': clip(str(fact.get('category') or ''), 20),
+                }
+                for fact in by_id.get(f'c{number}', [])
+                if isinstance(fact, dict) and str(fact.get('text') or '').strip()
+            ]
+            state.save_digest(chat, args.scope, source.date(chat['created_at']), args.model, facts)
+        done += len(batch)
+        log(f'  digested {done}/{len(chats)} conversations ({calls} model calls)')
+        batch, size = [], 0
+
+    for chat in chats:
+        if args.max_calls and calls >= args.max_calls:
+            # Budget spent: what is still queued stays pending for the next run.
+            batch = []
+            break
+        text = source.transcript(chat)
+        if not text:
+            state.save_digest(chat, args.scope, source.date(chat['created_at']), args.model, [])
+            done += 1
+            continue
+        if batch and (len(batch) >= args.batch_chats or size + len(text) > args.batch_chars):
+            flush()
+            if args.max_calls and calls >= args.max_calls:
+                batch = []
+                break
+        batch.append((chat, text))
+        size += len(text)
+    flush()
+    return calls
+
+
+def profile_rows(source: Source, scope: str) -> list[dict]:
+    rows = [row for row in source.memories() if split_memory_path(row['path'])[:2] == (scope, True)]
+    return sorted(rows, key=lambda row: row['path'] or '')
+
+
+def render_sections(sections: list[dict]) -> str:
+    return '\n\n'.join(f'[{section["title"]}]\n{section["content"]}' for section in sections) or '（空）'
+
+
+def fold_profile(source, api, args, sections: list[dict], facts: list[dict]) -> list[dict]:
+    """Fold dated facts into the profile, oldest first, one chunk per model call."""
+    saved = [
+        f'- [{source.date(row["created_at"])}] {row["content"]}'
+        for row in sorted(source.memories(), key=lambda row: row['created_at'] or 0)
+        if row['type'] == 'user' and split_memory_path(row['path'])[:2] == (args.scope, False)
+    ]
+    instructions = clip(source.custom_instructions(), 3000) or '（无）'
+    chunks, chunk, size = [], [], 0
+    for fact in facts:
+        line = f'- [{fact["date"]}] ({fact["kind"]}) {fact["text"]}'
+        if chunk and size + len(line) > args.fold_chars:
+            chunks.append(chunk)
+            chunk, size = [], 0
+        chunk.append((fact['date'], line))
+        size += len(line) + 1
+    if chunk:
+        chunks.append(chunk)
+
+    for index, chunk in enumerate(chunks, 1):
+        prompt = PROFILE_PROMPT.format(
+            date_from=chunk[0][0],
+            date_to=chunk[-1][0],
+            today=source.date(time.time()),
+            char_limit=args.profile_chars,
+            sections='、'.join(DEFAULT_SECTIONS),
+            sensitive_rule=SENSITIVE_RULE if args.no_sensitive else '',
+            profile=render_sections(sections),
+            saved='\n'.join(saved) or '（无）',
+            instructions=instructions,
+            facts='\n'.join(line for _, line in chunk),
+        )
+        result = api.complete_json(args.model, prompt, reasoning_effort=args.reasoning_effort)
+        updated = [
+            {'title': clip(clean_text(str(item.get('title') or '')), 40), 'content': str(item.get('content') or '').strip()}
+            for item in result.get('sections') or []
+            if isinstance(item, dict) and str(item.get('content') or '').strip()
+        ]
+        if not updated:
+            raise RuntimeError('the model returned an empty profile; keeping the previous one')
+        sections = updated
+        log(f'  folded chunk {index}/{len(chunks)} -> {sum(len(s["content"]) for s in sections)} characters')
+    return sections
+
+
+def command_plan(source, state, args) -> None:
+    chats = source.chats(args.scope)
+    pending = pending_chats(source, state, args.scope, args.since_days)
+    digests = state.digests(args.scope)
+    unfolded = [row for row in digests.values() if row['folded_at'] is None and json.loads(row['facts'])]
+    chars = sum(len(source.transcript(chat)) for chat in pending[: args.max_chats or len(pending)])
+    selected = min(len(pending), args.max_chats or len(pending))
+    print(
+        json.dumps(
+            {
+                'scope': args.scope,
+                'conversations_in_scope': len(chats),
+                'already_digested': len(digests),
+                'pending_digest': len(pending),
+                'selected_for_this_run': selected,
+                'selected_transcript_chars': chars,
+                'estimated_digest_calls': -(-chars // args.batch_chars) if chars else 0,
+                'digests_waiting_to_be_folded': len(unfolded),
+                'profile_sections_now': len(profile_rows(source, args.scope)),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+def command_profile(source, api, state, args) -> None:
+    pending = pending_chats(source, state, args.scope, args.since_days)
+    if args.max_chats:
+        pending = pending[: args.max_chats]
+    log(f'{len(pending)} conversations to digest in scope {args.scope}')
+    if pending:
+        digest_chats(source, api, state, args, pending)
+
+    facts, chat_ids = [], []
+    for row in state.digests(args.scope).values():
+        if row['folded_at'] is not None:
+            continue
+        chat_ids.append(row['chat_id'])
+        for fact in json.loads(row['facts']):
+            facts.append({**fact, 'date': row['chat_date'] or ''})
+    facts.sort(key=lambda fact: fact['date'])
+
+    current = [{'title': section_title(row['path']), 'content': row['content']} for row in profile_rows(source, args.scope)]
+    if not facts:
+        log('no new facts; the profile is unchanged')
+        return
+
+    log(f'folding {len(facts)} facts from {len(chat_ids)} conversations into the profile')
+    sections = fold_profile(source, api, args, current, facts)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    proposal = {
+        'kind': 'profile',
+        'scope': args.scope,
+        'created_at': int(time.time()),
+        'model': args.model,
+        'facts': len(facts),
+        'chat_ids': chat_ids,
+        'sections': sections,
+    }
+    path = state.write('proposals', f'profile-{args.scope}-{stamp}.json', proposal)
+    state.write_text('proposals', f'profile-{args.scope}-{stamp}.md', render_sections(sections) + '\n')
+    log(f'proposal written: {path} ({len(sections)} sections, {sum(len(s["content"]) for s in sections)} characters)')
+    if args.apply:
+        apply_proposal(source, api, state, proposal)
+    else:
+        log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
+
+
+def apply_profile(source, api, state, proposal) -> None:
+    scope = proposal['scope']
+    existing = profile_rows(source, scope)
+    archive(state, 'profile', scope, existing)
+    operations = [{'action': 'remove', 'id': row['id']} for row in existing]
+    for index, section in enumerate(proposal['sections'], 1):
+        operations.append(
+            {
+                'action': 'add',
+                'type': 'context',
+                'path': profile_path(scope, index, section['title']),
+                'content': section['content'],
+            }
+        )
+    api.update_memories(operations)
+    state.mark_folded(proposal.get('chat_ids') or [])
+    log(f'profile applied: {len(proposal["sections"])} sections written, {len(existing)} previous sections replaced')
+
+
+# ---------------------------------------------------------------------------
+# consolidate
+# ---------------------------------------------------------------------------
+
+
+def scope_context_rows(source: Source, scope: str) -> list[dict]:
+    rows = [
+        row
+        for row in source.memories()
+        if row['type'] != 'user' and split_memory_path(row['path'])[:2] == (scope, False)
+    ]
+    return sorted(rows, key=lambda row: (row['created_at'] or 0, row['id']))
+
+
+def validate_consolidation(rows: list[dict], items: list, max_chars: int | None = None) -> list[dict]:
+    """Keep only well-formed groups: known ids, each used once, non-empty content.
+
+    With ``max_chars``, a merge is also rejected when its text is longer than that and longer
+    than its longest source: memories are recalled a few at a time, so they must stay small.
+    """
+    by_id = {row['id']: row for row in rows}
+    used: set[str] = set()
+    groups = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        ids = [str(value) for value in item.get('ids') or [] if str(value) in by_id]
+        ids = [value for value in dict.fromkeys(ids) if value not in used]
+        content = str(item.get('content') or '').strip()
+        if not ids or not content:
+            continue
+        longest = max(len(by_id[value]['content'] or '') for value in ids)
+        if max_chars and len(ids) > 1 and len(content) > max(max_chars, longest):
+            continue
+        used.update(ids)
+        if len(ids) == 1 and content == (by_id[ids[0]]['content'] or '').strip():
+            continue
+        groups.append({'ids': ids, 'content': content})
+    return groups
+
+
+def command_consolidate(source, api, state, args) -> None:
+    rows = scope_context_rows(source, args.scope)
+    if len(rows) < 2:
+        log('fewer than two memories in this scope; nothing to consolidate')
+        return
+
+    short = {f'm{index}': row for index, row in enumerate(rows, 1)}
+    listing = '\n'.join(
+        f'- id={key} 首次记录={source.date(row["created_at"])} 最后更新={source.date(row["updated_at"])} 内容={row["content"]}'
+        for key, row in short.items()
+    )
+    log(f'consolidating {len(rows)} memories in scope {args.scope} ({sum(len(r["content"] or "") for r in rows)} characters)')
+    result = api.complete_json(
+        args.model,
+        CONSOLIDATE_PROMPT.format(memories=listing, max_chars=args.merge_chars),
+        reasoning_effort=args.reasoning_effort,
+    )
+    items = [
+        {**item, 'ids': [short[str(value)]['id'] for value in item.get('ids') or [] if str(value) in short]}
+        for item in result.get('items') or []
+        if isinstance(item, dict)
+    ]
+    groups = validate_consolidation(rows, items, args.merge_chars)
+    rejected = len(validate_consolidation(rows, items)) - len(groups)
+    by_id = {row['id']: row for row in rows}
+    merged = [group for group in groups if len(group['ids']) > 1]
+    removed = sum(len(group['ids']) - 1 for group in merged)
+    after = sum(len(row['content'] or '') for row in rows)
+    for group in groups:
+        after += len(group['content']) - sum(len(by_id[value]['content'] or '') for value in group['ids'])
+
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    proposal = {
+        'kind': 'consolidate',
+        'scope': args.scope,
+        'created_at': int(time.time()),
+        'model': args.model,
+        'memories_before': len(rows),
+        'memories_after': len(rows) - removed,
+        'groups': groups,
+    }
+    path = state.write('proposals', f'consolidate-{args.scope}-{stamp}.json', proposal)
+    review = []
+    for index, group in enumerate(groups, 1):
+        review.append(f'## {index}. {"合并 " + str(len(group["ids"])) + " 条" if len(group["ids"]) > 1 else "改写 1 条"}')
+        for value in group['ids']:
+            row = by_id[value]
+            review.append(f'- 原 [{source.date(row["created_at"])}] {row["content"]}')
+        review.append(f'- 新 {group["content"]}\n')
+    state.write_text('proposals', f'consolidate-{args.scope}-{stamp}.md', '\n'.join(review) + '\n')
+    log(
+        f'proposal written: {path} ({len(merged)} merges, {len(groups) - len(merged)} rewrites, {rejected} oversized merges rejected, '
+        f'{len(rows)} -> {len(rows) - removed} memories, {sum(len(r["content"] or "") for r in rows)} -> {after} characters)'
+    )
+    if args.apply:
+        apply_proposal(source, api, state, proposal)
+    else:
+        log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
+
+
+def apply_consolidation(source, api, state, proposal) -> None:
+    scope = proposal['scope']
+    rows = scope_context_rows(source, scope)
+    by_id = {row['id']: row for row in rows}
+    groups = validate_consolidation(rows, proposal.get('groups'))
+    stale = len(proposal.get('groups') or []) - len(groups)
+    archive(state, 'consolidate', scope, rows)
+    operations = []
+    for group in groups:
+        # The oldest source keeps its id and creation time and carries the merged text.
+        sources = sorted((by_id[value] for value in group['ids']), key=lambda row: (row['created_at'] or 0, row['id']))
+        keep = sources[0]
+        operations.append(
+            {'action': 'replace', 'id': keep['id'], 'type': keep['type'], 'path': keep['path'], 'content': group['content']}
+        )
+        operations.extend({'action': 'remove', 'id': row['id']} for row in sources[1:])
+    api.update_memories(operations)
+    removed = sum(1 for operation in operations if operation['action'] == 'remove')
+    log(f'consolidation applied: {len(groups)} memories rewritten, {removed} removed, {stale} stale groups skipped')
+
+
+# ---------------------------------------------------------------------------
+# apply / archive / rollback
+# ---------------------------------------------------------------------------
+
+
+def archive(state: State, kind: str, scope: str, rows: list[dict]) -> str:
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    path = state.write('archive', f'{kind}-{scope}-{stamp}.json', {'kind': kind, 'scope': scope, 'archived_at': int(time.time()), 'rows': rows})
+    log(f'archived {len(rows)} memory rows: {path}')
+    return path
+
+
+def apply_proposal(source, api, state, proposal) -> None:
+    if proposal.get('kind') == 'profile':
+        apply_profile(source, api, state, proposal)
+    elif proposal.get('kind') == 'consolidate':
+        apply_consolidation(source, api, state, proposal)
+    else:
+        raise SystemExit('Unknown proposal kind.')
+
+
+def command_rollback(source, api, args) -> None:
+    """Put archived rows back exactly (ids, dates, meta), then rebuild the vector index.
+
+    The memories API cannot restore ids or dates, so this writes the rows to the database
+    directly. Rows of the same kind and scope that are not in the archive are removed.
+    """
+    with open(args.archive, encoding='utf-8') as handle:
+        data = json.load(handle)
+    if not args.yes:
+        raise SystemExit(f'This rewrites {len(data["rows"])} memory rows in the live database. Re-run with --yes.')
+    wants_profile = data['kind'] == 'profile'
+    db = sqlite3.connect(source.path, timeout=60)
+    with db:
+        current = db.execute('select id, type, path from memory where user_id = ?', (source.user_id,)).fetchall()
+        for memory_id, memory_type, path in current:
+            scope, is_profile, _ = split_memory_path(path)
+            if scope != data['scope'] or is_profile != wants_profile:
+                continue
+            if not wants_profile and memory_type == 'user':
+                continue
+            db.execute('delete from memory where id = ?', (memory_id,))
+        for row in data['rows']:
+            db.execute(
+                'insert or replace into memory (id, user_id, type, path, content, meta, created_at, updated_at) '
+                'values (?, ?, ?, ?, ?, ?, ?, ?)',
+                (row['id'], source.user_id, row['type'], row['path'], row['content'], row['meta'], row['created_at'], row['updated_at']),
+            )
+    db.close()
+    api.request('POST', '/api/v1/memories/reset')
+    log(f'restored {len(data["rows"])} rows and rebuilt the memory vector index')
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('command', choices=['plan', 'profile', 'consolidate', 'apply', 'rollback'])
+    parser.add_argument('--scope', default=GLOBAL_SCOPE)
+    parser.add_argument('--db', default=os.getenv('OWUI_DB') or next((p for p in DEFAULT_DB_PATHS if os.path.exists(p)), DEFAULT_DB_PATHS[0]))
+    parser.add_argument('--base-url', default=os.getenv('OWUI_BASE_URL') or '')
+    parser.add_argument('--state-dir', default=os.getenv('OWUI_DREAM_STATE') or '')
+    parser.add_argument('--user-id', default=None)
+    parser.add_argument('--model', default=os.getenv('OWUI_DREAM_MODEL') or DEFAULT_MODEL)
+    parser.add_argument('--reasoning-effort', default=None)
+    parser.add_argument('--since-days', type=int, default=None, help='only conversations active in the last N days')
+    parser.add_argument('--max-chats', type=int, default=None, help='digest at most N conversations, newest first')
+    parser.add_argument('--max-calls', type=int, default=None, help='stop digesting after N model calls')
+    parser.add_argument('--batch-chats', type=int, default=12)
+    parser.add_argument('--batch-chars', type=int, default=30000)
+    parser.add_argument('--fold-chars', type=int, default=24000)
+    parser.add_argument('--profile-chars', type=int, default=10000)
+    parser.add_argument('--merge-chars', type=int, default=400, help='longest text a merged memory may have')
+    parser.add_argument('--no-sensitive', action='store_true', help='keep sensitive categories out of the profile')
+    parser.add_argument('--apply', action='store_true', help='write the result instead of stopping at a proposal')
+    parser.add_argument('--proposal', default=None)
+    parser.add_argument('--archive', default=None)
+    parser.add_argument('--yes', action='store_true')
+    return parser
+
+
+def pick_base_url(configured: str, api_key: str) -> str:
+    for base_url in [configured] if configured else DEFAULT_BASE_URLS:
+        try:
+            with urllib.request.urlopen(f'{base_url.rstrip("/")}/health', timeout=5) as response:
+                if response.status == 200:
+                    return base_url
+        except Exception:
+            continue
+    raise SystemExit('Open WebUI is not reachable; pass --base-url.')
+
+
+def main(argv=None) -> None:
+    args = build_parser().parse_args(argv)
+    args.scope = args.scope.strip().lower().lstrip('@') or GLOBAL_SCOPE
+    if args.scope != GLOBAL_SCOPE and not _SCOPE_RE.match(args.scope):
+        raise SystemExit('Invalid scope name.')
+
+    source = Source(args.db, args.user_id)
+    state = State(args.state_dir or os.path.join(os.path.dirname(os.path.abspath(args.db)), 'memory_system'))
+
+    if args.command == 'plan':
+        command_plan(source, state, args)
+        return
+
+    api_key = os.getenv('OWUI_API_KEY') or source.api_key()
+    if not api_key:
+        raise SystemExit('No API key: set OWUI_API_KEY or create one for the user in Open WebUI.')
+    api = Api(pick_base_url(args.base_url, api_key), api_key)
+
+    if args.command == 'profile':
+        command_profile(source, api, state, args)
+    elif args.command == 'consolidate':
+        command_consolidate(source, api, state, args)
+    elif args.command == 'apply':
+        if not args.proposal:
+            raise SystemExit('--proposal is required')
+        with open(args.proposal, encoding='utf-8') as handle:
+            apply_proposal(source, api, state, json.load(handle))
+    elif args.command == 'rollback':
+        if not args.archive:
+            raise SystemExit('--archive is required')
+        command_rollback(source, api, args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except RuntimeError as e:
+        raise SystemExit(f'dream: {e}')

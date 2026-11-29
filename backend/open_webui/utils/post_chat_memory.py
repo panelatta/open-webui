@@ -10,34 +10,51 @@ from fastapi.responses import JSONResponse
 from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.routers.memories import (
-    AddMemoryForm,
-    MemoryUpdateModel,
     QueryMemoryForm,
-    add_memory,
+    UpdateMemoriesForm,
     query_memory,
-    update_memory_by_id,
+    update_memories,
 )
 from open_webui.utils.chat import generate_chat_completion
+from open_webui.utils.memory_system.scope import (
+    is_profile_memory,
+    memory_scope,
+    model_extractor_config,
+    model_scope,
+    scope_root_path,
+)
 from open_webui.utils.misc import get_last_user_message
 
 log = logging.getLogger(__name__)
 
-DEFAULT_ENABLED_MODEL_IDS = {'gpt-immanuel-pastor'}
 DEFAULT_FALLBACK_EXTRACTOR_MODEL_ID = 'gpt-5.5'
+DEFAULT_SCENE = '对话'
 EXTRACTOR_TASK_NAME = 'post_chat_memory_extraction'
+EXTRACTOR_SOURCE = 'post_chat_extractor'
+RELEVANT_MEMORY_LIMIT = 8
 
 
-def _enabled_model_ids() -> set[str]:
-    configured = os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MODEL_IDS')
-    if configured is None:
-        return DEFAULT_ENABLED_MODEL_IDS
-    return {item.strip() for item in configured.split(',') if item.strip()}
+def _extractor_config(model: dict, model_id: Optional[str]) -> Optional[dict]:
+    """Extractor settings for this model, or None when it does not run.
+
+    The switch lives in the model's own configuration (``meta.memory_system.extractor``).
+    ``POST_CHAT_MEMORY_EXTRACTOR_MODEL_IDS`` can still name additional model ids.
+    """
+    config = model_extractor_config(model)
+    if config is not None:
+        return config
+
+    configured = os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MODEL_IDS') or ''
+    if model_id and model_id in {item.strip() for item in configured.split(',') if item.strip()}:
+        return {}
+    return None
 
 
-def _max_memories_per_turn() -> int:
+def _max_memories_per_turn(config: Optional[dict] = None) -> int:
+    value = (config or {}).get('max_per_turn') or os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MAX_PER_TURN', '3')
     try:
-        return max(1, min(5, int(os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MAX_PER_TURN', '3'))))
-    except ValueError:
+        return max(1, min(5, int(value)))
+    except (TypeError, ValueError):
         return 3
 
 
@@ -144,7 +161,23 @@ def _response_content(response: Any) -> str:
     return response.get('content') or response.get('reasoning_content') or ''
 
 
-async def _add_memory_content(request, user, content: str, existing_contents: Optional[set[str]] = None) -> bool:
+async def _apply_operation(request, user, operation: dict) -> Optional[str]:
+    """Apply one memory operation and return its status ('created', 'updated', 'skipped')."""
+    results = await update_memories(
+        request,
+        UpdateMemoriesForm(operations=[operation], source=EXTRACTOR_SOURCE),
+        user,
+    )
+    return (results[0] or {}).get('status') if results else None
+
+
+async def _add_memory_content(
+    request,
+    user,
+    content: str,
+    existing_contents: Optional[set[str]] = None,
+    scope: str = 'global',
+) -> bool:
     content = (content or '').strip()
     normalized = _normalize_memory(content)
     if not normalized:
@@ -152,23 +185,27 @@ async def _add_memory_content(request, user, content: str, existing_contents: Op
 
     if existing_contents is None:
         all_existing = await Memories.get_memories_by_user_id(user.id)
-        existing_contents = {_normalize_memory(memory.content) for memory in all_existing}
+        existing_contents = {_normalize_memory(memory.content) for memory in all_existing or []}
 
     if normalized in existing_contents:
         return False
 
-    memory = await add_memory(request, AddMemoryForm(content=content), user)
-    if not memory:
+    status = await _apply_operation(
+        request,
+        user,
+        {'action': 'add', 'type': 'context', 'path': scope_root_path(scope), 'content': content},
+    )
+    if status != 'created':
         return False
 
     existing_contents.add(normalized)
     return True
 
 
-def _select_extractor_model_id(model: dict, models: dict) -> Optional[str]:
-    configured = os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MODEL')
-    if configured and configured in models:
-        return configured
+def _select_extractor_model_id(model: dict, models: dict, config: Optional[dict] = None) -> Optional[str]:
+    for configured in ((config or {}).get('model'), os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MODEL')):
+        if configured and configured in models:
+            return configured
 
     base_model_id = (model.get('info') or {}).get('base_model_id')
     if base_model_id and base_model_id in models:
@@ -181,13 +218,26 @@ def _select_extractor_model_id(model: dict, models: dict) -> Optional[str]:
     return model_id if model_id in models else None
 
 
-async def _get_relevant_memories(request, user, messages: list[dict]) -> list[dict]:
+def _updatable_memories(all_memories: list, scope: str) -> dict:
+    """Context memories the extractor may update: those in the model's own scope."""
+    return {
+        memory.id: memory
+        for memory in all_memories or []
+        if memory.type != 'user' and not is_profile_memory(memory) and memory_scope(memory) == scope
+    }
+
+
+async def _get_relevant_memories(request, user, messages: list[dict], candidates: dict) -> list[dict]:
+    if not candidates:
+        return []
+
     query = get_last_user_message(messages) or _compact_messages(messages, max_messages=4, max_chars=2000)
     if not query:
         return []
 
     try:
-        results = await query_memory(request, QueryMemoryForm(content=query, k=8), user)
+        # Ask for more than needed: results outside the model's scope are dropped below.
+        results = await query_memory(request, QueryMemoryForm(content=query, k=RELEVANT_MEMORY_LIMIT * 3), user)
     except HTTPException as e:
         if e.status_code == 404:
             return []
@@ -196,16 +246,15 @@ async def _get_relevant_memories(request, user, messages: list[dict]) -> list[di
         log.debug(f'Post-chat memory query failed: {e}')
         return []
 
-    memories = []
-    documents = getattr(results, 'documents', None) or []
     ids = getattr(results, 'ids', None) or []
-    if not documents:
-        return []
-
-    for idx, content in enumerate(documents[0] or []):
-        memory_id = ids[0][idx] if ids and ids[0] and idx < len(ids[0]) else None
-        if memory_id and content:
-            memories.append({'id': memory_id, 'content': content})
+    memories = []
+    for memory_id in (ids[0] if ids else None) or []:
+        memory = candidates.get(memory_id)
+        if memory is None:
+            continue
+        memories.append({'id': memory.id, 'content': memory.content})
+        if len(memories) >= RELEVANT_MEMORY_LIMIT:
+            break
     return memories
 
 
@@ -213,12 +262,13 @@ def _build_extraction_prompt(
     transcript: str,
     relevant_memories: list[dict],
     max_memories: int,
+    scene: str = DEFAULT_SCENE,
 ) -> str:
     existing = '\n'.join(
         f'- id={memory["id"]}: {memory["content"]}' for memory in relevant_memories
     ) or '(none)'
 
-    return f'''你是 Open WebUI 后台 post-chat memory extractor。你的任务是从刚完成的一轮牧养对话中，判断是否需要更新长期 memory。你不是聊天助手，不要安慰用户，只输出 JSON。
+    return f'''你是 Open WebUI 后台 post-chat memory extractor。你的任务是从刚完成的一轮{scene}中，判断是否需要更新长期 memory。你不是聊天助手，不要安慰用户，只输出 JSON。
 
 你每一轮都要主动评估是否有值得保存的新信息。只保存会影响未来长期陪伴的信息，例如：反复触发点、重要关系/工作/家庭事件、长期偏好、长期属灵分辨方式、用户明确要求以后记住的内容。不要保存一次性寒暄、当天短暂状态、普通回复内容、未经确认的猜测，或只适合当前对话的细节。用户明确说“请记住”“以后记得”“别忘”“更新 memory/记忆”时，必须输出 add 或 update。
 
@@ -255,8 +305,10 @@ async def run_post_chat_memory_extractor(
         return {'added': 0, 'updated': 0}
 
     model_id = model.get('id') or (model.get('info') or {}).get('id') or metadata.get('model_id')
-    if model_id not in _enabled_model_ids():
+    config = _extractor_config(model, model_id)
+    if config is None:
         return {'added': 0, 'updated': 0}
+    scope = model_scope(model)
 
     if not messages:
         return {'added': 0, 'updated': 0}
@@ -264,11 +316,11 @@ async def run_post_chat_memory_extractor(
     explicit_memory = _explicit_memory_request(messages)
 
     models = request.app.state.MODELS or {}
-    extractor_model_id = _select_extractor_model_id(model, models)
+    extractor_model_id = _select_extractor_model_id(model, models, config)
     if not extractor_model_id:
         if explicit_memory:
             try:
-                added = 1 if await _add_memory_content(request, user, explicit_memory) else 0
+                added = 1 if await _add_memory_content(request, user, explicit_memory, scope=scope) else 0
                 return {'added': added, 'updated': 0}
             except Exception as e:
                 log.debug(f'Post-chat explicit memory fallback failed: {e}')
@@ -279,9 +331,16 @@ async def run_post_chat_memory_extractor(
     if not transcript:
         return {'added': 0, 'updated': 0}
 
-    relevant_memories = await _get_relevant_memories(request, user, messages)
-    max_memories = _max_memories_per_turn()
-    prompt = _build_extraction_prompt(transcript, relevant_memories, max_memories)
+    all_existing = await Memories.get_memories_by_user_id(user.id) or []
+    updatable = _updatable_memories(all_existing, scope)
+    relevant_memories = await _get_relevant_memories(request, user, messages, updatable)
+    max_memories = _max_memories_per_turn(config)
+    prompt = _build_extraction_prompt(
+        transcript,
+        relevant_memories,
+        max_memories,
+        scene=str(config.get('scene') or DEFAULT_SCENE),
+    )
 
     payload = {
         'model': extractor_model_id,
@@ -292,6 +351,7 @@ async def run_post_chat_memory_extractor(
             'task': EXTRACTOR_TASK_NAME,
             'chat_id': chat_id,
             'source_model_id': model_id,
+            'memory_scope': scope,
         },
     }
 
@@ -301,7 +361,7 @@ async def run_post_chat_memory_extractor(
         log.debug(f'Post-chat memory extraction completion failed: {e}')
         if explicit_memory:
             try:
-                added = 1 if await _add_memory_content(request, user, explicit_memory) else 0
+                added = 1 if await _add_memory_content(request, user, explicit_memory, scope=scope) else 0
                 return {'added': added, 'updated': 0}
             except Exception as fallback_error:
                 log.debug(f'Post-chat explicit memory fallback failed: {fallback_error}')
@@ -320,7 +380,6 @@ async def run_post_chat_memory_extractor(
         parsed['adds'] = [{'content': explicit_memory}]
 
     relevant_ids = {memory['id'] for memory in relevant_memories}
-    all_existing = await Memories.get_memories_by_user_id(user.id)
     existing_contents = {_normalize_memory(memory.content) for memory in all_existing}
 
     updated = 0
@@ -338,13 +397,20 @@ async def run_post_chat_memory_extractor(
         if normalized in existing_contents:
             continue
         try:
-            memory = await update_memory_by_id(
-                memory_id=memory_id,
-                request=request,
-                form_data=MemoryUpdateModel(content=content),
-                user=user,
+            current = updatable[memory_id]
+            # A replace clears the path unless it is passed again, and the path carries the scope.
+            status = await _apply_operation(
+                request,
+                user,
+                {
+                    'action': 'replace',
+                    'id': memory_id,
+                    'type': current.type,
+                    'path': current.path,
+                    'content': content,
+                },
             )
-            if memory:
+            if status == 'updated':
                 existing_contents.add(normalized)
                 updated += 1
                 remaining -= 1
@@ -361,7 +427,7 @@ async def run_post_chat_memory_extractor(
         if normalized in existing_contents:
             continue
         try:
-            if await _add_memory_content(request, user, content, existing_contents):
+            if await _add_memory_content(request, user, content, existing_contents, scope=scope):
                 added += 1
                 remaining -= 1
         except Exception as e:
@@ -369,11 +435,12 @@ async def run_post_chat_memory_extractor(
 
     if added or updated:
         log.info(
-            'Post-chat memory extractor stored memories: added=%s updated=%s chat_id=%s model=%s extractor_model=%s',
+            'Post-chat memory extractor stored memories: added=%s updated=%s chat_id=%s model=%s scope=%s extractor_model=%s',
             added,
             updated,
             chat_id,
             model_id,
+            scope,
             extractor_model_id,
         )
 

@@ -863,18 +863,28 @@ async def get_builtin_tools(
         and get_model_capability('memory')
         and await has_user_permission('memories')
     ):
-        builtin_functions.extend(
-            [
-                search_memories,
-                list_memory_paths,
-                read_memory_path,
-                list_memories,
-                update_memory,
-                add_memory,
-                replace_memory_content,
-                delete_memory,
-            ]
-        )
+        # Fork: with the personal context layer on, its scoped tools replace the stock memory tools,
+        # and its scoped history search replaces the stock, unscoped chat search.
+        from open_webui.utils.memory_system.tools import personal_context_search, personal_context_tools
+
+        personal_tools = await personal_context_tools(model, chats_enabled=is_builtin_tool_enabled('chats'))
+        if personal_tools is None:
+            builtin_functions.extend(
+                [
+                    search_memories,
+                    list_memory_paths,
+                    read_memory_path,
+                    list_memories,
+                    update_memory,
+                    add_memory,
+                    replace_memory_content,
+                    delete_memory,
+                ]
+            )
+        else:
+            if personal_context_search in personal_tools:
+                builtin_functions = [func for func in builtin_functions if func not in (search_chats, view_chat)]
+            builtin_functions.extend(personal_tools)
 
     # Add web search tools if builtin category enabled AND enabled globally AND model has web_search capability
     if (
