@@ -7,6 +7,7 @@ from typing import Any, Optional
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.routers.memories import (
     AddMemoryForm,
@@ -250,7 +251,7 @@ async def run_post_chat_memory_extractor(
     if not chat_id or chat_id.startswith('local:') or chat_id.startswith('channel:'):
         return {'added': 0, 'updated': 0}
 
-    if not getattr(request.app.state.config, 'ENABLE_MEMORIES', False):
+    if not await Config.get('memories.enable'):
         return {'added': 0, 'updated': 0}
 
     model_id = model.get('id') or (model.get('info') or {}).get('id') or metadata.get('model_id')
