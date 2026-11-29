@@ -5,6 +5,9 @@
 	import { saveAccountLanguage, savingAccountLanguage } from '$lib/i18n/account';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 
+	/** Shorter control for the tab bar, where the classic navbar row is hidden. */
+	export let compact = false;
+
 	const i18n = getContext<Writable<I18n>>('i18n');
 
 	$: isChinese = $i18n.language?.startsWith('zh');
@@ -17,7 +20,8 @@
 	<button
 		id="chat-language-toggle"
 		type="button"
-		class="flex h-11 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-xs text-gray-500 transition hover:bg-gray-50/40 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 disabled:cursor-wait disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800/40 dark:hover:text-gray-200 sm:h-8"
+		class:compact
+		class="flex {compact ? 'h-6' : 'h-11'} shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-xs text-gray-500 transition hover:bg-gray-50/40 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 disabled:cursor-wait disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800/40 dark:hover:text-gray-200 sm:h-8"
 		aria-label={label}
 		disabled={$savingAccountLanguage}
 		aria-busy={$savingAccountLanguage}
@@ -37,7 +41,7 @@
 
 <style>
 	@media (pointer: coarse) {
-		button {
+		button:not(.compact) {
 			min-height: 2.75rem;
 		}
 	}

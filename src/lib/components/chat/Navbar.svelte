@@ -90,6 +90,7 @@
 {/snippet}
 
 {#snippet renderTabBarActions()}
+	<LanguageToggle compact />
 	{@render renderTemporaryChatToggle()}
 	{#if liveParticipants.length > 0}
 		<div class="flex h-6 shrink-0 items-center px-1">
@@ -232,7 +233,7 @@
 				</div>
 
 				<div class="lg:mr-1 flex flex-none items-center gap-2 self-center">
-					<LanguageToggle />
+					{#if !tabbed}<LanguageToggle />{/if}
 
 					<!-- <div class="md:hidden flex self-center w-[0.0625rem] h-5 mx-2 bg-gray-300 dark:bg-stone-700" /> -->
 
