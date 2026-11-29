@@ -16,6 +16,7 @@ from starlette.requests import Request
 
 from open_webui.internal import db as db_module
 from open_webui.models import security
+from open_webui.models.auth_sessions import AuthSession
 from open_webui.models.auths import Auth, MfaChallenge
 from open_webui.models.oauth_sessions import OAuthSession
 from open_webui.models.security import (
@@ -67,7 +68,7 @@ async def env(monkeypatch, tmp_path):
             cursor.close()
 
     async with engines[0].begin() as conn:
-        for table in [User.__table__, Auth.__table__, OAuthSession.__table__, RevokedSession.__table__, SessionLineage.__table__, security.AuthHandoff.__table__]:
+        for table in [User.__table__, Auth.__table__, AuthSession.__table__, OAuthSession.__table__, RevokedSession.__table__, SessionLineage.__table__, security.AuthHandoff.__table__]:
             await conn.run_sync(table.create)
     makers = [async_sessionmaker(engine, expire_on_commit=False) for engine in engines]
     rotation = itertools.cycle(makers)

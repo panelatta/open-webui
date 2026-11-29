@@ -92,9 +92,8 @@ async def _run_streaming_handler(monkeypatch, response, form_data=None, event_ca
         tool_function_name,
         tool_result,
         tool_type,
-        direct_tool,
-        metadata,
-        user,
+        metadata=None,
+        user=None,
     ):
         return str(tool_result) if tool_result else '', None, None
 

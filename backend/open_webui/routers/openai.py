@@ -1737,6 +1737,7 @@ def convert_to_responses_payload(payload: dict) -> dict:
     messages = payload.pop('messages', [])
 
     input_items = []
+    developer_instructions = []
 
     for msg in messages:
         role = msg.get('role', 'user')
@@ -1748,7 +1749,12 @@ def convert_to_responses_payload(payload: dict) -> dict:
             input_items.extend(_normalize_stored_item(item) for item in merge_tool_call_batches(stored_output))
             continue
 
-        # Newer OpenAI models never prompt-cache top-level instructions.
+        if role == 'developer':
+            if isinstance(content, str):
+                developer_instructions.append(content)
+            elif isinstance(content, list):
+                developer_instructions.extend(part.get('text', '') for part in content if part.get('type') in {'text', 'input_text'})
+            continue
         if role == 'system':
             role = 'developer'
 
@@ -1847,6 +1853,8 @@ def convert_to_responses_payload(payload: dict) -> dict:
         input_items.append({'type': 'message', 'role': role, 'content': content_parts})
 
     responses_payload = {**payload, 'input': input_items}
+    if developer_instructions:
+        responses_payload['instructions'] = '\n'.join(developer_instructions)
 
     # Forward previous_response_id when the middleware has set it
     # (only used when ENABLE_RESPONSES_API_STATEFUL is enabled).

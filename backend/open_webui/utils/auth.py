@@ -34,7 +34,7 @@ from open_webui.env import (
     pk,
 )
 from open_webui.models.auths import Auths
-from open_webui.models.security import SessionRevocations
+from open_webui.models.security import SessionChains, SessionRevocations
 from open_webui.models.config import Config
 from open_webui.models.users import Users
 from open_webui.utils.access_control import has_permission
@@ -303,14 +303,21 @@ async def is_valid_token(decoded, redis=None) -> bool:
         from open_webui.models.auth_sessions import AuthSessions
         import time
 
-        session = await AuthSessions.get(decoded['sid'])
-        if (
-            not session
-            or session.user_id != decoded.get('id')
-            or session.refresh_token_id is None
-            or session.expires_at <= int(time.time())
-        ):
-            return False
+        now = int(time.time())
+        lineage = await SessionChains.get(sid)
+        if lineage is not None:
+            if (
+                lineage.user_id != decoded.get('id') or lineage.revoked_at is not None
+                or lineage.session_stamp != auth.session_stamp or lineage.absolute_expires_at <= now
+                or lineage.auth_time != decoded.get('auth_time') or lineage.auth_method != decoded.get('auth_method')
+                or lineage.mfa_verified != decoded.get('mfa_verified')
+            ):
+                return False
+        else:
+            session = await AuthSessions.get(sid)
+            if (not session or session.user_id != decoded.get('id') or session.refresh_token_id is None
+                    or session.expires_at <= now):
+                return False
     if token_type == 'session':
         config = await get_mfa_config()
         if is_mfa_required(decoded.get('auth_method', ''), config):

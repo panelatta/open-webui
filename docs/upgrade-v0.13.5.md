@@ -45,4 +45,6 @@ Parents: fork `12c22f6a0` and official tag `926f826ea`. This is an integration b
 | `src/routes/+layout.svelte` | Preserve refresh coordination, token-specific sign-out and handoff gate with upstream tether hooks and startup prefetch. |
 | `vite.config.ts` | Retain upstream ES2022 target and fork source-map control for local low-memory builds. |
 
+Regression corrections: explicitly supplied developer messages retain the fork's top-level Responses `instructions`; system prompts use upstream's developer input mapping. Both the fork's renewable tokens and upstream's device sessions carry `sid`. Validate a matching fork lineage against its owner, frozen claims, revocation and deadline; otherwise validate the upstream session row. Keep the persistent revocation check for both. The login fixture now creates the upstream `auth_session` table. The stream test fixture targets the current machine tool callback/signature. Full backend utils suite: 301 passed; frontend suite: 33 passed.
+
 `ba135f202611` joins the two prior migration heads without data operations. The official `5e7a2c9d4b13` revision does change data: it materializes message history in rows and removes `history`/`messages` from the chat blob. Test this on independent copies and restore from a pre-cutover snapshot for rollback. Do not run downgraded code on the converted production database.
