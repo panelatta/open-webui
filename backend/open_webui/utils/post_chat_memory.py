@@ -16,12 +16,14 @@ from open_webui.routers.memories import (
     update_memories,
 )
 from open_webui.utils.chat import generate_chat_completion
+from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.memory_system.scope import (
     is_profile_memory,
     memory_scope,
     model_extractor_config,
     model_scope,
     scope_root_path,
+    visible_scopes,
 )
 from open_webui.utils.misc import get_last_user_message
 
@@ -32,6 +34,7 @@ DEFAULT_SCENE = '对话'
 EXTRACTOR_TASK_NAME = 'post_chat_memory_extraction'
 EXTRACTOR_SOURCE = 'post_chat_extractor'
 RELEVANT_MEMORY_LIMIT = 8
+MAX_VECTOR_RESULTS = 200
 
 
 def _extractor_config(model: dict, model_id: Optional[str]) -> Optional[dict]:
@@ -184,8 +187,11 @@ async def _add_memory_content(
         return False
 
     if existing_contents is None:
+        readable = visible_scopes(scope)
         all_existing = await Memories.get_memories_by_user_id(user.id)
-        existing_contents = {_normalize_memory(memory.content) for memory in all_existing or []}
+        existing_contents = {
+            _normalize_memory(memory.content) for memory in all_existing or [] if memory_scope(memory) in readable
+        }
 
     if normalized in existing_contents:
         return False
@@ -227,7 +233,9 @@ def _updatable_memories(all_memories: list, scope: str) -> dict:
     }
 
 
-async def _get_relevant_memories(request, user, messages: list[dict], candidates: dict) -> list[dict]:
+async def _get_relevant_memories(
+    request, user, messages: list[dict], candidates: dict, total: int = 0
+) -> list[dict]:
     if not candidates:
         return []
 
@@ -236,8 +244,10 @@ async def _get_relevant_memories(request, user, messages: list[dict], candidates
         return []
 
     try:
-        # Ask for more than needed: results outside the model's scope are dropped below.
-        results = await query_memory(request, QueryMemoryForm(content=query, k=RELEVANT_MEMORY_LIMIT * 3), user)
+        # The index holds every scope. Ask for all of it and drop what is outside the model's scope,
+        # otherwise closer rows of another scope could push the updatable ones out of the result.
+        k = min(max(total, RELEVANT_MEMORY_LIMIT), MAX_VECTOR_RESULTS)
+        results = await query_memory(request, QueryMemoryForm(content=query, k=k), user)
     except HTTPException as e:
         if e.status_code == 404:
             return []
@@ -297,11 +307,18 @@ async def run_post_chat_memory_extractor(
     if metadata.get('task'):
         return {'added': 0, 'updated': 0}
 
+    # Only saved chats: nothing said in a temporary chat or a channel is kept.
     chat_id = metadata.get('chat_id', '')
-    if not chat_id or chat_id.startswith('local:') or chat_id.startswith('channel:'):
+    if not is_saved_chat_id(chat_id):
         return {'added': 0, 'updated': 0}
 
     if not await Config.get('memories.enable'):
+        return {'added': 0, 'updated': 0}
+
+    # The user's memory switch for this turn, and the model's memory capability, apply to writing too.
+    if not (metadata.get('features') or {}).get('memory'):
+        return {'added': 0, 'updated': 0}
+    if ((model.get('info') or {}).get('meta') or {}).get('capabilities', {}).get('memory', True) is False:
         return {'added': 0, 'updated': 0}
 
     model_id = model.get('id') or (model.get('info') or {}).get('id') or metadata.get('model_id')
@@ -333,7 +350,7 @@ async def run_post_chat_memory_extractor(
 
     all_existing = await Memories.get_memories_by_user_id(user.id) or []
     updatable = _updatable_memories(all_existing, scope)
-    relevant_memories = await _get_relevant_memories(request, user, messages, updatable)
+    relevant_memories = await _get_relevant_memories(request, user, messages, updatable, total=len(all_existing))
     max_memories = _max_memories_per_turn(config)
     prompt = _build_extraction_prompt(
         transcript,
@@ -380,7 +397,12 @@ async def run_post_chat_memory_extractor(
         parsed['adds'] = [{'content': explicit_memory}]
 
     relevant_ids = {memory['id'] for memory in relevant_memories}
-    existing_contents = {_normalize_memory(memory.content) for memory in all_existing}
+    # A duplicate is one the model can already read. The same fact held only in another scope
+    # is invisible here and does not stop it from being saved in this one.
+    readable = visible_scopes(scope)
+    existing_contents = {
+        _normalize_memory(memory.content) for memory in all_existing if memory_scope(memory) in readable
+    }
 
     updated = 0
     added = 0

@@ -838,7 +838,12 @@ async def get_builtin_tools(
 
     # Chats tools - search chat history
     if is_builtin_tool_enabled('chats'):
-        builtin_functions.extend([search_chats, view_chat])
+        # Fork: with the personal context layer on, its scoped history tools stand in for the stock
+        # chat tools, which search and open every conversation regardless of memory scope.
+        from open_webui.utils.memory_system.tools import personal_history_tools
+
+        history_tools = await personal_history_tools(model)
+        builtin_functions.extend([search_chats, view_chat] if history_tools is None else history_tools)
 
     # Users tools - search the user directory (e.g. to resolve @mentions)
     if is_builtin_tool_enabled('users'):
@@ -863,11 +868,10 @@ async def get_builtin_tools(
         and get_model_capability('memory')
         and await has_user_permission('memories')
     ):
-        # Fork: with the personal context layer on, its scoped tools replace the stock memory tools,
-        # and its scoped history search replaces the stock, unscoped chat search.
-        from open_webui.utils.memory_system.tools import personal_context_search, personal_context_tools
+        # Fork: with the personal context layer on, its scoped tools replace the stock memory tools.
+        from open_webui.utils.memory_system.tools import personal_context_tools
 
-        personal_tools = await personal_context_tools(model, chats_enabled=is_builtin_tool_enabled('chats'))
+        personal_tools = await personal_context_tools(model)
         if personal_tools is None:
             builtin_functions.extend(
                 [
@@ -882,8 +886,6 @@ async def get_builtin_tools(
                 ]
             )
         else:
-            if personal_context_search in personal_tools:
-                builtin_functions = [func for func in builtin_functions if func not in (search_chats, view_chat)]
             builtin_functions.extend(personal_tools)
 
     # Add web search tools if builtin category enabled AND enabled globally AND model has web_search capability
@@ -1021,6 +1023,9 @@ async def get_builtin_tools(
                 '__chat_id__': extra_params.get('__chat_id__'),
                 '__message_id__': extra_params.get('__message_id__'),
                 '__model_knowledge__': model_knowledge,
+                # Fork: the model that is answering. Request metadata keeps the first model of a
+                # side-by-side chat for every reply, and memory tools must act in the right scope.
+                '__model__': model,
             },
             get_builtin_function_introspection(func),
         )

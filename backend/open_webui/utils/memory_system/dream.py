@@ -28,6 +28,7 @@ Every apply first archives the affected memory rows; ``rollback`` restores an ar
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -62,7 +63,7 @@ DEFAULT_SECTIONS = (
 )
 
 _DETAILS_RE = re.compile(r'<details\b[^>]*>.*?</details>', re.S | re.I)
-_MEMORY_CONTEXT_RE = re.compile(r'<memory_context>.*?</memory_context>', re.S)
+_MEMORY_CONTEXT_RE = re.compile(r'<memory_context[^>]*>.*?</memory_context>', re.S)
 _WS_RE = re.compile(r'\s+')
 _SCOPE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 _ORDER_RE = re.compile(r'^\d+[-_. ]+')
@@ -82,7 +83,7 @@ def split_memory_path(path):
     scope = GLOBAL_SCOPE
     if parts and parts[0].startswith('@'):
         name = parts[0][1:].strip().lower()
-        scope = name if _SCOPE_RE.match(name) else '_invalid'
+        scope = name if _SCOPE_RE.match(name) and name != GLOBAL_SCOPE else '_invalid'
         parts = parts[1:]
     is_profile = bool(parts) and parts[0].strip().lower() == PROFILE_SEGMENT
     return scope, is_profile, '/'.join(parts[1:] if is_profile else parts)
@@ -96,6 +97,15 @@ def profile_path(scope, index, title):
     title = re.sub(r'[/\s]+', ' ', title or '').strip() or f'section-{index}'
     parts = [part for part in (scope_root_path(scope), PROFILE_SEGMENT, f'{index:02d}-{title}') if part]
     return '/'.join(parts)
+
+
+def content_hash(text) -> str:
+    return hashlib.sha256((text or '').encode('utf-8')).hexdigest()[:16]
+
+
+def rows_hash(rows) -> str:
+    """Fingerprint of a set of memory rows: which rows, with what text."""
+    return content_hash(json.dumps(sorted((row['id'], row['content'] or '') for row in rows), ensure_ascii=False))
 
 
 def section_title(path):
@@ -220,17 +230,29 @@ class Source:
         return scopes
 
     def chat_scopes(self) -> dict[str, str]:
-        model_scopes = self.private_model_scopes()
-        if not model_scopes:
-            return {}
-        marks = ','.join('?' for _ in model_scopes)
-        rows = self.db.execute(
-            f'select distinct chat_id, model_id from chat_message where user_id = ? and model_id in ({marks})',
-            (self.user_id, *model_scopes),
-        )
+        """chat id -> private scope: the scope recorded on the chat, else that of a model that replied in it."""
         scopes = {}
-        for row in rows:
-            scopes.setdefault(row['chat_id'], model_scopes[row['model_id']])
+        owned = set()
+        for row in self.db.execute('select id, meta from chat where user_id = ?', (self.user_id,)):
+            owned.add(row['id'])
+            try:
+                value = str((json.loads(row['meta'] or '{}') or {}).get('memory_scope') or '').strip().lower()
+            except ValueError:
+                value = ''
+            if value and value != GLOBAL_SCOPE and _SCOPE_RE.match(value):
+                scopes[row['id']] = value
+
+        model_scopes = self.private_model_scopes()
+        if model_scopes:
+            marks = ','.join('?' for _ in model_scopes)
+            rows = self.db.execute(
+                f'select distinct chat_id, model_id from chat_message where model_id in ({marks}) '
+                'order by chat_id, model_id',
+                tuple(model_scopes),
+            )
+            for row in rows:
+                if row['chat_id'] in owned:
+                    scopes.setdefault(row['chat_id'], model_scopes[row['model_id']])
         return scopes
 
     def chats(self, scope: str) -> list[dict]:
@@ -264,7 +286,9 @@ class Source:
             'order by created_at',
             (chat['id'],),
         ).fetchall()
-        by_id = {row['id']: row for row in rows}
+        # Message rows are keyed "<chat_id>-<message_id>"; parent and current pointers hold the bare id.
+        prefix = f'{chat["id"]}-'
+        by_id = {(row['id'][len(prefix) :] if row['id'].startswith(prefix) else row['id']): row for row in rows}
         branch, current, seen = [], chat.get('current_message_id'), set()
         while current and current in by_id and current not in seen:
             seen.add(current)
@@ -384,8 +408,9 @@ class Api:
 
 
 class State:
-    def __init__(self, directory: str):
+    def __init__(self, directory: str, user_id: str):
         self.directory = directory
+        self.user_id = user_id
         for name in ('proposals', 'archive'):
             os.makedirs(os.path.join(directory, name), mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
@@ -394,25 +419,43 @@ class State:
         self.db.row_factory = sqlite3.Row
         self.db.execute(
             'create table if not exists digest ('
-            'chat_id text primary key, scope text not null, chat_updated_at integer not null, '
+            'chat_id text primary key, user_id text not null, scope text not null, chat_updated_at integer not null, '
             'chat_date text, digested_at integer not null, model text, facts text not null, folded_at integer)'
         )
         self.db.commit()
 
-    def digests(self, scope: str) -> dict[str, sqlite3.Row]:
-        return {row['chat_id']: row for row in self.db.execute('select * from digest where scope = ?', (scope,))}
+    def digests(self, scope: str, chat_ids=None) -> dict[str, sqlite3.Row]:
+        """Digests of this user in this scope, limited to ``chat_ids`` when given.
+
+        Passing the conversations that are in the scope right now drops digests of conversations
+        that were deleted or have moved to another scope since they were digested.
+        """
+        rows = self.db.execute('select * from digest where scope = ? and user_id = ?', (scope, self.user_id))
+        return {row['chat_id']: row for row in rows if chat_ids is None or row['chat_id'] in chat_ids}
 
     def save_digest(self, chat: dict, scope: str, chat_date: str, model: str, facts: list[dict]) -> None:
         self.db.execute(
-            'insert or replace into digest (chat_id, scope, chat_updated_at, chat_date, digested_at, model, facts, '
-            'folded_at) values (?, ?, ?, ?, ?, ?, ?, null)',
-            (chat['id'], scope, chat['updated_at'], chat_date, int(time.time()), model, json.dumps(facts, ensure_ascii=False)),
+            'insert or replace into digest (chat_id, user_id, scope, chat_updated_at, chat_date, digested_at, model, '
+            'facts, folded_at) values (?, ?, ?, ?, ?, ?, ?, ?, null)',
+            (
+                chat['id'],
+                self.user_id,
+                scope,
+                chat['updated_at'],
+                chat_date,
+                int(time.time()),
+                model,
+                json.dumps(facts, ensure_ascii=False),
+            ),
         )
         self.db.commit()
 
-    def mark_folded(self, chat_ids: list[str]) -> None:
-        now = int(time.time())
-        self.db.executemany('update digest set folded_at = ? where chat_id = ?', [(now, chat_id) for chat_id in chat_ids])
+    def set_folded(self, chat_ids: list[str], folded: bool = True) -> None:
+        value = int(time.time()) if folded else None
+        self.db.executemany(
+            'update digest set folded_at = ? where chat_id = ? and user_id = ?',
+            [(value, chat_id, self.user_id) for chat_id in chat_ids],
+        )
         self.db.commit()
 
     def write(self, kind: str, name: str, payload: dict) -> str:
@@ -520,10 +563,11 @@ SENSITIVE_RULE = '\n- 不要写入健康状况、性取向、政治或宗教观�
 
 
 def pending_chats(source: Source, state: State, scope: str, since_days: int | None) -> list[dict]:
-    digests = state.digests(scope)
+    chats = source.chats(scope)
+    digests = state.digests(scope, {chat['id'] for chat in chats})
     cutoff = time.time() - since_days * 86400 if since_days else 0
     pending = []
-    for chat in source.chats(scope):
+    for chat in chats:
         if chat['updated_at'] < cutoff:
             continue
         digest = digests.get(chat['id'])
@@ -554,9 +598,14 @@ def digest_chats(source, api, state, args, chats: list[dict]) -> int:
         by_id = {
             str(item.get('id')): item.get('facts') or []
             for item in result.get('conversations') or []
-            if isinstance(item, dict)
+            if isinstance(item, dict) and isinstance(item.get('facts') or [], list)
         }
+        missing = 0
         for number, (chat, _) in enumerate(batch, 1):
+            if f'c{number}' not in by_id:
+                # Not answered is not the same as nothing to extract: leave it for the next run.
+                missing += 1
+                continue
             facts = [
                 {
                     'text': clip(clean_text(str(fact.get('text') or '')), 400),
@@ -567,8 +616,11 @@ def digest_chats(source, api, state, args, chats: list[dict]) -> int:
                 if isinstance(fact, dict) and str(fact.get('text') or '').strip()
             ]
             state.save_digest(chat, args.scope, source.date(chat['created_at']), args.model, facts)
-        done += len(batch)
-        log(f'  digested {done}/{len(chats)} conversations ({calls} model calls)')
+        done += len(batch) - missing
+        log(
+            f'  digested {done}/{len(chats)} conversations ({calls} model calls)'
+            + (f'; {missing} left out by the model stay pending' if missing else '')
+        )
         batch, size = [], 0
 
     for chat in chats:
@@ -649,7 +701,7 @@ def fold_profile(source, api, args, sections: list[dict], facts: list[dict]) -> 
 def command_plan(source, state, args) -> None:
     chats = source.chats(args.scope)
     pending = pending_chats(source, state, args.scope, args.since_days)
-    digests = state.digests(args.scope)
+    digests = state.digests(args.scope, {chat['id'] for chat in chats})
     unfolded = [row for row in digests.values() if row['folded_at'] is None and json.loads(row['facts'])]
     chars = sum(len(source.transcript(chat)) for chat in pending[: args.max_chats or len(pending)])
     selected = min(len(pending), args.max_chats or len(pending))
@@ -681,7 +733,8 @@ def command_profile(source, api, state, args) -> None:
         digest_chats(source, api, state, args, pending)
 
     facts, chat_ids = [], []
-    for row in state.digests(args.scope).values():
+    in_scope = {chat['id'] for chat in source.chats(args.scope)}
+    for row in state.digests(args.scope, in_scope).values():
         if row['folded_at'] is not None:
             continue
         chat_ids.append(row['chat_id'])
@@ -689,7 +742,8 @@ def command_profile(source, api, state, args) -> None:
             facts.append({**fact, 'date': row['chat_date'] or ''})
     facts.sort(key=lambda fact: fact['date'])
 
-    current = [{'title': section_title(row['path']), 'content': row['content']} for row in profile_rows(source, args.scope)]
+    base_rows = profile_rows(source, args.scope)
+    current = [{'title': section_title(row['path']), 'content': row['content']} for row in base_rows]
     if not facts:
         log('no new facts; the profile is unchanged')
         return
@@ -700,8 +754,12 @@ def command_profile(source, api, state, args) -> None:
     proposal = {
         'kind': 'profile',
         'scope': args.scope,
+        'user_id': source.user_id,
         'created_at': int(time.time()),
         'model': args.model,
+        # The profile this proposal was built on. Applying it to a different one would discard
+        # whatever changed in between.
+        'base': rows_hash(base_rows),
         'facts': len(facts),
         'chat_ids': chat_ids,
         'sections': sections,
@@ -710,15 +768,20 @@ def command_profile(source, api, state, args) -> None:
     state.write_text('proposals', f'profile-{args.scope}-{stamp}.md', render_sections(sections) + '\n')
     log(f'proposal written: {path} ({len(sections)} sections, {sum(len(s["content"]) for s in sections)} characters)')
     if args.apply:
-        apply_proposal(source, api, state, proposal)
+        apply_proposal(source, api, state, proposal, args)
     else:
         log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
 
 
-def apply_profile(source, api, state, proposal) -> None:
+def apply_profile(source, api, state, proposal, args) -> None:
     scope = proposal['scope']
     existing = profile_rows(source, scope)
-    archive(state, 'profile', scope, existing)
+    if rows_hash(existing) != proposal.get('base') and not args.force:
+        raise SystemExit(
+            'The profile has changed since this proposal was written. Build a new proposal, '
+            'or pass --force to replace the current profile anyway.'
+        )
+    record = archive(state, 'profile', scope, source.user_id, existing, chat_ids=proposal.get('chat_ids') or [])
     operations = [{'action': 'remove', 'id': row['id']} for row in existing]
     for index, section in enumerate(proposal['sections'], 1):
         operations.append(
@@ -729,8 +792,15 @@ def apply_profile(source, api, state, proposal) -> None:
                 'content': section['content'],
             }
         )
-    api.update_memories(operations)
-    state.mark_folded(proposal.get('chat_ids') or [])
+    results = api.update_memories(operations)
+    created = [
+        (result.get('memory') or {}).get('id')
+        for result in results or []
+        if isinstance(result, dict) and result.get('status') == 'created'
+    ]
+    # What this run added, so that a rollback removes exactly these rows and nothing else.
+    finish_archive(state, record, created_ids=[memory_id for memory_id in created if memory_id])
+    state.set_folded(proposal.get('chat_ids') or [])
     log(f'profile applied: {len(proposal["sections"])} sections written, {len(existing)} previous sections replaced')
 
 
@@ -810,11 +880,17 @@ def command_consolidate(source, api, state, args) -> None:
     proposal = {
         'kind': 'consolidate',
         'scope': args.scope,
+        'user_id': source.user_id,
         'created_at': int(time.time()),
         'model': args.model,
         'memories_before': len(rows),
         'memories_after': len(rows) - removed,
-        'groups': groups,
+        # Each group records what its sources said, so that a group whose sources were edited or
+        # deleted after the review is skipped instead of applied to something else.
+        'groups': [
+            {**group, 'sources': {value: content_hash(by_id[value]['content']) for value in group['ids']}}
+            for group in groups
+        ],
     }
     path = state.write('proposals', f'consolidate-{args.scope}-{stamp}.json', proposal)
     review = []
@@ -830,18 +906,33 @@ def command_consolidate(source, api, state, args) -> None:
         f'{len(rows)} -> {len(rows) - removed} memories, {sum(len(r["content"] or "") for r in rows)} -> {after} characters)'
     )
     if args.apply:
-        apply_proposal(source, api, state, proposal)
+        apply_proposal(source, api, state, proposal, args)
     else:
         log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
 
 
-def apply_consolidation(source, api, state, proposal) -> None:
+def apply_consolidation(source, api, state, proposal, args) -> None:
     scope = proposal['scope']
     rows = scope_context_rows(source, scope)
     by_id = {row['id']: row for row in rows}
-    groups = validate_consolidation(rows, proposal.get('groups'))
-    stale = len(proposal.get('groups') or []) - len(groups)
-    archive(state, 'consolidate', scope, rows)
+    groups, stale = [], 0
+    for group in proposal.get('groups') or []:
+        sources = group.get('sources') or {}
+        unchanged = (
+            bool(group.get('ids'))
+            and set(sources) == set(group['ids'])
+            and all(value in by_id and content_hash(by_id[value]['content']) == sources[value] for value in group['ids'])
+        )
+        if unchanged and str(group.get('content') or '').strip():
+            groups.append(group)
+        else:
+            stale += 1
+    if not groups:
+        log(f'nothing to apply: {stale} groups no longer match the stored memories')
+        return
+
+    affected = [by_id[value] for group in groups for value in group['ids']]
+    archive(state, 'consolidate', scope, source.user_id, affected)
     operations = []
     for group in groups:
         # The oldest source keeps its id and creation time and carries the merged text.
@@ -861,52 +952,91 @@ def apply_consolidation(source, api, state, proposal) -> None:
 # ---------------------------------------------------------------------------
 
 
-def archive(state: State, kind: str, scope: str, rows: list[dict]) -> str:
+def archive(state: State, kind: str, scope: str, user_id: str, rows: list[dict], chat_ids=None) -> dict:
+    """Save the rows an apply is about to change. Returns the record, with the path it was written to."""
     stamp = time.strftime('%Y%m%d-%H%M%S')
-    path = state.write('archive', f'{kind}-{scope}-{stamp}.json', {'kind': kind, 'scope': scope, 'archived_at': int(time.time()), 'rows': rows})
-    log(f'archived {len(rows)} memory rows: {path}')
-    return path
+    record = {
+        'kind': kind,
+        'scope': scope,
+        'user_id': user_id,
+        'archived_at': int(time.time()),
+        'rows': rows,
+        'created_ids': [],
+        'chat_ids': list(chat_ids or []),
+    }
+    record['path'] = state.write('archive', f'{kind}-{scope}-{stamp}.json', record)
+    log(f'archived {len(rows)} memory rows: {record["path"]}')
+    return record
 
 
-def apply_proposal(source, api, state, proposal) -> None:
+def finish_archive(state: State, record: dict, *, created_ids: list[str]) -> None:
+    record = {**record, 'created_ids': created_ids}
+    path = record.pop('path')
+    state.write('archive', os.path.basename(path), record)
+
+
+def apply_proposal(source, api, state, proposal, args) -> None:
+    if proposal.get('user_id') != source.user_id:
+        raise SystemExit('This proposal was written for another user.')
     if proposal.get('kind') == 'profile':
-        apply_profile(source, api, state, proposal)
+        apply_profile(source, api, state, proposal, args)
     elif proposal.get('kind') == 'consolidate':
-        apply_consolidation(source, api, state, proposal)
+        apply_consolidation(source, api, state, proposal, args)
     else:
         raise SystemExit('Unknown proposal kind.')
 
 
-def command_rollback(source, api, args) -> None:
-    """Put archived rows back exactly (ids, dates, meta), then rebuild the vector index.
+def command_rollback(source, api, state, args) -> None:
+    """Undo one apply: put its archived rows back exactly (ids, dates, meta) and remove what it added.
 
-    The memories API cannot restore ids or dates, so this writes the rows to the database
-    directly. Rows of the same kind and scope that are not in the archive are removed.
+    The memories API cannot restore ids or dates, so the rows are written to the database
+    directly, and the vector index is rebuilt afterwards. Rows the apply did not touch are left
+    alone, including memories added or edited since.
     """
     with open(args.archive, encoding='utf-8') as handle:
         data = json.load(handle)
+    if data.get('user_id') != source.user_id:
+        raise SystemExit('This archive belongs to another user.')
+    rows = data.get('rows') or []
+    created = [value for value in data.get('created_ids') or [] if value]
     if not args.yes:
-        raise SystemExit(f'This rewrites {len(data["rows"])} memory rows in the live database. Re-run with --yes.')
-    wants_profile = data['kind'] == 'profile'
+        raise SystemExit(
+            f'This restores {len(rows)} memory rows and removes {len(created)} in the live database. Re-run with --yes.'
+        )
+
     db = sqlite3.connect(source.path, timeout=60)
-    with db:
-        current = db.execute('select id, type, path from memory where user_id = ?', (source.user_id,)).fetchall()
-        for memory_id, memory_type, path in current:
-            scope, is_profile, _ = split_memory_path(path)
-            if scope != data['scope'] or is_profile != wants_profile:
-                continue
-            if not wants_profile and memory_type == 'user':
-                continue
-            db.execute('delete from memory where id = ?', (memory_id,))
-        for row in data['rows']:
-            db.execute(
-                'insert or replace into memory (id, user_id, type, path, content, meta, created_at, updated_at) '
-                'values (?, ?, ?, ?, ?, ?, ?, ?)',
-                (row['id'], source.user_id, row['type'], row['path'], row['content'], row['meta'], row['created_at'], row['updated_at']),
-            )
-    db.close()
+    try:
+        with db:
+            ids = [row['id'] for row in rows] + created
+            marks = ','.join('?' for _ in ids) or "''"
+            foreign = db.execute(
+                f'select count(*) from memory where id in ({marks}) and user_id != ?', (*ids, source.user_id)
+            ).fetchone()[0]
+            if foreign:
+                raise SystemExit('Some of these memory ids now belong to another user; nothing was changed.')
+            for memory_id in created:
+                db.execute('delete from memory where id = ? and user_id = ?', (memory_id, source.user_id))
+            for row in rows:
+                db.execute(
+                    'insert or replace into memory (id, user_id, type, path, content, meta, created_at, updated_at) '
+                    'values (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        row['id'],
+                        source.user_id,
+                        row['type'],
+                        row['path'],
+                        row['content'],
+                        row['meta'],
+                        row['created_at'],
+                        row['updated_at'],
+                    ),
+                )
+    finally:
+        db.close()
+    # The facts that went into a rolled-back profile are due again.
+    state.set_folded(data.get('chat_ids') or [], folded=False)
     api.request('POST', '/api/v1/memories/reset')
-    log(f'restored {len(data["rows"])} rows and rebuilt the memory vector index')
+    log(f'restored {len(rows)} rows, removed {len(created)}, and rebuilt the memory vector index')
 
 
 # ---------------------------------------------------------------------------
@@ -937,6 +1067,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--proposal', default=None)
     parser.add_argument('--archive', default=None)
     parser.add_argument('--yes', action='store_true')
+    parser.add_argument('--force', action='store_true', help='apply a profile proposal although the profile changed')
     return parser
 
 
@@ -958,7 +1089,7 @@ def main(argv=None) -> None:
         raise SystemExit('Invalid scope name.')
 
     source = Source(args.db, args.user_id)
-    state = State(args.state_dir or os.path.join(os.path.dirname(os.path.abspath(args.db)), 'memory_system'))
+    state = State(args.state_dir or os.path.join(os.path.dirname(os.path.abspath(args.db)), 'memory_system'), source.user_id)
 
     if args.command == 'plan':
         command_plan(source, state, args)
@@ -977,11 +1108,11 @@ def main(argv=None) -> None:
         if not args.proposal:
             raise SystemExit('--proposal is required')
         with open(args.proposal, encoding='utf-8') as handle:
-            apply_proposal(source, api, state, json.load(handle))
+            apply_proposal(source, api, state, json.load(handle), args)
     elif args.command == 'rollback':
         if not args.archive:
             raise SystemExit('--archive is required')
-        command_rollback(source, api, args)
+        command_rollback(source, api, state, args)
 
 
 if __name__ == '__main__':

@@ -43,7 +43,7 @@ def split_memory_path(path: str | None) -> tuple[str, bool, str]:
     if parts and parts[0].startswith(SCOPE_MARKER):
         # A marked segment is never global, even when malformed: fail closed.
         name = parts[0][len(SCOPE_MARKER) :].strip().lower()
-        scope = name if _SCOPE_RE.match(name) else INVALID_SCOPE
+        scope = name if _SCOPE_RE.match(name) and name != GLOBAL_SCOPE else INVALID_SCOPE
         parts = parts[1:]
     is_profile = bool(parts) and parts[0].strip().lower() == PROFILE_SEGMENT
     rest = '/'.join(parts[1:] if is_profile else parts)

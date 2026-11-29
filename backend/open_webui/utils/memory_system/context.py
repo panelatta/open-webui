@@ -15,6 +15,11 @@ or, with native tool calling, saved once as a hidden ``recall_memories`` tool re
 second case later turns receive only saved or recalled lines that were not sent before, so
 the profile and the recent-conversation snapshot stay frozen for the whole conversation and
 the prompt prefix remains cacheable.
+
+A context built for a private scope carries that scope in its opening tag. Before a
+conversation is replayed to a model, ``redact_foreign_memory_context`` blanks the saved
+contexts of scopes that model may not read, so switching models inside one conversation
+does not hand one scope's memories to another.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.utils.memory_system.history import (
     format_ts,
+    mark_chat_scope,
     private_chat_scopes,
     private_model_scopes,
     recent_conversations,
@@ -47,6 +53,11 @@ log = logging.getLogger(__name__)
 
 MEMORY_CONTEXT_OPEN = '<memory_context>'
 MEMORY_CONTEXT_CLOSE = '</memory_context>'
+MEMORY_CONTEXT_RE = re.compile(r'<memory_context(?:\s+scope="([^"]*)")?\s*>.*?</memory_context>', re.S)
+REDACTED_CONTEXT = '(Memory context of another assistant. It is not available in this conversation.)'
+RECALL_TOOL_NAME = 'recall_memories'
+# Enough to cover a personal memory store, so that rows outside the scope cannot crowd out the rest.
+MAX_VECTOR_RESULTS = 200
 
 ENABLE_KEY = 'memories.personal_context.enable'
 DEFAULTS = {
@@ -178,10 +189,19 @@ def render_profile(sections: list, char_limit: int) -> str:
 
 
 def unsent(lines: list[str], sent: str) -> list[str]:
-    return [line for line in lines if f'{line}\n' not in sent]
+    """Lines that are not, as whole lines, in the text already sent."""
+    seen = set(sent.split('\n'))
+    return [line for line in lines if line not in seen]
 
 
-async def _recall_context_lines(request, messages, user, candidates: dict, event_emitter, limit: int = 8) -> list[str]:
+def context_open_tag(scope: str) -> str:
+    # Every context names its scope, so that replay never has to guess whose memories it holds.
+    return f'<memory_context scope="{scope}">'
+
+
+async def _recall_context_lines(
+    request, messages, user, candidates: dict, event_emitter, limit: int = 8, total: int = 0
+) -> list[str]:
     """Vector recall over the context memories this model may read."""
     if not candidates:
         # Nothing to recall: skip the embedding call altogether.
@@ -207,8 +227,10 @@ async def _recall_context_lines(request, messages, user, candidates: dict, event
     try:
         from open_webui.routers.memories import QueryMemoryForm, query_memory
 
-        # Ask for more than needed: results outside the model's scope are dropped below.
-        results = await query_memory(request, QueryMemoryForm(content=query, k=limit * 3), user)
+        # The index holds every scope. Ask for all of it and drop what this model may not read,
+        # otherwise closer rows of another scope could push the readable ones out of the result.
+        k = min(max(total, limit), MAX_VECTOR_RESULTS)
+        results = await query_memory(request, QueryMemoryForm(content=query, k=k), user)
     except Exception as e:
         log.debug(e)
         await _emit_memory_search_status(event_emitter, 'Memory retrieval unavailable', done=True, error=True)
@@ -249,7 +271,10 @@ async def build_personal_context(
     config = await personal_context_config()
     tz = user_timezone(user)
     memories = await Memories.get_memories_by_user_id(user.id) or []
-    first_delivery = not sent
+    # A full snapshot is due unless one is still in the conversation: after compaction, or after the
+    # snapshot of another scope was blanked, only later additions may be left.
+    first_delivery = INTRO not in sent
+    open_tag = context_open_tag(scope)
 
     saved_lines = keep_newest_lines(
         [saved_memory_line(memory, tz) for memory in select_saved_memories(memories, scope)],
@@ -259,7 +284,7 @@ async def build_personal_context(
     relevant_lines = []
     if model_layer_enabled(model, 'relevant'):
         relevant_lines = await _recall_context_lines(
-            request, messages, user, select_context_memories(memories, scope), event_emitter
+            request, messages, user, select_context_memories(memories, scope), event_emitter, total=len(memories)
         )
         relevant_lines = keep_newest_lines(relevant_lines[::-1], config['memories.context_char_limit'])[::-1]
 
@@ -273,7 +298,12 @@ async def build_personal_context(
             parts.append(f'{RELEVANT_HEADING}\n{RELEVANT_INTRO}\n' + '\n'.join(new_relevant))
         if not parts:
             return ''
-        return f'{MEMORY_CONTEXT_OPEN}\n' + '\n\n'.join(parts) + f'\n{MEMORY_CONTEXT_CLOSE}'
+        return f'{open_tag}\n' + '\n\n'.join(parts) + f'\n{MEMORY_CONTEXT_CLOSE}'
+
+    chat_id = _current_chat_id(request)
+    if scope != GLOBAL_SCOPE:
+        # Remember that this conversation belongs to the scope, independently of the model's later fate.
+        await mark_chat_scope(chat_id, user.id, scope)
 
     parts = []
     if saved_lines:
@@ -301,7 +331,7 @@ async def build_personal_context(
                 user.id,
                 scope=scope,
                 chat_scopes=chat_scopes,
-                exclude_chat_id=_current_chat_id(request),
+                exclude_chat_id=chat_id,
                 max_chats=config['memories.personal_context.recent.max_chats'],
                 days=config['memories.personal_context.recent.days'],
             )
@@ -320,4 +350,85 @@ async def build_personal_context(
 
     if not parts:
         return ''
-    return f'{MEMORY_CONTEXT_OPEN}\n{INTRO}\n\n' + '\n\n'.join(parts) + f'\n{MEMORY_CONTEXT_CLOSE}'
+    return f'{open_tag}\n{INTRO}\n\n' + '\n\n'.join(parts) + f'\n{MEMORY_CONTEXT_CLOSE}'
+
+
+def _tool_message_text(message: dict) -> str:
+    content = message.get('content')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ''.join(str(item.get('text') or '') for item in content if isinstance(item, dict))
+    return ''
+
+
+def _blank_tool_message(message: dict) -> None:
+    content = message.get('content')
+    if isinstance(content, list):
+        kind = next((item.get('type') for item in content if isinstance(item, dict) and item.get('type')), 'text')
+        message['content'] = [{'type': kind, 'text': REDACTED_CONTEXT}]
+    else:
+        message['content'] = REDACTED_CONTEXT
+
+
+async def redact_foreign_memory_context(request, messages: list[dict], user, model: dict | None) -> int:
+    """Blank saved memory contexts that the model about to answer may not read.
+
+    Saved contexts are ordinary tool results in the conversation, so they are replayed to
+    whichever model answers next. A context names its scope in the opening tag; one without
+    a tag (saved before scopes existed, or by the stock code) takes the scope of the
+    conversation. Returns the number of contexts blanked. Never raises and fails closed: if
+    the scope of a context cannot be established, it is blanked.
+    """
+    try:
+        return await _redact_foreign_memory_context(request, messages, user, model)
+    except Exception:
+        log.exception('Could not check saved memory contexts; blanking all of them for this turn')
+        blanked = 0
+        for message in messages or []:
+            if isinstance(message, dict) and message.get('role') == 'tool' and 'memory_context' in _tool_message_text(message):
+                _blank_tool_message(message)
+                blanked += 1
+        return blanked
+
+
+async def _redact_foreign_memory_context(request, messages: list[dict], user, model: dict | None) -> int:
+    call_ids = {
+        tool_call.get('id')
+        for message in messages or []
+        for tool_call in message.get('tool_calls') or []
+        if (tool_call.get('function') or {}).get('name') == RECALL_TOOL_NAME
+    }
+    if not call_ids:
+        return 0
+
+    readable = visible_scopes(model_scope(model))
+    chat_scope = None
+    redacted = 0
+    for message in messages:
+        if message.get('role') != 'tool' or message.get('tool_call_id') not in call_ids:
+            continue
+        text = _tool_message_text(message)
+        matches = list(MEMORY_CONTEXT_RE.finditer(text))
+        if not matches:
+            continue
+
+        scopes = set()
+        for match in matches:
+            if match.group(1) is not None:
+                scopes.add(match.group(1) or '_invalid')
+                continue
+            if chat_scope is None:
+                try:
+                    chat_scopes = await private_chat_scopes(user.id, await private_model_scopes(request))
+                    chat_scope = chat_scopes.get(_current_chat_id(request), GLOBAL_SCOPE)
+                except Exception:
+                    log.exception('Could not establish the scope of a saved memory context; blanking it')
+                    chat_scope = '_invalid'
+            scopes.add(chat_scope)
+
+        if scopes <= readable:
+            continue
+        _blank_tool_message(message)
+        redacted += 1
+    return redacted

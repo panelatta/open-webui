@@ -36,6 +36,7 @@ def _run(
     reply=None,
     user_message='I like tea.',
     env_model_ids=None,
+    features=None,
 ):
     reply = reply or {'updates': [], 'adds': [{'content': 'User likes tea.'}]}
 
@@ -62,7 +63,7 @@ def _run(
         post_chat_memory.Memories, 'get_memories_by_user_id', AsyncMock(return_value=list(existing))
     )
 
-    metadata = {'chat_id': chat_id}
+    metadata = {'chat_id': chat_id, 'features': {'memory': True} if features is None else features}
     if task:
         metadata['task'] = task
     result = asyncio.run(
@@ -123,9 +124,14 @@ def test_extractor_skips_when_memories_are_disabled(monkeypatch):
         {'meta': {}},
         {'meta': {'memory_system': {'scope': 'pastor'}}},
         {'meta': {'memory_system': {'scope': 'pastor', 'extractor': {'enabled': False}}}},
+        {'meta': {**EXTRACTOR_META, 'capabilities': {'memory': False}}},
         {'chat_id': 'local:abc'},
+        {'chat_id': 'temporary:session:9f1c2d3e-0000-4000-8000-000000000000'},
+        {'chat_id': 'channel:abc'},
         {'chat_id': ''},
         {'task': 'title_generation'},
+        {'features': {}},
+        {'features': {'memory': False}},
     ],
 )
 def test_extractor_skips_turns_it_is_not_configured_for(monkeypatch, kwargs):
@@ -177,6 +183,24 @@ def test_extractor_only_sees_and_updates_memories_of_its_own_scope(monkeypatch):
     assert result == {'added': 0, 'updated': 1}
     operation = _operations(calls)[0]
     assert (operation.action, operation.id, operation.path, operation.type) == ('replace', 'mine', '@pastor', 'context')
+
+
+def test_a_fact_held_only_in_another_scope_is_not_a_duplicate(monkeypatch):
+    reply = {'updates': [], 'adds': [{'content': 'User likes tea.'}]}
+
+    elsewhere = [_memory('other', 'User likes tea.', path='@coach')]
+    assert _run(monkeypatch, existing=elsewhere, reply=reply)[0] == {'added': 1, 'updated': 0}
+
+    readable = [_memory('saved', 'User likes tea.', memory_type='user')]
+    assert _run(monkeypatch, existing=readable, reply=reply)[0] == {'added': 0, 'updated': 0}
+
+
+def test_extractor_asks_the_index_for_every_row_before_filtering_by_scope(monkeypatch):
+    existing = [_memory(f'g{i}', f'User fact {i}.') for i in range(40)] + [_memory('mine', 'User prays.', path='@pastor')]
+    _, calls = _run(monkeypatch, existing=existing, recalled=[f'g{i}' for i in range(40)] + ['mine'])
+
+    assert calls.query.await_args.args[1].k == 41
+    assert 'id=mine' in calls.completion.await_args.kwargs['form_data']['messages'][0]['content']
 
 
 def test_extractor_does_not_query_vectors_when_its_scope_is_empty(monkeypatch):

@@ -400,7 +400,14 @@ async def recall_memories(request, messages: list[dict], user, model: dict | Non
     from open_webui.utils.memory_system.context import build_personal_context, personal_context_enabled
 
     if await personal_context_enabled():
-        return await build_personal_context(request, messages, user, model, sent=sent, event_emitter=event_emitter)
+        try:
+            return await build_personal_context(
+                request, messages, user, model, sent=sent, event_emitter=event_emitter
+            )
+        except Exception:
+            # Memory is an aid: a turn goes ahead without it rather than fail.
+            log.exception('Personal context could not be built; continuing without memory context')
+            return ''
 
     query_config = await Config.get_many('memories.query_message_limit', 'memories.query_char_limit')
     query = build_memory_query(

@@ -4436,6 +4436,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     metadata['context_summary'] = context_summary
 
+    # Fork: a memory context saved by a model of another memory scope is not replayed to this one.
+    from open_webui.utils.memory_system.context import redact_foreign_memory_context
+
+    await redact_foreign_memory_context(request, form_data['messages'], user, model)
+
     # Added after compaction: it can summarize away the copy the model had, and it should not summarize this turn's.
     if use_builtin_tools and not metadata.get('assistant_message_id') and await memory_context_enabled(user, features):
         initial_output.extend(await preload_memory(request, form_data['messages'], user, model))

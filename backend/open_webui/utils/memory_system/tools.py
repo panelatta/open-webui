@@ -10,6 +10,8 @@ memory enabled while ``memories.personal_context.enable`` is on:
                                 context memories are only recalled a few at a time
 
 The functions are module-level on purpose: builtin tool specs are cached per function object.
+The model that is answering reaches them as ``__model__``, bound when the tools are built, because
+the request metadata keeps the first model of a side-by-side conversation for every reply.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.models.users import UserModel
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.memory_system.context import DEFAULTS, personal_context_enabled
+from open_webui.utils.memory_system.context import DEFAULTS, personal_context_enabled, select_saved_memories
 from open_webui.utils.memory_system.history import (
     format_ts,
     normalize_keywords,
@@ -61,7 +63,9 @@ def _error(message: str, **extra) -> str:
     return JSONCodec.dumps({'error': message, **extra}, ensure_ascii=False)
 
 
-def _tool_model(request, metadata) -> dict | None:
+def _tool_model(request, metadata, model: dict | None = None) -> dict | None:
+    if isinstance(model, dict):
+        return model
     metadata = metadata or getattr(getattr(request, 'state', None), 'metadata', None) or {}
     model = metadata.get('model')
     if isinstance(model, dict):
@@ -93,7 +97,13 @@ def find_saved_memory(text: str, memories: list):
         return exact[0], []
 
     if len(wanted) >= 4:
-        contained = [memory for memory, value in normalized if value and (wanted in value or value in wanted)]
+        # The request may quote part of a memory, or a memory with a few words around it. Either
+        # way the overlap must be substantial: a two-letter memory is "contained" in any sentence.
+        contained = [
+            memory
+            for memory, value in normalized
+            if wanted in value or (len(value) >= 4 and value in wanted and len(value) * 2 >= len(wanted))
+        ]
         if len(contained) == 1:
             return contained[0], []
         if len(contained) > 1:
@@ -115,6 +125,7 @@ async def bio(
     __request__: Request = None,
     __user__: dict = None,
     __metadata__: dict = None,
+    __model__: dict = None,
 ) -> str:
     """
     Persist information about the user across conversations. These are the user's saved memories,
@@ -152,7 +163,7 @@ async def bio(
         if not content and not forget:
             return _error('Nothing to do: pass `content` to save or `forget` to delete.')
 
-        scope = model_scope(_tool_model(__request__, __metadata__))
+        scope = model_scope(_tool_model(__request__, __metadata__, __model__))
         memories = await Memories.get_memories_by_user_id(user.id) or []
         writable = [
             memory
@@ -173,7 +184,9 @@ async def bio(
             operations.append({'action': 'remove', 'id': removed.id})
 
         remaining = [memory for memory in writable if memory is not removed]
-        used = sum(len(memory_label(memory)) + LINE_OVERHEAD for memory in remaining)
+        # Capacity is what the model is shown: every saved memory it can read shares one budget.
+        shown = [memory for memory in select_saved_memories(memories, scope) if memory is not removed]
+        used = sum(len(memory_label(memory)) + LINE_OVERHEAD for memory in shown)
         try:
             limit = max(250, int(await Config.get('memories.user_char_limit') or DEFAULTS['memories.user_char_limit']))
         except (TypeError, ValueError):
@@ -203,8 +216,8 @@ async def bio(
         return _error(str(e))
 
 
-async def _history_context(request, user: UserModel, metadata) -> tuple[str, dict]:
-    scope = model_scope(_tool_model(request, metadata))
+async def _history_context(request, user: UserModel, metadata, model: dict | None = None) -> tuple[str, dict]:
+    scope = model_scope(_tool_model(request, metadata, model))
     chat_scopes = await private_chat_scopes(user.id, await private_model_scopes(request))
     return scope, chat_scopes
 
@@ -219,6 +232,7 @@ async def personal_context_search(
     __user__: dict = None,
     __chat_id__: str = None,
     __metadata__: dict = None,
+    __model__: dict = None,
 ) -> str:
     """
     Search the user's past conversations for something they said or discussed before.
@@ -256,7 +270,7 @@ async def personal_context_search(
         if not terms:
             return _error('No usable search terms. Pass literal `keywords` of at least two characters.')
 
-        scope, chat_scopes = await _history_context(__request__, user, __metadata__)
+        scope, chat_scopes = await _history_context(__request__, user, __metadata__, __model__)
         try:
             count = max(1, min(int(count or 8), 20))
         except (TypeError, ValueError):
@@ -309,6 +323,7 @@ async def personal_context_open(
     __request__: Request = None,
     __user__: dict = None,
     __metadata__: dict = None,
+    __model__: dict = None,
 ) -> str:
     """
     Read one of the user's past conversations, after personal_context_search has found it.
@@ -328,7 +343,7 @@ async def personal_context_open(
     try:
         user = UserModel(**__user__)
         tz = user_timezone(user)
-        scope, chat_scopes = await _history_context(__request__, user, __metadata__)
+        scope, chat_scopes = await _history_context(__request__, user, __metadata__, __model__)
         conversation = await read_conversation(
             user.id,
             (conversation_id or '').strip(),
@@ -370,6 +385,7 @@ async def search_memories(
     __request__: Request = None,
     __user__: dict = None,
     __metadata__: dict = None,
+    __model__: dict = None,
 ) -> str:
     """
     Look up stored memories about the user by keyword. Only a few are recalled automatically each
@@ -387,7 +403,7 @@ async def search_memories(
         if user is None:
             return _error('User context not available')
 
-        scopes = visible_scopes(model_scope(_tool_model(__request__, __metadata__)))
+        scopes = visible_scopes(model_scope(_tool_model(__request__, __metadata__, __model__)))
         tz = user_timezone(user)
         memories = [
             memory
@@ -432,23 +448,30 @@ async def search_memories(
         return _error(str(e))
 
 
-async def personal_context_tools(model: dict | None, *, chats_enabled: bool = True) -> list | None:
+async def personal_context_tools(model: dict | None) -> list | None:
     """Memory tools for this model, or None when the personal context layer is switched off."""
     if not await personal_context_enabled():
         return None
 
-    scope = model_scope(model)
     tools = []
-
     # A model whose memories are written by the post-chat extractor does not also write them itself.
     if model_layer_enabled(model, 'bio', model_extractor_config(model) is None):
         tools.append(bio)
-
-    if scope != GLOBAL_SCOPE:
+    if model_scope(model) != GLOBAL_SCOPE:
         tools.append(search_memories)
+    return tools
+
+
+async def personal_history_tools(model: dict | None) -> list | None:
+    """Chat-history tools for this model, or None when the personal context layer is switched off.
+
+    While the layer is on, the stock chat tools are never offered: they search and open every
+    conversation regardless of scope. A model gets the scoped tools or none.
+    """
+    if not await personal_context_enabled():
+        return None
 
     history_search = await Config.get('memories.personal_context.history_search.enable', True)
-    if chats_enabled and (history_search is None or history_search) and model_layer_enabled(model, 'history_search'):
-        tools.extend([personal_context_search, personal_context_open])
-
-    return tools
+    if (history_search is None or history_search) and model_layer_enabled(model, 'history_search'):
+        return [personal_context_search, personal_context_open]
+    return []

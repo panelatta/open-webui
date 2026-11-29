@@ -49,6 +49,7 @@ PLAIN = _model()
         ('@', ('_invalid', False, '')),
         ('@bad name/x', ('_invalid', False, 'x')),
         ('pastor/notes', ('global', False, 'pastor/notes')),
+        ('@global/notes', ('_invalid', False, 'notes')),
     ],
 )
 def test_split_memory_path(path, expected):
@@ -142,6 +143,7 @@ def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conve
     calls = SimpleNamespace(
         query=AsyncMock(return_value=SimpleNamespace(ids=[list(recalled)])),
         recent=AsyncMock(return_value=list(conversations)),
+        mark=AsyncMock(return_value=True),
     )
 
     async def get_many(*keys):
@@ -151,6 +153,7 @@ def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conve
     monkeypatch.setattr(context.Memories, 'get_memories_by_user_id', AsyncMock(return_value=list(memories)))
     monkeypatch.setattr(context, 'private_model_scopes', AsyncMock(return_value={}))
     monkeypatch.setattr(context, 'private_chat_scopes', AsyncMock(return_value={}))
+    monkeypatch.setattr(context, 'mark_chat_scope', calls.mark)
     monkeypatch.setattr(context, 'recent_conversations', calls.recent)
     import open_webui.routers.memories as memories_router
 
@@ -170,7 +173,9 @@ RECENT = [{'id': 'c1', 'title': '备份方案', 'timestamp': NOW, 'messages': ['
 def test_full_context_for_a_global_model(monkeypatch):
     text, calls = _build(monkeypatch, PLAIN, recalled=['pc', 'gc', 'g1'], conversations=RECENT)
 
-    assert text.startswith('<memory_context>\n') and text.endswith('\n</memory_context>')
+    assert text.startswith('<memory_context scope="global">\n') and text.endswith('\n</memory_context>')
+    calls.mark.assert_not_awaited()
+    assert calls.query.await_args.args[1].k == len(MEMORIES)
     saved, profile, relevant, recent = (
         text.index(context.SAVED_HEADING),
         text.index(context.PROFILE_HEADING),
@@ -191,6 +196,8 @@ def test_full_context_for_a_global_model(monkeypatch):
 def test_full_context_for_a_scoped_model(monkeypatch):
     text, calls = _build(monkeypatch, PASTOR, recalled=['pc', 'other', 'gc'], conversations=RECENT)
 
+    assert text.startswith('<memory_context scope="pastor">\n')
+    calls.mark.assert_awaited_once_with('current', 'u1', 'pastor')
     assert 'User leads a small group.' in text and 'User prefers concise answers.' in text
     assert '- User prays in the morning.' in text and '- User uses a Mac.' in text
     assert '[信仰]\n每周参加聚会' in text
@@ -228,6 +235,89 @@ def test_later_turns_only_carry_lines_not_sent_before(monkeypatch):
     assert '- [2027-01-16] User moved to Tokyo.' in delta
     assert 'concise answers' not in delta
     assert context.PROFILE_HEADING not in delta and context.RECENT_HEADING not in delta
+    assert delta.startswith('<memory_context scope="global">\n')
+
+
+def test_a_full_snapshot_is_sent_again_when_only_later_additions_survive(monkeypatch):
+    # After compaction, or after another scope's snapshot was blanked, only a delta may be left.
+    survivor = '<memory_context scope="global">\n# Model Set Context (new or changed)\n- [2027-01-15] User prefers concise answers.\n</memory_context>\n'
+    text, calls = _build(monkeypatch, PLAIN, sent=survivor, conversations=RECENT)
+
+    assert context.INTRO in text and context.RECENT_HEADING in text
+    calls.recent.assert_awaited_once()
+
+
+def test_unsent_compares_whole_lines():
+    sent = '- Project - Oslo\n- [2027-01-15] User likes tea.\n'
+    assert context.unsent(['- Oslo', '- [2027-01-15] User likes tea.', '- User likes tea.'], sent) == [
+        '- Oslo',
+        '- User likes tea.',
+    ]
+
+
+def _replay(*blocks):
+    messages = [{'role': 'user', 'content': 'hi'}]
+    for index, block in enumerate(blocks):
+        messages.append(
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'fc{index}', 'function': {'name': 'recall_memories'}}]}
+        )
+        messages.append({'role': 'tool', 'tool_call_id': f'fc{index}', 'content': block})
+    messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'other', 'function': {'name': 'bio'}}]})
+    messages.append({'role': 'tool', 'tool_call_id': 'other', 'content': 'Model set context updated.'})
+    return messages
+
+
+def _redact(monkeypatch, model, messages, *, chat_scopes=None, fail=False):
+    lookup = AsyncMock(side_effect=RuntimeError('db down')) if fail else AsyncMock(return_value=chat_scopes or {})
+    monkeypatch.setattr(context, 'private_model_scopes', AsyncMock(return_value={}))
+    monkeypatch.setattr(context, 'private_chat_scopes', lookup)
+    request = SimpleNamespace(state=SimpleNamespace(metadata={'chat_id': 'current'}))
+    count = asyncio.run(context.redact_foreign_memory_context(request, messages, SimpleNamespace(id='u1'), model))
+    return count, [message['content'] for message in messages if message.get('role') == 'tool'], lookup
+
+
+PASTOR_BLOCK = '<memory_context scope="pastor">\n# Model Set Context\n- secret\n</memory_context>'
+GLOBAL_BLOCK = '<memory_context scope="global">\n# Model Set Context\n- public\n</memory_context>'
+LEGACY_BLOCK = '<memory_context>\n[User Memory]\n- old\n</memory_context>'
+
+
+def test_replay_blanks_contexts_of_scopes_the_model_cannot_read(monkeypatch):
+    count, contents, lookup = _redact(monkeypatch, PLAIN, _replay(PASTOR_BLOCK, GLOBAL_BLOCK))
+    assert count == 1
+    assert contents == [context.REDACTED_CONTEXT, GLOBAL_BLOCK, 'Model set context updated.']
+    lookup.assert_not_awaited()
+
+    count, contents, _ = _redact(monkeypatch, PASTOR, _replay(PASTOR_BLOCK, GLOBAL_BLOCK))
+    assert count == 0 and contents[:2] == [PASTOR_BLOCK, GLOBAL_BLOCK]
+
+    count, contents, _ = _redact(monkeypatch, _model(scope='coach'), _replay(PASTOR_BLOCK, GLOBAL_BLOCK))
+    assert count == 1 and contents[0] == context.REDACTED_CONTEXT
+
+
+def test_replay_gives_untagged_contexts_the_scope_of_their_conversation(monkeypatch):
+    count, contents, _ = _redact(monkeypatch, PLAIN, _replay(LEGACY_BLOCK), chat_scopes={'current': 'pastor'})
+    assert count == 1 and contents[0] == context.REDACTED_CONTEXT
+
+    count, contents, _ = _redact(monkeypatch, PASTOR, _replay(LEGACY_BLOCK), chat_scopes={'current': 'pastor'})
+    assert count == 0 and contents[0] == LEGACY_BLOCK
+
+    count, contents, _ = _redact(monkeypatch, PLAIN, _replay(LEGACY_BLOCK), chat_scopes={'other': 'pastor'})
+    assert count == 0 and contents[0] == LEGACY_BLOCK
+
+
+def test_replay_fails_closed_and_keeps_structured_content_shape(monkeypatch):
+    count, contents, _ = _redact(monkeypatch, PLAIN, _replay(LEGACY_BLOCK), fail=True)
+    assert count == 1 and contents[0] == context.REDACTED_CONTEXT
+
+    messages = _replay(PASTOR_BLOCK)
+    messages[2]['content'] = [{'type': 'input_text', 'text': PASTOR_BLOCK}]
+    _redact(monkeypatch, PLAIN, messages)
+    assert messages[2]['content'] == [{'type': 'input_text', 'text': context.REDACTED_CONTEXT}]
+
+    assert _redact(monkeypatch, PLAIN, [{'role': 'user', 'content': 'hi'}])[0] == 0
+    # Malformed history must not break the turn, and what looks like a memory context is blanked.
+    broken = [{'role': 'assistant', 'tool_calls': [{'id': 'x', 'function': {'name': 'recall_memories'}}]}, 'garbage']
+    assert asyncio.run(context.redact_foreign_memory_context(None, broken, SimpleNamespace(id='u1'), PLAIN)) == 0
 
 
 def test_empty_context_is_an_empty_string(monkeypatch):
@@ -257,7 +347,16 @@ def test_text_helpers():
     assert history.clean_text('<details type="reasoning">think</details> answer', assistant=True) == 'answer'
     assert history.to_seconds(NOW * 1000) == NOW and history.to_seconds(NOW * 10**9) == NOW
     assert history.parse_date('2027-01-15', timezone.utc) == NOW - 8 * 3600
+    assert history.parse_date('2027-01-15', timezone.utc, end_of_day=True) == NOW - 8 * 3600 + 86399
+    from zoneinfo import ZoneInfo
+
+    # 2026-11-01 has 25 hours in New York; the end of the day is still its last second.
+    new_york = ZoneInfo('America/New_York')
+    start = history.parse_date('2026-11-01', new_york)
+    assert history.parse_date('2026-11-01', new_york, end_of_day=True) - start == 25 * 3600 - 1
     assert history.parse_date('bad', timezone.utc) is None
+    assert history.bare_message_id('chat-1-msg-9', 'chat-1') == 'msg-9'
+    assert history.bare_message_id('msg-9', 'chat-1') == 'msg-9'
 
 
 # --- search ---------------------------------------------------------------------------------
@@ -301,6 +400,23 @@ def test_rank_conversations_matches_titles_and_honours_dates_and_scope():
     recent_only = history.rank_conversations(messages, chats, ['续航', '备份'], start_ts=NOW - 30 * DAY, now=NOW)
     assert [r['chat_id'] for r in recent_only] == ['c2']
     assert history.rank_conversations(messages, chats, [], now=NOW) == []
+
+
+def test_title_only_matches_are_dated_by_a_message_inside_the_range():
+    messages, chats = _corpus()
+    chats['c1']['updated_at'] = NOW  # touched long after its last message
+    result = history.rank_conversations(messages, chats, ['排查'], end_ts=NOW - 100 * DAY, now=NOW)[0]
+    assert result['chat_id'] == 'c1' and result['timestamp'] == NOW - 200 * DAY + 60
+
+
+def test_clip_around_keeps_a_deep_match_in_view():
+    text = 'a' * 3000 + ' 续航 ' + 'b' * 3000
+    assert '续航' not in history.clip(text, 1200)
+    clipped = history.clip_around(text, 1200, ['续航'])
+    assert '续航' in clipped and len(clipped) <= 1202
+    assert history.clip_around(text, 1200, []) == history.clip(text, 1200)
+    assert history.clip_around('short', 1200, ['x']) == 'short'
+    assert history._focus_terms(' 电池 续航 ') == ['电池 续航', '电池', '续航']
 
 
 def test_keywords_are_normalised_with_a_fallback_from_the_query():
@@ -352,6 +468,11 @@ def test_find_saved_memory():
     match, candidates = tools.find_saved_memory('completely unrelated text', memories)
     assert match is None
     assert tools.find_saved_memory('', memories) == (None, [])
+    # A tiny memory is "contained" in almost any request; that must not select it.
+    tiny = [_memory('r', 'R'), _memory('s', 'tea')]
+    assert tools.find_saved_memory('favorite color', tiny)[0] is None
+    assert tools.find_saved_memory('forget that I like tea, please', tiny)[0] is None
+    assert tools.find_saved_memory('tea', tiny)[0].id == 's'
 
 
 def _bio(monkeypatch, *, model=PLAIN, limit=20000, memories=None, **kwargs):
@@ -365,9 +486,10 @@ def _bio(monkeypatch, *, model=PLAIN, limit=20000, memories=None, **kwargs):
         'get_memories_by_user_id',
         AsyncMock(return_value=list(MEMORIES if memories is None else memories)),
     )
-    request = SimpleNamespace(state=SimpleNamespace(metadata={'model': model}))
+    # Request metadata keeps the first model of a side-by-side chat; the bound model must win.
+    request = SimpleNamespace(state=SimpleNamespace(metadata={'model': _model(scope='someone-else')}))
     user = {'id': 'u1', 'name': 'U', 'email': 'u@example.com', 'role': 'admin', 'last_active_at': 0, 'updated_at': 0, 'created_at': 0}
-    result = asyncio.run(tools.bio(__request__=request, __user__=user, **kwargs))
+    result = asyncio.run(tools.bio(__request__=request, __user__=user, __model__=model, **kwargs))
     operations = [op.model_dump() for call in update.await_args_list for op in call.args[1].operations]
     sources = [call.args[1].source for call in update.await_args_list]
     return result, operations, sources
@@ -413,21 +535,36 @@ def test_bio_skips_duplicates_and_refuses_when_full(monkeypatch):
     assert 'error' in json.loads(result) and operations == []
 
 
-def _tool_names(monkeypatch, model, *, enabled=True, history_search=True, chats_enabled=True):
+def test_bio_capacity_counts_every_saved_memory_the_model_is_shown(monkeypatch):
+    # A scoped model reads global saved memories too; they share the budget it writes into.
+    shown = sum(len(m.content) + tools.LINE_OVERHEAD for m in MEMORIES if m.id in {'g1', 'g2', 'p1'})
+    content = 'x' * 200
+    result, operations, _ = _bio(monkeypatch, model=_model(scope='pastor'), limit=shown + 210, content=content)
+    assert 'full' in json.loads(result)['error'] and operations == []
+    result, operations, _ = _bio(monkeypatch, model=_model(scope='pastor'), limit=shown + 220, content=content)
+    assert result.startswith(tools.BIO_SUCCESS) and len(operations) == 1
+
+
+def _tool_names(monkeypatch, selector, model, *, enabled=True, history_search=True):
     monkeypatch.setattr(tools, 'personal_context_enabled', AsyncMock(return_value=enabled))
     monkeypatch.setattr(tools.Config, 'get', AsyncMock(return_value=history_search))
-    result = asyncio.run(tools.personal_context_tools(model, chats_enabled=chats_enabled))
+    result = asyncio.run(selector(model))
     return None if result is None else [func.__name__ for func in result]
 
 
 def test_tool_selection(monkeypatch):
-    assert _tool_names(monkeypatch, PLAIN, enabled=False) is None
-    assert _tool_names(monkeypatch, PLAIN) == ['bio', 'personal_context_search', 'personal_context_open']
-    assert _tool_names(monkeypatch, PLAIN, chats_enabled=False) == ['bio']
-    assert _tool_names(monkeypatch, PLAIN, history_search=False) == ['bio']
-    assert _tool_names(monkeypatch, PASTOR, chats_enabled=False) == ['search_memories']
-    assert _tool_names(monkeypatch, _model(scope='pastor'), chats_enabled=False) == ['bio', 'search_memories']
-    assert _tool_names(monkeypatch, _model(layers={'bio': False, 'history_search': False})) == []
+    memory, chats = tools.personal_context_tools, tools.personal_history_tools
+    assert _tool_names(monkeypatch, memory, PLAIN, enabled=False) is None
+    assert _tool_names(monkeypatch, memory, PLAIN) == ['bio']
+    assert _tool_names(monkeypatch, memory, PASTOR) == ['search_memories']
+    assert _tool_names(monkeypatch, memory, _model(scope='pastor')) == ['bio', 'search_memories']
+    assert _tool_names(monkeypatch, memory, _model(layers={'bio': False})) == []
+
+    # With the layer on, the answer is the scoped tools or none; None hands back the stock tools.
+    assert _tool_names(monkeypatch, chats, PLAIN, enabled=False) is None
+    assert _tool_names(monkeypatch, chats, PLAIN) == ['personal_context_search', 'personal_context_open']
+    assert _tool_names(monkeypatch, chats, PLAIN, history_search=False) == []
+    assert _tool_names(monkeypatch, chats, _model(layers={'history_search': False})) == []
 
 
 def test_scoped_search_memories_never_returns_other_scopes(monkeypatch):
@@ -435,8 +572,9 @@ def test_scoped_search_memories_never_returns_other_scopes(monkeypatch):
     user = {'id': 'u1', 'name': 'U', 'email': 'u@example.com', 'role': 'admin', 'last_active_at': 0, 'updated_at': 0, 'created_at': 0}
 
     def search(model, query):
-        request = SimpleNamespace(state=SimpleNamespace(metadata={'model': model}))
-        return json.loads(asyncio.run(tools.search_memories(query=query, count=50, __request__=request, __user__=user)))
+        request = SimpleNamespace(state=SimpleNamespace(metadata={}))
+        result = tools.search_memories(query=query, count=50, __request__=request, __user__=user, __model__=model)
+        return json.loads(asyncio.run(result))
 
     everything = [row['content'] for row in search(PASTOR, '')]
     assert 'User prays in the morning.' in everything and 'User uses a Mac.' in everything
@@ -450,7 +588,8 @@ def test_scoped_search_memories_never_returns_other_scopes(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    'path', [None, 'work/tools', 'profile/01-工作', '@pastor', '@Pastor/family', '@pastor/profile/信仰', '@', '@bad name/x']
+    'path',
+    [None, 'work/tools', 'profile/01-工作', '@pastor', '@Pastor/family', '@pastor/profile/信仰', '@', '@bad name/x', '@global/x'],
 )
 def test_dream_script_uses_the_same_scope_rules(path):
     assert dream.split_memory_path(path) == scope.split_memory_path(path)
@@ -481,6 +620,14 @@ def test_dream_consolidation_only_accepts_well_formed_groups():
         {'ids': ['r3'], 'content': 'User fact 3, dated 2026-04.'},
     ]
     assert dream.validate_consolidation(rows, None) == []
+
+
+def test_dream_fingerprints_follow_ids_and_text():
+    rows = [{'id': 'a', 'content': 'x'}, {'id': 'b', 'content': 'y'}]
+    assert dream.rows_hash(rows) == dream.rows_hash(list(reversed(rows)))
+    assert dream.rows_hash(rows) != dream.rows_hash([{'id': 'a', 'content': 'x'}, {'id': 'b', 'content': 'z'}])
+    assert dream.rows_hash(rows) != dream.rows_hash(rows[:1])
+    assert dream.content_hash('x') != dream.content_hash('y') and dream.content_hash(None) == dream.content_hash('')
 
 
 def test_dream_consolidation_rejects_merges_that_grow_too_long():
