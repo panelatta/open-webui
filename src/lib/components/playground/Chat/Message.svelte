@@ -37,6 +37,9 @@
 			placeholder={$i18n.t(`Enter {{role}} message here`, {
 				role: message.role === 'user' ? $i18n.t('a user') : $i18n.t('an assistant')
 			})}
+			aria-label={$i18n.t(`Enter {{role}} message here`, {
+				role: message.role === 'user' ? $i18n.t('a user') : $i18n.t('an assistant')
+			})}
 			rows="1"
 			on:input={(e) => {
 				textAreaElement.style.height = '';
@@ -54,7 +57,7 @@
 
 	<div class=" pt-1">
 		<button
-			class=" group-hover:text-gray-500 dark:text-gray-500 dark:hover:text-gray-300 transition"
+			class=" group-hover:text-base-500 dark:text-base-500 dark:hover:text-base-300 transition"
 			aria-label={$i18n.t('Delete')}
 			on:click={() => {
 				onDelete();

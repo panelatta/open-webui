@@ -2,7 +2,6 @@
 	import { createEventDispatcher, getContext } from 'svelte';
 	import type { ModelControl } from '$lib/apis';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
-	import QuestionMarkCircle from '$lib/components/icons/QuestionMarkCircle.svelte';
 
 	const i18n: any = getContext('i18n');
 	const dispatch = createEventDispatcher<{ change: string }>();
@@ -22,23 +21,23 @@
 
 <div class="space-y-2 px-2 py-2 text-xs">
 	<div class="flex items-center gap-2">
-		<span class="text-gray-700 dark:text-gray-100">{control.label}</span>
-		<span class="min-w-0 flex-1 truncate text-gray-500 dark:text-gray-400">{label}</span>
 		{#if control.description}
-			<Tooltip content={control.description}>
+			<Tooltip as="span" content={control.description} allowHTML={false}>
 				<button
 					type="button"
-					aria-label={control.description}
-					class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+					class="cursor-help text-base-700 underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:text-base-100 dark:decoration-base-500"
 				>
-					<QuestionMarkCircle className="size-3.5" />
+					{control.label}
 				</button>
 			</Tooltip>
+		{:else}
+			<span class="text-base-700 dark:text-base-100">{control.label}</span>
 		{/if}
+		<span class="min-w-0 flex-1 truncate text-base-500 dark:text-base-400">{label}</span>
 	</div>
 	<div class="space-y-1">
 		<div
-			class="flex justify-between gap-2 text-[0.6875rem] text-gray-500 dark:text-gray-400"
+			class="flex justify-between gap-2 text-[0.6875rem] text-base-500 dark:text-base-400"
 			aria-hidden="true"
 		>
 			<span class="truncate">{options[0]?.[1].label}</span>
@@ -47,7 +46,7 @@
 		<div class="relative flex h-5 items-center">
 			<div class="pointer-events-none absolute inset-x-2.5 flex justify-between" aria-hidden="true">
 				{#each options as [key] (key)}
-					<span class="size-0.5 rounded-full bg-gray-400 dark:bg-gray-500"></span>
+					<span class="size-0.5 rounded-full bg-base-400 dark:bg-base-500"></span>
 				{/each}
 			</div>
 			<input
@@ -59,7 +58,7 @@
 				{disabled}
 				aria-label={control.label}
 				aria-valuetext={label}
-				class="control-slider h-5 w-full cursor-pointer appearance-none rounded-md bg-gray-100 outline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-gray-400 disabled:cursor-wait [--slider-fill:var(--color-gray-300)] dark:bg-gray-800 dark:[--slider-fill:var(--color-gray-600)]"
+				class="control-slider h-5 w-full border-y border-transparent bg-clip-padding cursor-pointer appearance-none rounded-md bg-base-100 outline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-base-400 disabled:cursor-wait [--slider-fill:var(--color-base-500)] dark:bg-base-800 dark:[--slider-fill:var(--color-base-600)]"
 				style:background-image={`linear-gradient(to right, var(--slider-fill) ${progress}%, transparent ${progress}%)`}
 				on:input={() => (editing = true)}
 				on:change={() => {
@@ -76,7 +75,7 @@
 		type="button"
 		disabled={disabled || !value}
 		on:click={() => dispatch('change', '')}
-		class="text-[0.6875rem] text-gray-500 transition enabled:hover:text-gray-900 dark:text-gray-400 dark:enabled:hover:text-gray-100"
+		class="text-[0.6875rem] text-base-500 transition enabled:hover:text-base-900 dark:text-base-400 dark:enabled:hover:text-base-100"
 	>
 		{$i18n.t('Default')}{#if control.options[control.default ?? '']?.label}{' · '}{control.options[
 				control.default ?? ''
@@ -87,17 +86,17 @@
 <style>
 	.control-slider::-webkit-slider-thumb {
 		appearance: none;
-		width: 1rem;
-		height: 1.25rem;
-		border-radius: 0.375rem;
+		width: 0.9375rem;
+		height: 1.1875rem;
+		border-radius: 0.25rem;
 		background: white;
 		box-shadow: 0 1px 3px #0003;
 	}
 	.control-slider::-moz-range-thumb {
-		width: 1rem;
-		height: 1.25rem;
+		width: 0.9375rem;
+		height: 1.1875rem;
 		border: 0;
-		border-radius: 0.375rem;
+		border-radius: 0.25rem;
 		background: white;
 		box-shadow: 0 1px 3px #0003;
 	}

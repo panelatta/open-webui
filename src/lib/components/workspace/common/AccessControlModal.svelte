@@ -30,14 +30,20 @@
 	export let onChange: (grants: AccessGrant[]) => void | Promise<void> = () => {};
 </script>
 
-<Modal size="sm" bind:show className="rounded-2xl bg-white dark:bg-gray-900">
+<Modal
+	ariaLabel={labels.title ?? $i18n.t('Access Control')}
+	size="sm"
+	bind:show
+	className="rounded-2xl bg-base-0 dark:bg-base-900"
+>
 	<div>
-		<div class="flex justify-between dark:text-gray-100 px-4 pt-3 pb-2">
+		<div class="flex justify-between dark:text-base-100 px-4 pt-3 pb-2">
 			<div class="text-sm font-medium self-center">
 				{labels.title ?? $i18n.t('Access Control')}
 			</div>
 			<button
-				class="self-center rounded-lg p-1 text-gray-500 transition hover:bg-gray-50 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-200"
+				aria-label={$i18n.t('Close')}
+				class="self-center rounded-lg py-1 text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200 px-0"
 				on:click={() => {
 					show = false;
 				}}
@@ -46,7 +52,7 @@
 			</button>
 		</div>
 
-		<div class="w-full px-4 pb-3 dark:text-white" inert={disabled} aria-busy={disabled}>
+		<div class="w-full px-4 pb-3 dark:text-base-0" inert={disabled} aria-busy={disabled}>
 			<AccessControl
 				bind:accessGrants
 				bind:accessControl

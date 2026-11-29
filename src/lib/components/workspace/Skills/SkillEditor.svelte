@@ -1,4 +1,10 @@
 <script lang="ts">
+	import { getPageContext, onTabLeave } from '$lib/utils/page';
+	const { goto, tab: pageTab } = getPageContext();
+
+	import CommentsDropdown from '$lib/components/comments/CommentsDropdown.svelte';
+	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
+	let comments: CommentsRequest | null = null;
 	import { v4 as uuidv4 } from 'uuid';
 	import { onMount, tick, getContext } from 'svelte';
 
@@ -17,10 +23,11 @@
 	let locale = '';
 	let meta: { i18n?: Record<string, Record<string, string>>; [key: string]: any } = {};
 	import { user } from '$lib/stores';
-	import { slugify, parseFrontmatter, formatSkillName } from '$lib/utils';
+	import { slugify, formatSkillName } from '$lib/utils';
+	import { parseFrontmatter } from '$lib/utils/frontmatter';
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import { updateSkillAccessGrants } from '$lib/apis/skills';
-	import { goto, beforeNavigate } from '$app/navigation';
+	import { beforeNavigate } from '$app/navigation';
 	import SkillFiles from './SkillFiles.svelte';
 	import VersionDiff from '../common/VersionDiff.svelte';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
@@ -86,8 +93,13 @@
 			discard = true;
 		} else action();
 	};
+	onTabLeave(async () => {
+		// a save right before leaving has not updated dirty yet
+		await tick();
+		return !dirty || window.confirm($i18n.t('Discard unsaved skill changes?'));
+	});
 	beforeNavigate(({ cancel }) => {
-		if (dirty && !window.confirm('Discard unsaved skill changes?')) cancel();
+		if (dirty && !window.confirm($i18n.t('Discard unsaved skill changes?'))) cancel();
 	});
 	const loadHistory = async () => {
 		historyLoading = true;
@@ -216,7 +228,7 @@
 			});
 			remember();
 			await goto(`/workspace/skills/edit?id=${result.id}`);
-			window.location.reload();
+			if (!pageTab) window.location.reload();
 		} catch (error) {
 			toast.error(skillError(error));
 		}
@@ -224,6 +236,7 @@
 
 	let accessGrants: any[] = [];
 	let showAccessControlModal = false;
+	let savedAccessGrants: any[] = [];
 	const handleContentChange = (path: string, content: string) => {
 		if (edit || path !== 'SKILL.md') return;
 		const fields = parseFrontmatter(content);
@@ -301,7 +314,7 @@
 
 <ConfirmDialog
 	bind:show={discard}
-	title="Discard unsaved changes?"
+	title={$i18n.t('Discard unsaved changes?')}
 	on:confirm={() => {
 		remember();
 		discardAction();
@@ -329,9 +342,11 @@
 	onChange={async () => {
 		if (edit && skill?.id) {
 			try {
-				await updateSkillAccessGrants(localStorage.token, skill.id, accessGrants);
+				const saved = await updateSkillAccessGrants(localStorage.token, skill.id, accessGrants);
+				savedAccessGrants = structuredClone(saved.access_grants);
 				toast.success($i18n.t('Saved'));
 			} catch (error) {
+				accessGrants = structuredClone(savedAccessGrants);
 				toast.error(`${error}`);
 			}
 		}
@@ -346,7 +361,7 @@
 	>
 		<div class="flex shrink-0 items-center justify-between gap-2">
 			<button
-				class="flex h-6 w-fit shrink-0 items-center gap-1 whitespace-nowrap rounded-md text-xs text-gray-400 transition-colors duration-75 hover:text-gray-700 dark:text-gray-600 dark:hover:text-gray-300"
+				class="flex h-6 w-fit shrink-0 items-center gap-1 whitespace-nowrap rounded-md text-xs text-base-400 transition-colors duration-75 hover:text-base-700 dark:text-base-600 dark:hover:text-base-300"
 				type="button"
 				on:click={() => {
 					goto('/workspace/skills');
@@ -356,11 +371,25 @@
 				<span>{$i18n.t('Back')}</span>
 			</button>
 			<div class="flex shrink-0 items-center gap-1 pr-0.5">
+				{#if edit && skill?.id}<CommentsDropdown
+						bind:view={comments}
+						deepLink
+						wrapperClassName="me-2"
+						resource={{ resource_type: 'skill', resource_id: skill.id }}
+					/>{/if}
 				<LanguageModeSelect bind:value={locale} translatedLocales={Object.keys(meta.i18n ?? {})} />
+
 				{#if !disabled}
-					<AccessButton on:click={() => (showAccessControlModal = true)} />
+					{#if $user?.permissions?.sharing?.skills || $user?.role === 'admin'}
+						<AccessButton
+							on:click={() => {
+								savedAccessGrants = structuredClone(accessGrants);
+								showAccessControlModal = true;
+							}}
+						/>
+					{/if}
 				{:else}
-					<span class="rounded-lg bg-gray-100 px-2 py-1 text-xs text-gray-500 dark:bg-gray-850">
+					<span class="rounded-lg bg-base-100 px-2 py-1 text-xs text-base-500 dark:bg-base-850">
 						{$i18n.t('Read Only')}
 					</span>
 				{/if}
@@ -380,7 +409,7 @@
 				/>
 			</Tooltip>
 
-			<div class="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-gray-500">
+			<div class="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-base-500">
 				<Tooltip
 					className="flex min-w-0 flex-1 items-center"
 					content={$i18n.t('e.g. Step-by-step instructions for code reviews')}
@@ -408,7 +437,7 @@
 						placement="top-start"
 					>
 						<input
-							class="w-full bg-transparent font-mono outline-hidden disabled:text-gray-500"
+							class="w-full bg-transparent font-mono outline-hidden disabled:text-base-500"
 							type="text"
 							placeholder={$i18n.t('Skill ID')}
 							aria-label={$i18n.t('Skill ID')}
@@ -425,16 +454,16 @@
 				role="alert"
 				class="flex flex-wrap gap-3 bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-100"
 			>
-				<span>This skill has a newer version. Your draft is preserved.</span><button
+				<span>{$i18n.t('This skill has a newer version. Your draft is preserved.')}</span><button
 					type="button"
-					on:click={() => confirmDiscard(reload)}>Reload latest</button
-				><button type="button" on:click={saveCopy}>Save draft as copy</button><button
+					on:click={() => confirmDiscard(reload)}>{$i18n.t('Reload latest')}</button
+				><button type="button" on:click={saveCopy}>{$i18n.t('Save draft as copy')}</button><button
 					type="button"
-					on:click={() => (conflict = false)}>Keep editing</button
+					on:click={() => (conflict = false)}>{$i18n.t('Keep editing')}</button
 				>
 			</div>{/if}
 		<div
-			class="min-h-0 flex-1 overflow-hidden rounded-2xl border border-gray-100/50 bg-gray-50/60 dark:border-white/[0.025] dark:bg-white/[0.03]"
+			class="min-h-0 flex-1 overflow-hidden rounded-2xl border border-base-100/50 bg-base-50/60 dark:border-base-0/[0.025] dark:bg-base-0/[0.03]"
 		>
 			{#if historyDiff}
 				<VersionDiff
@@ -484,8 +513,8 @@
 								>
 									<button
 										type="button"
-										aria-label="Select version"
-										class="flex h-7 max-w-full items-center gap-2 rounded-lg bg-transparent px-2 text-xs text-gray-500 transition hover:text-gray-900 dark:hover:text-gray-100"
+										aria-label={$i18n.t('Select version')}
+										class="flex h-7 max-w-full items-center gap-2 rounded-lg bg-transparent px-2 text-xs text-base-500 transition hover:text-base-900 dark:hover:text-base-100"
 									>
 										<span class="truncate"
 											>{historical
@@ -509,10 +538,10 @@
 												onSelect={() => chooseVersion(currentVersionId!)}
 											/>
 											{#if historyLoading || historyError || history.some((entry) => entry.id !== currentVersionId)}
-												<hr class="border-gray-100 dark:border-gray-800" />
+												<hr class="border-base-100 dark:border-base-800" />
 											{/if}
 											{#if historyLoading}
-												<div class="flex items-center gap-2 px-2 py-2 text-xs text-gray-500">
+												<div class="flex items-center gap-2 px-2 py-2 text-xs text-base-500">
 													<Spinner className="size-3" />{$i18n.t('Loading...')}
 												</div>
 											{:else if historyError}
@@ -533,14 +562,14 @@
 													/>
 												{:else}
 													{#if historyPage > 1}
-														<div class="px-2 py-2 text-xs text-gray-500">
+														<div class="px-2 py-2 text-xs text-base-500">
 															{$i18n.t('No more versions')}
 														</div>
 													{/if}
 												{/each}
 											{/if}
 											{#if historyPage > 1 || history.length === 20}
-												<hr class="border-gray-100 dark:border-gray-800" />
+												<hr class="border-base-100 dark:border-base-800" />
 												<div class="flex justify-between px-2 py-1 text-xs">
 													<button
 														type="button"
@@ -584,13 +613,13 @@
 
 		{#if historical}
 			<div
-				class="flex w-full shrink-0 flex-wrap items-center gap-2 px-1 py-2 text-xs text-gray-500"
+				class="flex w-full shrink-0 flex-wrap items-center gap-2 px-1 py-2 text-xs text-base-500"
 			>
 				<span class="mr-auto">{$i18n.t('Read Only')}</span>
 				<div class="ml-auto flex flex-wrap justify-end gap-2">
 					<button
 						type="button"
-						class="flex h-7 items-center rounded-lg bg-gray-100 px-2.5 text-xs text-gray-700 disabled:opacity-60 dark:bg-gray-850 dark:text-gray-200"
+						class="flex h-7 items-center rounded-lg bg-base-100 px-2.5 text-xs text-base-700 disabled:opacity-60 dark:bg-base-850 dark:text-base-200"
 						disabled={comparing || !!historyDiff}
 						on:click={compareToCurrent}
 						>{#if comparing}<Spinner className="mr-1.5 size-3" />{/if}{$i18n.t(
@@ -599,7 +628,7 @@
 					>
 					{#if !disabled}<button
 							type="button"
-							class="flex h-7 items-center rounded-lg bg-gray-900 px-2.5 text-xs text-white transition hover:bg-black dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white"
+							class="flex h-7 items-center rounded-lg bg-base-900 px-2.5 text-xs text-base-0 transition hover:bg-base-1000 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
 							on:click={setProductionVersion}>{$i18n.t('Set as Production')}</button
 						>{/if}
 				</div>
@@ -610,12 +639,12 @@
 			<div class="flex shrink-0 justify-end gap-3 py-2">
 				<input
 					class="min-w-0 flex-1 bg-transparent px-2 text-xs outline-hidden"
-					placeholder="Describe this change"
-					aria-label="Commit message"
+					placeholder={$i18n.t('Describe this change')}
+					aria-label={$i18n.t('Commit message')}
 					bind:value={commitMessage}
 				/>
 				<button
-					class="flex h-7 items-center gap-1.5 rounded-lg bg-gray-900 px-2.5 text-xs text-white transition hover:bg-black disabled:opacity-60 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white"
+					class="flex h-7 items-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
 					type="submit"
 					disabled={loading || !fileEditor}
 				>

@@ -1,10 +1,15 @@
 <script lang="ts">
+	import { getPageContext } from '$lib/utils/page';
+	const { goto } = getPageContext();
+
+	import CommentsDropdown from '$lib/components/comments/CommentsDropdown.svelte';
+	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
+	let comments: CommentsRequest | null = null;
 	import { toast } from 'svelte-sonner';
 	import { getContext, onMount, tick } from 'svelte';
 
 	const i18n = getContext<any>('i18n');
 
-	import { goto } from '$app/navigation';
 	import VersionDiff from '$lib/components/workspace/common/VersionDiff.svelte';
 	import ToolHistory from './ToolHistory.svelte';
 	import { getToolHistoryDiff } from '$lib/apis/tools';
@@ -35,6 +40,7 @@
 
 	let showConfirm = false;
 	let showAccessControlModal = false;
+	let savedAccessGrants: any[] = [];
 
 	export let edit = false;
 	export let clone = false;
@@ -252,7 +258,7 @@ class Tools:
 				name,
 				meta: { ...meta, i18n: pruneEmptyLocaleEntries(meta.i18n) },
 				content,
-				access_grants: accessGrants
+				...(!edit ? { access_grants: accessGrants } : {})
 			});
 			if (saved) {
 				if (saved.version_id && saved.content !== undefined) await applyProduction(saved);
@@ -299,9 +305,11 @@ class Tools:
 	onChange={async () => {
 		if (edit && id) {
 			try {
-				await updateToolAccessGrants(localStorage.token, id, accessGrants);
+				const saved = await updateToolAccessGrants(localStorage.token, id, accessGrants);
+				savedAccessGrants = structuredClone(saved.access_grants);
 				toast.success($i18n.t('Saved'));
 			} catch (error: any) {
+				accessGrants = structuredClone(savedAccessGrants);
 				toast.error(`${error}`);
 			}
 		}
@@ -324,7 +332,7 @@ class Tools:
 		<div class="flex shrink-0 items-center justify-between gap-2">
 			<div class="flex min-w-0 items-center gap-3">
 				<button
-					class="flex h-6 w-fit shrink-0 items-center gap-1 whitespace-nowrap rounded-md text-xs text-gray-400 transition-colors duration-75 hover:text-gray-700 dark:text-gray-600 dark:hover:text-gray-300"
+					class="flex h-6 w-fit shrink-0 items-center gap-1 whitespace-nowrap rounded-md text-xs text-base-400 transition-colors duration-75 hover:text-base-700 dark:text-base-600 dark:hover:text-base-300"
 					type="button"
 					on:click={() => {
 						goto('/workspace/tools');
@@ -333,6 +341,7 @@ class Tools:
 					<ChevronLeft className="size-3" strokeWidth="2" />
 					<span>{$i18n.t('Back')}</span>
 				</button>
+
 				{#if edit && version_id}
 					<ToolHistory
 						bind:this={historyControl}
@@ -347,18 +356,28 @@ class Tools:
 				{/if}
 			</div>
 			<div class="flex shrink-0 items-center gap-1 pr-0.5">
+				{#if edit && id}<CommentsDropdown
+						bind:view={comments}
+						deepLink
+						wrapperClassName="me-2"
+						resource={{ resource_type: 'tool', resource_id: id }}
+					/>{/if}
 				<LanguageModeSelect
 					bind:value={locale}
 					translatedLocales={Object.keys(
 						pruneEmptyLocaleEntries(selected ? selected.snapshot.meta.i18n : meta.i18n)
 					)}
 				/>
-				<AccessButton
-					disabled={!!selected || loading || selecting || promoting}
-					on:click={() => {
-						showAccessControlModal = true;
-					}}
-				/>
+
+				{#if $user?.permissions?.sharing?.tools || $user?.role === 'admin'}
+					<AccessButton
+						disabled={!!selected || loading || selecting || promoting}
+						on:click={() => {
+							savedAccessGrants = structuredClone(accessGrants);
+							showAccessControlModal = true;
+						}}
+					/>
+				{/if}
 			</div>
 		</div>
 
@@ -387,7 +406,7 @@ class Tools:
 					{/if}
 				</Tooltip>
 
-				<div class="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-gray-500">
+				<div class="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-base-500">
 					{#if edit}
 						<div class="shrink-0 truncate font-mono" title={id}>
 							{id}
@@ -399,7 +418,7 @@ class Tools:
 							placement="top-start"
 						>
 							<input
-								class="w-full bg-transparent font-mono outline-hidden disabled:text-gray-500"
+								class="w-full bg-transparent font-mono outline-hidden disabled:text-base-500"
 								type="text"
 								placeholder={$i18n.t('Tool ID')}
 								aria-label={$i18n.t('Tool ID')}
@@ -491,6 +510,7 @@ class Tools:
 					value={selected.snapshot.content}
 					lang="python"
 					readOnly
+					ariaLabel={$i18n.t('Code Editor')}
 					className="text-[0.6875rem]"
 				/>
 			{/if}
@@ -500,6 +520,7 @@ class Tools:
 					value={content}
 					readOnly={!!selected || selecting || promoting}
 					lang="python"
+					ariaLabel={$i18n.t('Code Editor')}
 					{boilerplate}
 					className="text-[0.6875rem]"
 					onChange={(e: string) => {
@@ -526,7 +547,7 @@ class Tools:
 			</div>
 		</div>
 
-		<div class="shrink-0 py-2 text-xs text-gray-500">
+		<div class="shrink-0 py-2 text-xs text-base-500">
 			<div class="flex items-center justify-between gap-3">
 				<Tooltip
 					className="min-w-0 flex-1"
@@ -542,7 +563,7 @@ class Tools:
 						{#if !comparison}
 							<button
 								type="button"
-								class="flex h-7 shrink-0 items-center gap-1.5 text-xs text-gray-500 hover:text-gray-900 dark:hover:text-gray-100"
+								class="flex h-7 shrink-0 items-center gap-1.5 text-xs text-base-500 hover:text-base-900 dark:hover:text-base-100"
 								disabled={comparing || promoting || selecting}
 								on:click={compareToCurrent}
 							>
@@ -551,7 +572,7 @@ class Tools:
 						{/if}
 						<button
 							type="button"
-							class="flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-gray-900 px-2.5 text-xs text-white disabled:opacity-60 dark:bg-gray-100 dark:text-gray-900"
+							class="flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs text-base-0 disabled:opacity-60 dark:bg-base-100 dark:text-base-900"
 							disabled={promoting || selecting}
 							on:click={() => historyControl?.requestPromotion()}
 						>
@@ -559,14 +580,14 @@ class Tools:
 						</button>
 					{:else}
 						<input
-							class="w-32 min-w-0 flex-1 border-0 bg-transparent text-xs outline-hidden placeholder:text-gray-400"
+							class="w-32 min-w-0 flex-1 border-0 bg-transparent text-xs outline-hidden placeholder:text-base-400"
 							aria-label={$i18n.t('Describe this change')}
 							placeholder={$i18n.t('Describe this change')}
 							bind:value={commitMessage}
 							disabled={loading}
 						/>
 						<button
-							class="flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-gray-900 px-2.5 text-xs text-white transition hover:bg-black disabled:opacity-60 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white"
+							class="flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
 							type="submit"
 							disabled={loading || selecting || promoting || (edit && !changed)}
 						>
@@ -588,7 +609,7 @@ class Tools:
 		submitHandler();
 	}}
 >
-	<div class="text-sm text-gray-500">
+	<div class="text-sm text-base-500">
 		<div class=" bg-yellow-500/20 text-yellow-700 dark:text-yellow-200 rounded-lg px-4 py-3">
 			<div>{$i18n.t('Please carefully review the following warnings:')}</div>
 

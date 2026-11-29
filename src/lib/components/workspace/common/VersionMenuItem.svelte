@@ -5,6 +5,7 @@
 	import { user } from '$lib/stores';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import ProfileImage from '$lib/components/chat/Messages/ProfileImage.svelte';
+	import ProfilePreview from '$lib/components/channel/Messages/Message/ProfilePreview.svelte';
 	import Check from '$lib/components/icons/Check.svelte';
 	import GarbageBin from '$lib/components/icons/GarbageBin.svelte';
 	import EllipsisHorizontal from '$lib/components/icons/EllipsisHorizontal.svelte';
@@ -35,25 +36,27 @@
 </script>
 
 <div
-	class="group flex h-[1.6875rem] w-full items-center rounded-xl hover:bg-gray-50/60 dark:hover:bg-gray-800/60"
+	class="group flex h-[1.6875rem] w-full items-center rounded-xl hover:bg-base-50/60 dark:hover:bg-base-800/60"
 >
+	<div class="ml-2 mr-2 flex shrink-0">
+		<ProfilePreview user={{ id: authorId, name: author }}>
+			<ProfileImage
+				src={authorId ? `/api/v1/users/${authorId}/profile/image` : '/user.png'}
+				className="size-4 shrink-0 rounded-full!"
+			/>
+		</ProfilePreview>
+	</div>
 	<button
 		type="button"
 		role="menuitemradio"
 		aria-label={status || message}
 		aria-checked={selected}
-		class="flex h-full min-w-0 flex-1 items-center gap-2 rounded-xl px-2 text-left"
+		class="flex h-full min-w-0 flex-1 items-center gap-2 rounded-xl pr-2 text-left"
 		title={entry
 			? `${entry.id}${date ? ` · ${date.toLocaleString($i18n.language)}` : ''}`
 			: undefined}
 		on:click={onSelect}
 	>
-		<Tooltip as="span" className="flex shrink-0" content={author} allowHTML={false}>
-			<ProfileImage
-				src={authorId ? `/api/v1/users/${authorId}/profile/image` : '/user.png'}
-				className="size-4 shrink-0 rounded-full!"
-			/>
-		</Tooltip>
 		<Tooltip as="span" className="block min-w-0 flex-1" content={message} allowHTML={false}>
 			<span class="block truncate text-xs">{message}</span>
 		</Tooltip>
@@ -64,12 +67,12 @@
 				content={date.toLocaleString($i18n.language)}
 				allowHTML={false}
 			>
-				<time datetime={date.toISOString()} class="whitespace-nowrap text-[0.625rem] text-gray-400">
+				<time datetime={date.toISOString()} class="whitespace-nowrap text-[0.625rem] text-base-400">
 					{dayjs(date).locale(getDayjsLocale($i18n.language)).fromNow()}
 				</time>
 			</Tooltip>
 		{/if}
-		{#if status && entry}<span class="shrink-0 text-[0.625rem] text-gray-400">{status}</span>{/if}
+		{#if status && entry}<span class="shrink-0 text-[0.625rem] text-base-400">{status}</span>{/if}
 		{#if selected}<Check className="size-3.5 shrink-0 text-blue-500" />{/if}
 	</button>
 	{#if onDelete || deleteDisabledReason}
@@ -77,7 +80,7 @@
 			<button
 				type="button"
 				aria-label={$i18n.t('More Options')}
-				class="mr-0.5 flex size-6 shrink-0 items-center justify-center rounded-lg text-gray-400 hover:text-gray-900 dark:hover:text-gray-100"
+				class="mr-0.5 flex size-6 shrink-0 items-center justify-center rounded-lg text-base-400 hover:text-base-900 dark:hover:text-base-100"
 				><EllipsisHorizontal className="size-3.5" /></button
 			>
 			<div slot="content">

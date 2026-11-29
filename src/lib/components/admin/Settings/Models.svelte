@@ -1,4 +1,7 @@
 <script lang="ts">
+	import Comments from '$lib/components/comments/Comments.svelte';
+	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
+	let comments: CommentsRequest | null = null;
 	import { marked } from 'marked';
 	import Sortable from 'sortablejs';
 	import fileSaver from 'file-saver';
@@ -43,6 +46,7 @@
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import ManageModelsModal from './Models/ManageModelsModal.svelte';
 	import ModelDefaultsPanel from './Models/ModelDefaultsPanel.svelte';
+	import RouterModelsPanel from './Models/RouterModelsPanel.svelte';
 	import ModelMenu from '$lib/components/admin/Settings/Models/ModelMenu.svelte';
 	import EllipsisHorizontal from '$lib/components/icons/EllipsisHorizontal.svelte';
 	import EyeSlash from '$lib/components/icons/EyeSlash.svelte';
@@ -67,8 +71,9 @@
 	import DropdownMenu from '$lib/components/common/DropdownMenu.svelte';
 	import AdminViewSelector from './Models/AdminViewSelector.svelte';
 	import TagSelector from '$lib/components/workspace/common/TagSelector.svelte';
+	import { isMachine } from '$lib/utils/machines';
 
-	type ModelListItem = { id: string; name?: string };
+	type ModelListItem = { id: string; name?: string; owned_by?: string };
 
 	let shiftKey = false;
 
@@ -94,7 +99,7 @@
 	let availableModelIds = new Set<string>();
 
 	let filteredModels = [];
-	let selectedModelId = null;
+	let selectedModelId: string | null = null;
 
 	let showManageModal = false;
 	let showResetModal = false;
@@ -149,7 +154,7 @@
 		if (isSharedModel(model)) {
 			return 'text-[#4f6f93] dark:text-[#8ba6c6]';
 		}
-		return 'text-gray-500 dark:text-gray-400';
+		return 'text-base-500 dark:text-base-400';
 	};
 
 	$: defaultModelIdSet = new Set(defaultModelIds);
@@ -164,8 +169,9 @@
 			.filter((m) => {
 				if (viewOption === 'available') return availableModelIds.has(m.id) || isPresetModel(m);
 				if (viewOption === 'unavailable') return !availableModelIds.has(m.id) && !isPresetModel(m);
-				if (viewOption === 'base') return !isPresetModel(m);
+				if (viewOption === 'base') return availableModelIds.has(m.id) && !isPresetModel(m);
 				if (viewOption === 'workspace') return isPresetModel(m);
+				if (viewOption === 'router') return m?.owned_by === 'router';
 				if (viewOption === 'enabled') return m?.is_active ?? true;
 				if (viewOption === 'disabled') return !(m?.is_active ?? true);
 				if (viewOption === 'visible') return !(m?.meta?.hidden ?? false);
@@ -274,22 +280,29 @@
 	const init = async () => {
 		models = null;
 
-		modelsConfig = await getModelsConfig(localStorage.token);
+		[modelsConfig, savedModels, allModels] = await Promise.all([
+			getModelsConfig(localStorage.token),
+			getAllModels(localStorage.token),
+			getModels(localStorage.token)
+		]);
+		_models.set(allModels);
+
 		modelOrderList = modelsConfig?.MODEL_ORDER_LIST ?? [];
 		defaultModelIds = (modelsConfig?.DEFAULT_MODELS ?? '').split(',').filter((id) => id);
 		defaultPinnedModelIds = (modelsConfig?.DEFAULT_PINNED_MODELS ?? '')
 			.split(',')
 			.filter((id) => id);
 
-		savedModels = await getAllModels(localStorage.token);
+		savedModels = savedModels.filter((model: ModelListItem) => !model.id.startsWith('agent:'));
 		tags = [...new Set(savedModels.flatMap(modelTags))].sort();
 		if (selectedTag && !tags.includes(selectedTag)) {
 			selectedTag = '';
 		}
 
-		allModels = await getModels(localStorage.token);
+		allModels = allModels.filter((model: ModelListItem) => !isMachine(model.owned_by));
 
-		const providerModels = await getModels(localStorage.token, null, true);
+		// run after /api/models to reuse its cached provider response
+		const providerModels = await getModels(localStorage.token, true);
 		const allModelIds = new Set<string>(allModels.map((model: ModelListItem) => model.id));
 		allModels = [
 			...allModels,
@@ -320,18 +333,11 @@
 		modelOrderList = [
 			...modelOrderList.filter((id) => models.some((model) => model.id === id)),
 			...models
-				.map((model) => model.id)
+				.map((model: ModelListItem) => model.id)
 				.filter((id) => !modelOrderList.includes(id))
 				.sort((a, b) => a.localeCompare(b))
 		];
 		modelOrderDirty = false;
-
-		_models.set(
-			await getModels(
-				localStorage.token,
-				$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-			)
-		);
 	};
 
 	const saveModelOrder = async (orderedModelIds: string[]) => {
@@ -352,12 +358,7 @@
 			modelsConfig = res;
 			modelOrderDirty = false;
 			toast.success($i18n.t('Model order saved successfully'));
-			_models.set(
-				await getModels(
-					localStorage.token,
-					$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-				)
-			);
+			_models.set(await getModels(localStorage.token));
 		}
 
 		savingModelOrder = false;
@@ -543,12 +544,7 @@
 		}
 
 		// await init();
-		_models.set(
-			await getModels(
-				localStorage.token,
-				$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-			)
-		);
+		_models.set(await getModels(localStorage.token));
 	};
 
 	const deleteModelHandler = async (model: ModelListItem) => {
@@ -585,12 +581,7 @@
 
 		await upsertModelHandler(updatedModel, { meta: updatedModel.meta }, false);
 		models = models.map((model) => (model.id === updatedModel.id ? updatedModel : model));
-		_models.set(
-			await getModels(
-				localStorage.token,
-				$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-			)
-		);
+		_models.set(await getModels(localStorage.token));
 
 		toast.success(
 			updatedModel.meta.hidden
@@ -623,15 +614,13 @@
 		).catch(() => null);
 
 		if (res) {
+			if (!savedModels.find((m: ModelListItem) => m.id === model.id)) {
+				savedModels = [...savedModels, res];
+			}
 			models = models.map((m) =>
 				m.id === model.id ? { ...m, access_grants: res.access_grants ?? nextAccessGrants } : m
 			);
-			_models.set(
-				await getModels(
-					localStorage.token,
-					$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-				)
-			);
+			_models.set(await getModels(localStorage.token));
 			toast.success(
 				isPublicModel({ access_grants: nextAccessGrants })
 					? $i18n.t('Model is now public')
@@ -661,7 +650,14 @@
 			? (await exportModels(localStorage.token, [model.id]))[0]
 			: getFullModel(model);
 
+	let routerModelsPanel: RouterModelsPanel;
+
 	const openModelHandler = async (model: any) => {
+		if (model?.owned_by === 'router') {
+			await routerModelsPanel?.openModel(model.id);
+			return;
+		}
+
 		if (isPresetModel(model)) {
 			showSettings.set(false);
 			await goto(`/workspace/models/edit?id=${encodeURIComponent(model.id)}`);
@@ -778,9 +774,9 @@
 	{#if selectedModelId === null}
 		<div class="flex h-full min-h-0 flex-col text-sm">
 			<div class="mb-0.5 flex items-center justify-between">
-				<h2 class="text-sm font-medium text-gray-900 dark:text-white">
+				<h2 class="text-sm font-medium text-base-900 dark:text-base-0">
 					{$i18n.t('settings.admin.models.title')}
-					<span class="ml-2 font-normal text-gray-500 dark:text-gray-500">
+					<span class="ml-2 font-normal text-base-500 dark:text-base-500">
 						{filteredModels.length}
 					</span>
 				</h2>
@@ -824,12 +820,6 @@
 			{/if}
 
 			<div class="flex min-h-0 flex-1 flex-col space-y-1">
-				<ModelDefaultsPanel
-					bind:this={modelDefaultsPanel}
-					bind:dirty={modelDefaultsDirty}
-					initHandler={init}
-				/>
-
 				<div class="flex h-8 shrink-0 items-center w-full gap-2">
 					<div class="flex min-w-0 flex-1 items-center">
 						<div class=" self-center ml-1 mr-3">
@@ -840,11 +830,12 @@
 							class=" w-full text-sm py-1 rounded-r-xl outline-hidden bg-transparent"
 							bind:value={searchValue}
 							placeholder={$i18n.t('Search Models')}
+							aria-label={$i18n.t('Search Models')}
 						/>
 						{#if searchValue}
 							<div class="self-center pl-1.5 translate-y-[0.5px] rounded-l-xl bg-transparent">
 								<button
-									class="p-0.5 rounded-full hover:bg-gray-100 dark:hover:bg-gray-900 transition"
+									class="py-0.5 rounded-full transition hover:text-base-900 dark:hover:text-base-100 text-base-500 dark:text-base-400 px-0"
 									aria-label={$i18n.t('Clear search')}
 									on:click={() => {
 										searchValue = '';
@@ -885,7 +876,7 @@
 						<Dropdown closeOnSelect align="end">
 							<Tooltip content={$i18n.t('Actions')}>
 								<button
-									class="flex h-8 items-center gap-1.5 rounded-xl bg-transparent px-1.5 text-[0.8125rem] font-normal text-gray-700 transition hover:text-gray-900 dark:text-gray-200 dark:hover:text-gray-100"
+									class="flex h-8 items-center gap-1.5 rounded-xl bg-transparent px-1.5 text-[0.8125rem] font-normal text-base-700 transition hover:text-base-900 dark:text-base-200 dark:hover:text-base-100"
 									type="button"
 								>
 									<span>{$i18n.t('Actions')}</span>
@@ -897,7 +888,7 @@
 								<DropdownMenu className="min-w-[10.625rem] shadow-sm">
 									{#if $user?.role === 'admin'}
 										<button
-											class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] disabled:pointer-events-none disabled:opacity-40 hover:text-gray-900 dark:hover:text-gray-100"
+											class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] disabled:pointer-events-none disabled:opacity-40 hover:text-base-900 dark:hover:text-base-100"
 											type="button"
 											disabled={modelsImportInProgress}
 											on:click={() => {
@@ -911,7 +902,7 @@
 										</button>
 
 										<button
-											class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
+											class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-base-900 dark:hover:text-base-100"
 											type="button"
 											on:click={() => {
 												downloadModels(
@@ -929,7 +920,7 @@
 									{/if}
 
 									<button
-										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
+										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-base-900 dark:hover:text-base-100"
 										type="button"
 										on:click={() => {
 											showManageModal = true;
@@ -942,7 +933,7 @@
 									</button>
 
 									<button
-										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
+										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-base-900 dark:hover:text-base-100"
 										type="button"
 										on:click={() => {
 											showResetModal = true;
@@ -954,10 +945,10 @@
 										</div>
 									</button>
 
-									<hr class="mx-1 my-0.5 border-gray-100 dark:border-gray-800" />
+									<hr class="mx-1 my-0.5 border-base-100 dark:border-base-800" />
 
 									<button
-										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
+										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-base-900 dark:hover:text-base-100"
 										type="button"
 										on:click={() => {
 											enableAllHandler();
@@ -970,7 +961,7 @@
 									</button>
 
 									<button
-										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
+										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-base-900 dark:hover:text-base-100"
 										type="button"
 										on:click={() => {
 											disableAllHandler();
@@ -982,10 +973,10 @@
 										</div>
 									</button>
 
-									<hr class="mx-1 my-0.5 border-gray-100 dark:border-gray-800" />
+									<hr class="mx-1 my-0.5 border-base-100 dark:border-base-800" />
 
 									<button
-										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
+										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-base-900 dark:hover:text-base-100"
 										type="button"
 										on:click={() => {
 											showAllHandler();
@@ -998,7 +989,7 @@
 									</button>
 
 									<button
-										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-gray-900 dark:hover:text-gray-100"
+										class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] hover:text-base-900 dark:hover:text-base-100"
 										type="button"
 										on:click={() => {
 											hideAllHandler();
@@ -1025,13 +1016,13 @@
 					{#if filteredModels.length > 0}
 						{#each filteredModels as model, modelIdx (`${model.id}-${modelIdx}`)}
 							<div
-								class="flex cursor-pointer transition w-full px-2 py-1 rounded-xl hover:bg-gray-50/70 dark:hover:bg-gray-850/50 {model
+								class="group/setting-row flex cursor-pointer transition w-full px-2 py-1 rounded-xl hover:bg-base-50/70 dark:hover:bg-base-850/50 {model
 									?.meta?.hidden
 									? 'opacity-50 dark:opacity-50'
 									: ''}"
 								id="model-item-{model.id}"
 							>
-								<div class="self-center pr-1 -ml-1 text-gray-400 dark:text-gray-600">
+								<div class="self-center pr-1 -ml-1 text-base-400 dark:text-base-600">
 									<Tooltip content={$i18n.t('Drag to reorder')}>
 										<EllipsisVertical className="size-4 cursor-move model-item-handle" />
 									</Tooltip>
@@ -1052,7 +1043,7 @@
 													: 'opacity-50 dark:opacity-50'} bg-transparent rounded-xl"
 											>
 												<img
-													src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model.id}&lang=${$i18n.language}`}
+													src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model.id}&lang=${$i18n.language}&v=${model.updated_at}`}
 													alt={$i18n.t('modelfile profile')}
 													class=" rounded-xl size-7 object-cover"
 													loading="lazy"
@@ -1071,7 +1062,7 @@
 									<div
 										class="flex min-w-0 flex-1 pr-1 self-center {(model?.is_active ?? true)
 											? ''
-											: 'text-gray-500'}"
+											: 'text-base-500'}"
 									>
 										<Tooltip
 											content={marked.parse(
@@ -1081,13 +1072,17 @@
 														? `${model?.ollama?.digest} **(${model?.ollama?.modified_at})**`
 														: model.id
 											)}
+											allowHTML={true}
 											className="min-w-0 flex-1"
 											placement="top-start"
 										>
 											<div
 												class="flex min-w-0 items-center gap-1.5 text-[0.8125rem] font-normal leading-4"
 											>
-												<span class="min-w-0 truncate">{model.name}</span>
+												<span
+													class="min-w-0 truncate text-base-600 dark:text-base-400 transition-colors duration-150 group-hover/setting-row:text-base-900 group-focus-within/setting-row:text-base-900 dark:group-hover/setting-row:text-white dark:group-focus-within/setting-row:text-white"
+													>{model.name}</span
+												>
 
 												<span
 													class="shrink-0 text-[0.6875rem] font-normal leading-4 {modelAccessClass(
@@ -1099,7 +1094,7 @@
 
 												{#if defaultModelIdSet.has(model.id)}
 													<span
-														class="shrink-0 text-[0.6875rem] font-normal leading-4 text-gray-500 dark:text-gray-400"
+														class="shrink-0 text-[0.6875rem] font-normal leading-4 text-base-500 dark:text-base-400"
 													>
 														{$i18n.t('Selected')}
 													</span>
@@ -1107,7 +1102,7 @@
 
 												{#if defaultPinnedModelIdSet.has(model.id)}
 													<span
-														class="shrink-0 text-[0.6875rem] font-normal leading-4 text-gray-500 dark:text-gray-400"
+														class="shrink-0 text-[0.6875rem] font-normal leading-4 text-base-500 dark:text-base-400"
 													>
 														{$i18n.t('Pinned')}
 													</span>
@@ -1120,7 +1115,8 @@
 									{#if shiftKey}
 										<Tooltip content={model?.meta?.hidden ? $i18n.t('Show') : $i18n.t('Hide')}>
 											<button
-												class="self-center w-fit text-sm p-1.5 dark:text-gray-300 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5 rounded-xl"
+												aria-label={model?.meta?.hidden ? $i18n.t('Show') : $i18n.t('Hide')}
+												class="self-center w-fit text-sm p-1.5 dark:text-base-300 dark:hover:text-base-0 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-xl"
 												type="button"
 												on:click={() => {
 													hideModelHandler(model);
@@ -1140,11 +1136,11 @@
 												: $i18n.t('Set as Selected Model')}
 										>
 											<button
-												class="self-center w-fit text-sm p-1.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/5 {defaultModelIdSet.has(
+												class="self-center w-fit text-sm p-1.5 rounded-xl hover:bg-base-1000/5 dark:hover:bg-base-0/5 {defaultModelIdSet.has(
 													model.id
 												)
-													? 'text-gray-900 dark:text-white'
-													: 'text-gray-500 dark:text-gray-400 dark:hover:text-white'}"
+													? 'text-base-900 dark:text-base-0'
+													: 'text-base-500 dark:text-base-400 dark:hover:text-base-0'}"
 												type="button"
 												aria-label={defaultModelIdSet.has(model.id)
 													? $i18n.t('Remove Selected Model')
@@ -1163,11 +1159,11 @@
 												: $i18n.t('Set as Pinned Model')}
 										>
 											<button
-												class="self-center w-fit text-sm p-1.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/5 {defaultPinnedModelIdSet.has(
+												class="self-center w-fit text-sm p-1.5 rounded-xl hover:bg-base-1000/5 dark:hover:bg-base-0/5 {defaultPinnedModelIdSet.has(
 													model.id
 												)
-													? 'text-gray-900 dark:text-white'
-													: 'text-gray-500 dark:text-gray-400 dark:hover:text-white'}"
+													? 'text-base-900 dark:text-base-0'
+													: 'text-base-500 dark:text-base-400 dark:hover:text-base-0'}"
 												type="button"
 												aria-label={defaultPinnedModelIdSet.has(model.id)
 													? $i18n.t('Remove Pinned Model')
@@ -1190,7 +1186,7 @@
 												: $i18n.t('Make Public')}
 										>
 											<button
-												class="self-center w-fit text-sm p-1.5 rounded-xl text-gray-500 hover:bg-black/5 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-white"
+												class="self-center w-fit text-sm p-1.5 rounded-xl text-base-500 hover:bg-base-1000/5 dark:text-base-400 dark:hover:bg-base-0/5 dark:hover:text-base-0"
 												type="button"
 												aria-label={isPublicModel(model)
 													? $i18n.t('Make Private')
@@ -1209,7 +1205,7 @@
 									{/if}
 
 									<button
-										class="hidden sm:flex self-center w-fit text-sm p-1.5 dark:text-gray-300 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5 rounded-xl"
+										class="hidden sm:flex self-center w-fit text-sm p-1.5 dark:text-base-300 dark:hover:text-base-0 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-xl"
 										type="button"
 										aria-label={$i18n.t('Edit')}
 										on:click={() => {
@@ -1233,6 +1229,7 @@
 									</button>
 
 									<ModelMenu
+										onComment={(request) => (comments = request)}
 										user={$user}
 										{model}
 										deleteLabel={canResetModel(model) ? $i18n.t('Reset') : $i18n.t('Delete')}
@@ -1269,8 +1266,9 @@
 										onClose={() => {}}
 									>
 										<button
-											class="self-center w-fit text-sm p-1.5 dark:text-gray-300 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5 rounded-xl"
+											class="self-center w-fit text-sm p-1.5 dark:text-base-300 dark:hover:text-base-0 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-xl"
 											type="button"
+											aria-label={$i18n.t('More Options')}
 										>
 											<EllipsisHorizontal className="size-3.5" />
 										</button>
@@ -1284,6 +1282,7 @@
 										>
 											<Switch
 												bind:state={model.is_active}
+												ariaLabel={$i18n.t('Enabled')}
 												on:change={async () => {
 													toggleModelHandler(model);
 												}}
@@ -1297,10 +1296,10 @@
 						<div class="flex h-full w-full items-center justify-center py-10">
 							<div class="max-w-md text-center">
 								<div class="mb-2 text-xl">😕</div>
-								<div class="mb-1 text-sm text-gray-700 dark:text-gray-300">
+								<div class="mb-1 text-sm text-base-700 dark:text-base-300">
 									{$i18n.t('No models found')}
 								</div>
-								<div class=" text-gray-500 text-center text-xs">
+								<div class=" text-base-500 text-center text-xs">
 									{$i18n.t('Try adjusting your search or filter to find what you are looking for.')}
 								</div>
 							</div>
@@ -1308,9 +1307,19 @@
 					{/if}
 				</div>
 
+				<div class="shrink-0 space-y-1 pt-2">
+					<RouterModelsPanel bind:this={routerModelsPanel} initHandler={init} />
+
+					<ModelDefaultsPanel
+						bind:this={modelDefaultsPanel}
+						bind:dirty={modelDefaultsDirty}
+						initHandler={init}
+					/>
+				</div>
+
 				<div class="flex justify-end pt-6 text-sm font-normal">
 					<button
-						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-gray-900 px-2.5 text-xs font-normal text-white transition hover:bg-black disabled:opacity-60 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white disabled:cursor-not-allowed"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0 disabled:cursor-not-allowed"
 						type="button"
 						disabled={(!modelOrderDirty && !modelDefaultsDirty) ||
 							savingModelOrder ||
@@ -1334,7 +1343,11 @@
 			admin
 			edit
 			model={models.find((m) => m.id === selectedModelId)}
+			providerModel={allModels.find((m) => m.id === selectedModelId)}
 			preset={false}
+			onAccessUpdate={(model) => {
+				savedModels = [...savedModels.filter((m) => m.id !== model.id), model];
+			}}
 			onSubmit={async (model) => {
 				console.log(model);
 				if (!(await upsertModelHandler(model))) {
@@ -1356,3 +1369,5 @@
 		<Spinner className="size-5" />
 	</div>
 {/if}
+
+<Comments modal bind:view={comments} />

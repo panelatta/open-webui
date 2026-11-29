@@ -427,6 +427,12 @@ export const refreshSessionToken = async (token: string) => {
 // (even after expiry) instead of whatever the shared cookie currently holds. Throws when the server
 // did not confirm, including network failures, so callers never report an unconfirmed sign-out.
 export const userSignOut = async (token: string | null = localStorage.token ?? null) => {
+	const { clearChatViews } = await import('$lib/stores/chatViewStates');
+	clearChatViews();
+	const { clearFolderStates } = await import('$lib/stores/folderStates');
+	clearFolderStates();
+	// Stop local access even if the hosted server cannot be reached.
+	await window.tether?.signedOut();
 	let error = null;
 
 	const res = await fetch(`${WEBUI_API_BASE_URL}/auths/signout`, {

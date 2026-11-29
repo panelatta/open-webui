@@ -1,13 +1,18 @@
 <script lang="ts">
+	import { commentSurface, contentHash } from '$lib/components/comments/anchors';
+	import { getContext } from 'svelte';
 	import Collapsible from '$lib/components/common/Collapsible.svelte';
+	import Image from '$lib/components/common/Image.svelte';
 	import ToolCallDisplay from '$lib/components/common/ToolCallDisplay.svelte';
-	import TerminalOutputFile from './TerminalOutputFile.svelte';
+	import ToolOutputFile from './ToolOutputFile.svelte';
+	import VisualizationToolCall from './VisualizationToolCall.svelte';
 	import { resolveChatMessageToolCall } from '$lib/apis/chats';
 	import { settings } from '$lib/stores';
 	import { toast } from 'svelte-sonner';
 
 	import Markdown from './Markdown.svelte';
 	import ConsecutiveDetailsGroup from './Markdown/ConsecutiveDetailsGroup.svelte';
+	import ContextCompactionLabel from './ContextCompactionLabel.svelte';
 	import {
 		buildOutputDisplayItems,
 		type OutputDetailToken,
@@ -23,11 +28,13 @@
 	export let model = null;
 	export let save = false;
 	export let preview = false;
+	export let commentToolbarId: string | undefined = undefined;
 	export let compactPreview = false;
 	export let renderMarkdown = true;
 	export let editCodeBlock = true;
 	export let topPadding = false;
 	export let allowEmbeds = false;
+	export let allowToolApproval: boolean = false;
 	export let sourceIds: string[] = [];
 	export let formatMessageContent: (content: string) => string = (content) => content;
 	export let onSave: any = () => {};
@@ -37,6 +44,7 @@
 	export let onPreview: any = () => {};
 	export let onToolCallResolved: any = () => {};
 
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	const getDetailTitle = (detailToken: OutputDetailToken): any => detailToken.summary;
 	const getDetailAttributes = (detailToken: OutputDetailToken): any => detailToken.attributes;
 	let resolvingCallId = '';
@@ -64,8 +72,8 @@
 	};
 
 	$: detailButtonClassName = `py-0.5 ${
-		compactPreview ? 'text-xs' : 'text-[0.9375rem]'
-	} text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 transition`;
+		compactPreview ? 'text-xs' : 'text-[0.90625rem]'
+	} text-base-500 hover:text-base-700 dark:hover:text-base-300 transition`;
 
 	$: displayItems = buildOutputDisplayItems(output) as OutputDisplayItem[];
 </script>
@@ -73,7 +81,19 @@
 {#each displayItems as displayItem (displayItem.id)}
 	{#if displayItem.type === 'message'}
 		{#if renderMarkdown}
-			<div class="markdown-prose">
+			<div
+				class="markdown-prose"
+				use:commentSurface={{
+					resource_type: 'chat',
+					resource_id: chatId,
+					target_type: 'chat_message',
+					target_id: messageId,
+					surface_id: displayItem.id,
+					content_hash: contentHash(displayItem.text),
+					enabled: done && !compactPreview && !!chatId,
+					toolbar_id: commentToolbarId
+				}}
+			>
 				<Markdown
 					id={`${id}-${displayItem.id}`}
 					{chatId}
@@ -97,8 +117,38 @@
 				/>
 			</div>
 		{:else}
-			<div class="whitespace-pre-wrap text-[0.9375rem]">{displayItem.text}</div>
+			<div
+				class="whitespace-pre-wrap text-[0.90625rem]"
+				use:commentSurface={{
+					resource_type: 'chat',
+					resource_id: chatId,
+					target_type: 'chat_message',
+					target_id: messageId,
+					surface_id: displayItem.id,
+					content_hash: contentHash(displayItem.text),
+					enabled: done && !compactPreview && !!chatId,
+					toolbar_id: commentToolbarId
+				}}
+			>
+				{displayItem.text}
+			</div>
 		{/if}
+	{:else if displayItem.type === 'visualization'}
+		<VisualizationToolCall
+			call={displayItem.call}
+			result={displayItem.result}
+			{chatId}
+			{messageId}
+			messageDone={done}
+			{allowEmbeds}
+			{compactPreview}
+			resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
+			resolving={resolvingCallId === (displayItem.call.call_id ?? displayItem.call.id)}
+			onResolve={(approved) =>
+				resolveToolCall(displayItem.call.call_id ?? displayItem.call.id ?? '', approved)}
+		/>
+	{:else if displayItem.type === 'image'}
+		<Image src={displayItem.src} alt={$i18n.t('Generated Image')} />
 	{:else if displayItem.type === 'detail_group'}
 		<ConsecutiveDetailsGroup
 			id={`${id}-${displayItem.id}`}
@@ -106,7 +156,7 @@
 			messageDone={done}
 			{compactPreview}
 			{allowEmbeds}
-			resolvable={!!chatId && !!messageId && save}
+			resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
 			{resolvingCallId}
 			onResolve={resolveToolCall}
 		>
@@ -116,9 +166,10 @@
 						<ToolCallDisplay
 							id={`${id}-${displayItem.id}-${detailIndex}-tool-call`}
 							attributes={detailToken.attributes}
+							view={detailToken.view ?? null}
 							resultContent={detailToken.text}
 							grouped={true}
-							resolvable={!!chatId && !!messageId && save}
+							resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
 							resolving={resolvingCallId === detailToken.attributes?.id}
 							onResolve={(approved) => resolveToolCall(detailToken.attributes?.id ?? '', approved)}
 							open={$settings?.expandDetails ?? false}
@@ -167,8 +218,17 @@
 			</div>
 		</ConsecutiveDetailsGroup>
 	{:else if displayItem.type === 'file'}
-		{#if displayItem.item?.displayed || $settings?.terminalFileDisplay === 'inline'}
-			<TerminalOutputFile item={displayItem.item} {chatId} />
+		{#if displayItem.item?.displayed || ($settings?.machineFileDisplay ?? $settings?.terminalFileDisplay) === 'inline'}
+			<ToolOutputFile item={displayItem.item} {chatId} modelId={model?.id ?? null} />
+		{/if}
+	{:else if displayItem.type === 'context_compaction'}
+		<!-- A finished reply can't still be compacting; its run was stopped first. -->
+		{#if displayItem.status !== 'in_progress' || !done}
+			<ContextCompactionLabel
+				summary={displayItem.summary}
+				status={displayItem.status}
+				{compactPreview}
+			/>
 		{/if}
 	{:else}
 		{@const detailToken = displayItem.token}
@@ -176,9 +236,10 @@
 			<ToolCallDisplay
 				id={`${id}-${displayItem.id}-tool-call`}
 				attributes={detailToken.attributes}
+				view={detailToken.view ?? null}
 				resultContent={detailToken.text}
 				{allowEmbeds}
-				resolvable={!!chatId && !!messageId && save}
+				resolvable={!!chatId && !!messageId && (save || allowToolApproval)}
 				resolving={resolvingCallId === detailToken.attributes?.id}
 				onResolve={(approved) => resolveToolCall(detailToken.attributes?.id ?? '', approved)}
 				open={$settings?.expandDetails ?? false}

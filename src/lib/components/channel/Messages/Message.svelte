@@ -19,7 +19,7 @@
 
 	import { formatDate } from '$lib/utils';
 
-	import { settings, user, shortCodesToEmojis } from '$lib/stores';
+	import { settings, user, shortCodesToEmojis, models } from '$lib/stores';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import { getMessageData } from '$lib/apis/channels';
 
@@ -70,10 +70,66 @@
 
 	let showButtons = false;
 
+	const trackActions = (node: HTMLElement, keepOpen: boolean) => {
+		const anchor = node.parentElement!;
+		const messageElement = anchor.parentElement!;
+		let destroyed = false;
+
+		const update = () => {
+			if (destroyed) return;
+			const visible =
+				!showDeleteConfirmDialog &&
+				(keepOpen ||
+					[messageElement, node].some(
+						(element) => element.matches(':hover') || element.contains(document.activeElement)
+					));
+			node.style.opacity = visible ? '1' : '0';
+			node.style.pointerEvents = visible ? 'auto' : 'none';
+		};
+		const scheduleUpdate = () => requestAnimationFrame(update);
+		const events = ['pointerenter', 'pointerleave', 'focusin', 'focusout'];
+		for (const element of [messageElement, node]) {
+			for (const event of events) element.addEventListener(event, scheduleUpdate);
+		}
+		update();
+		return {
+			update(value: boolean) {
+				keepOpen = value;
+				update();
+			},
+			destroy() {
+				destroyed = true;
+				for (const element of [messageElement, node]) {
+					for (const event of events) element.removeEventListener(event, scheduleUpdate);
+				}
+			}
+		};
+	};
+
 	let edit = false;
+	let editButtonElement: HTMLButtonElement;
 	let editedContent = null;
+
+	const editMessageConfirmHandler = () => {
+		onEdit(editedContent);
+		edit = false;
+		editedContent = null;
+	};
+
+	const cancelEditMessage = async () => {
+		edit = false;
+		editedContent = null;
+		await tick();
+		editButtonElement?.focus();
+	};
+
 	let showDeleteConfirmDialog = false;
 	$: renderedMessageId = message ? (id ? `${id}-${message.id}` : message.id) : null;
+	$: contentId = message?.client_id
+		? id
+			? `${id}-${message.client_id}`
+			: message.client_id
+		: renderedMessageId;
 	$: replyToMessageId = message?.reply_to_message
 		? id
 			? `${id}-${message.reply_to_message.id}`
@@ -195,7 +251,7 @@
 
 		<div
 			id="message-{renderedMessageId}"
-			class="flex flex-col justify-between w-full max-w-full mx-auto group hover:bg-gray-300/5 dark:hover:bg-gray-700/5 relative {className
+			class="flex flex-col justify-between w-full max-w-full mx-auto group hover:bg-base-300/5 dark:hover:bg-base-700/5 relative {className
 				? className
 				: `px-4 ${
 						replyToMessage
@@ -213,109 +269,118 @@
 				? ''
 				: 'transition: transform 0.3s cubic-bezier(0.2, 0.9, 0.3, 1);'}"
 		>
-			{#if !edit && !disabled}
-				<div class=" absolute {showButtons ? '' : 'hover-reveal'} right-1 -top-3 z-30">
+			{#if !edit && !disabled && !$$slots.header}
+				<div class="absolute right-1 -top-3">
 					<div
-						class="flex gap-1 rounded-lg bg-white dark:bg-gray-850 shadow-md p-0.5 border border-gray-100/30 dark:border-gray-850/30"
+						use:trackActions={showButtons}
+						class="absolute right-0 top-0 z-20 flex w-max gap-1 rounded-lg bg-base-0 dark:bg-base-850 shadow-md p-0.5 border border-base-100/30 dark:border-base-850/30"
+						style="opacity: 0; pointer-events: none;"
 					>
-						{#if onReaction}
-							<EmojiPicker
-								onClose={() => (showButtons = false)}
-								onSubmit={(name) => {
-									showButtons = false;
-									onReaction(name);
-								}}
-							>
-								<Tooltip content={$i18n.t('Add Reaction')}>
+						<slot name="actions">
+							{#if onReaction}
+								<EmojiPicker
+									onClose={() => (showButtons = false)}
+									onSubmit={(name) => {
+										showButtons = false;
+										onReaction(name);
+									}}
+								>
+									<Tooltip content={$i18n.t('Add Reaction')}>
+										<button
+											aria-label={$i18n.t('Add Reaction')}
+											class="hover:bg-base-100 dark:hover:bg-base-800 transition rounded-lg p-1"
+											on:click={() => {
+												showButtons = true;
+											}}
+										>
+											<FaceSmile />
+										</button>
+									</Tooltip>
+								</EmojiPicker>
+							{/if}
+
+							{#if onReply}
+								<Tooltip content={$i18n.t('Reply')}>
 									<button
-										class="hover:bg-gray-100 dark:hover:bg-gray-800 transition rounded-lg p-1"
+										aria-label={$i18n.t('Reply')}
+										class="hover:bg-base-100 dark:hover:bg-base-800 transition rounded-lg p-1"
 										on:click={() => {
-											showButtons = true;
+											onReply(message);
 										}}
 									>
-										<FaceSmile />
+										<ArrowUpLeftAlt className="size-4" />
 									</button>
 								</Tooltip>
-							</EmojiPicker>
-						{/if}
+							{/if}
 
-						{#if onReply}
-							<Tooltip content={$i18n.t('Reply')}>
+							<Tooltip content={message?.is_pinned ? $i18n.t('Unpin') : $i18n.t('Pin')}>
 								<button
-									aria-label={$i18n.t('Reply')}
-									class="hover:bg-gray-100 dark:hover:bg-gray-800 transition rounded-lg p-1"
+									aria-label={message?.is_pinned ? $i18n.t('Unpin') : $i18n.t('Pin')}
+									class="hover:bg-base-100 dark:hover:bg-base-800 transition rounded-lg p-1"
 									on:click={() => {
-										onReply(message);
+										onPin(message);
 									}}
 								>
-									<ArrowUpLeftAlt className="size-4" />
+									{#if message?.is_pinned}
+										<PinSlash className="size-4" />
+									{:else}
+										<Pin className="size-4" />
+									{/if}
 								</button>
 							</Tooltip>
-						{/if}
 
-						<Tooltip content={message?.is_pinned ? $i18n.t('Unpin') : $i18n.t('Pin')}>
-							<button
-								class="hover:bg-gray-100 dark:hover:bg-gray-800 transition rounded-lg p-1"
-								on:click={() => {
-									onPin(message);
-								}}
-							>
-								{#if message?.is_pinned}
-									<PinSlash className="size-4" />
-								{:else}
-									<Pin className="size-4" />
+							{#if !thread && onThread}
+								<Tooltip content={$i18n.t('Reply in Thread')}>
+									<button
+										aria-label={$i18n.t('Reply in Thread')}
+										class="hover:bg-base-100 dark:hover:bg-base-800 transition rounded-lg p-1"
+										on:click={(event) => {
+											onThread(message.id, event.currentTarget);
+										}}
+									>
+										<ChatBubbleOvalEllipsis />
+									</button>
+								</Tooltip>
+							{/if}
+
+							{#if message.user_id === $user?.id || $user?.role === 'admin'}
+								{#if onEdit}
+									<Tooltip content={$i18n.t('Edit')}>
+										<button
+											bind:this={editButtonElement}
+											aria-label={$i18n.t('Edit')}
+											id="edit-message-{renderedMessageId}"
+											class="hover:bg-base-100 dark:hover:bg-base-800 transition rounded-lg p-1"
+											on:click={async () => {
+												edit = true;
+												editedContent = message.content;
+												await tick();
+												const textarea = document
+													.getElementById(`message-${renderedMessageId}`)
+													?.querySelector('textarea');
+												textarea?.focus();
+												textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
+												textarea?.scrollIntoView({ block: 'center' });
+											}}
+										>
+											<Pencil />
+										</button>
+									</Tooltip>
 								{/if}
-							</button>
-						</Tooltip>
 
-						{#if !thread && onThread}
-							<Tooltip content={$i18n.t('Reply in Thread')}>
-								<button
-									aria-label={$i18n.t('Reply in Thread')}
-									class="hover:bg-gray-100 dark:hover:bg-gray-800 transition rounded-lg p-1"
-									on:click={() => {
-										onThread(message.id);
-									}}
-								>
-									<ChatBubbleOvalEllipsis />
-								</button>
-							</Tooltip>
-						{/if}
-
-						{#if message.user_id === $user?.id || $user?.role === 'admin'}
-							{#if onEdit}
-								<Tooltip content={$i18n.t('Edit')}>
-									<button
-										id="edit-message-{renderedMessageId}"
-										class="hover:bg-gray-100 dark:hover:bg-gray-800 transition rounded-lg p-1"
-										on:click={async () => {
-											edit = true;
-											editedContent = message.content;
-											await tick();
-											const textarea = document
-												.getElementById(`message-${renderedMessageId}`)
-												?.querySelector('textarea');
-											textarea?.focus();
-											textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
-											textarea?.scrollIntoView({ block: 'center' });
-										}}
-									>
-										<Pencil />
-									</button>
-								</Tooltip>
+								{#if onDelete}
+									<Tooltip content={$i18n.t('Delete')}>
+										<button
+											aria-label={$i18n.t('Delete')}
+											class="hover:bg-base-100 dark:hover:bg-base-800 transition rounded-lg p-1"
+											on:click={() => (showDeleteConfirmDialog = true)}
+										>
+											<GarbageBin />
+										</button>
+									</Tooltip>
+								{/if}
 							{/if}
-
-							{#if onDelete}
-								<Tooltip content={$i18n.t('Delete')}>
-									<button
-										class="hover:bg-gray-100 dark:hover:bg-gray-800 transition rounded-lg p-1"
-										on:click={() => (showDeleteConfirmDialog = true)}
-									>
-										<GarbageBin />
-									</button>
-								</Tooltip>
-							{/if}
-						{/if}
+						</slot>
 					</div>
 				</div>
 			{/if}
@@ -324,7 +389,7 @@
 				<div class="flex {showUserProfile ? 'mb-0.5' : 'mt-0.5'}">
 					<div class="ml-9 flex items-center gap-1 text-[0.6875rem] leading-4">
 						<Pin className="size-3 text-yellow-500 dark:text-yellow-300" />
-						<span class="text-gray-500">{$i18n.t('Pinned')}</span>
+						<span class="text-base-500">{$i18n.t('Pinned')}</span>
 					</div>
 				</div>
 			{/if}
@@ -332,7 +397,7 @@
 			{#if message?.reply_to_message?.user}
 				<div class="relative text-xs mb-1">
 					<div
-						class="absolute h-3 w-6 left-3 top-2 rounded-tl-lg border-t-[1.5px] border-l-[1.5px] border-gray-200 dark:border-gray-700 z-0"
+						class="absolute h-3 w-6 left-3 top-2 rounded-tl-lg border-t-[1.5px] border-l-[1.5px] border-base-200 dark:border-base-700 z-0"
 					></div>
 
 					<button
@@ -351,7 +416,7 @@
 					>
 						{#if message?.reply_to_message?.meta?.model_id}
 							<img
-								src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${message.reply_to_message.meta.model_id}`}
+								src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${message.reply_to_message.meta.model_id}&v=${$models.find((model) => model.id === message.reply_to_message.meta.model_id)?.info?.updated_at}`}
 								alt={message.reply_to_message.meta.model_name ??
 									message.reply_to_message.meta.model_id}
 								class="size-4 ml-0.5 rounded-full object-cover"
@@ -389,10 +454,10 @@
 						</div>
 
 						<div
-							class="text-xs text-gray-500 dark:text-gray-400 line-clamp-1 min-w-0 flex-1 [&_.markdown-prose]:text-xs!"
+							class="text-xs text-base-500 dark:text-base-400 line-clamp-1 min-w-0 flex-1 [&_.markdown-prose]:text-xs!"
 						>
 							<Markdown
-								id={`${renderedMessageId}-reply-to`}
+								id={`${contentId}-reply-to`}
 								content={getAppMessageText(message?.reply_to_message)}
 								allowHtml={!message?.reply_to_message?.app_id}
 								allowEmbeds={false}
@@ -402,76 +467,78 @@
 				</div>
 			{/if}
 
+			<slot name="header" />
 			<div
 				class=" flex w-full message-{message.id} "
 				id="message-{renderedMessageId}"
 				dir={$settings.chatDirection}
 			>
-				<div class="w-6 shrink-0">
-					{#if showUserProfile}
-						{#if message?.meta?.model_id}
-							<img
-								src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${message.meta.model_id}`}
-								alt={message.meta.model_name ?? message.meta.model_id}
-								class="size-6 mt-0.5 object-cover rounded-full"
-								on:error={(e) => {
-									// LICENSE covers this Open WebUI fallback logo.
-									// Do not alter, remove, obscure, or replace it except as LICENSE permits:
-									// https://docs.openwebui.com/license.
-									e.currentTarget.src = '/favicon.png';
-								}}
-							/>
-						{:else if message.app_id}
-							{#if message.user?.profile_image_url}
-								<ProfileImage
-									src={message.user.profile_image_url}
-									allowExternal
-									className="size-6 mt-0.5 rounded-lg!"
+				{#if !$$slots.header}
+					<div class="w-6 shrink-0">
+						{#if showUserProfile}
+							{#if message?.meta?.model_id}
+								<img
+									src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${message.meta.model_id}&v=${$models.find((model) => model.id === message.meta.model_id)?.info?.updated_at}`}
+									alt={message.meta.model_name ?? message.meta.model_id}
+									class="size-6 mt-0.5 object-cover rounded-full"
+									on:error={(e) => {
+										// LICENSE covers this Open WebUI fallback logo.
+										// Do not alter, remove, obscure, or replace it except as LICENSE permits:
+										// https://docs.openwebui.com/license.
+										e.currentTarget.src = '/favicon.png';
+									}}
 								/>
-							{:else}
-								<span
-									class="flex size-6 mt-0.5 items-center justify-center rounded-lg bg-gray-100 dark:bg-gray-800"
-									role="img"
-									aria-label={$i18n.t('App')}
-								>
-									<Grid className="size-4" />
-								</span>
-							{/if}
-						{:else if message.user?.role === 'webhook'}
-							<ProfileImage
-								src={`${WEBUI_API_BASE_URL}/channels/webhooks/${message.user?.id}/profile/image`}
-								className={'size-6 mt-0.5 rounded-full!'}
-							/>
-						{:else}
-							<ProfilePreview user={message.user}>
+							{:else if message.app_id}
+								{#if message.user?.profile_image_url}
+									<ProfileImage
+										src={message.user.profile_image_url}
+										allowExternal
+										className="size-6 mt-0.5 rounded-lg!"
+									/>
+								{:else}
+									<span
+										class="flex size-6 mt-0.5 items-center justify-center rounded-lg bg-base-100 dark:bg-base-800"
+										role="img"
+										aria-label={$i18n.t('App')}
+									>
+										<Grid className="size-4" />
+									</span>
+								{/if}
+							{:else if message.user?.role === 'webhook'}
 								<ProfileImage
-									src={`${WEBUI_API_BASE_URL}/users/${message.user?.id}/profile/image`}
+									src={`${WEBUI_API_BASE_URL}/channels/webhooks/${message.user?.id}/profile/image`}
 									className={'size-6 mt-0.5 rounded-full!'}
 								/>
-							</ProfilePreview>
-						{/if}
-					{:else if message.created_at}
-						<div
-							class="-mx-1 mt-1 translate-y-px flex items-center justify-center text-[0.6875rem] leading-4 tabular-nums hover-reveal text-gray-500 dark:text-gray-400"
-						>
-							<Tooltip
-								content={dayjs(message.created_at / 1000000)
-									.locale($i18n.language)
-									.format('LLLL')}
+							{:else}
+								<ProfilePreview user={message.user}>
+									<ProfileImage
+										src={`${WEBUI_API_BASE_URL}/users/${message.user?.id}/profile/image`}
+										className={'size-6 mt-0.5 rounded-full!'}
+									/>
+								</ProfilePreview>
+							{/if}
+						{:else if message.created_at}
+							<div
+								class="-mx-1 mt-1 translate-y-px flex items-center justify-center text-[0.6875rem] leading-4 tabular-nums hover-reveal text-base-500 dark:text-base-400"
 							>
-								{dayjs(message.created_at / 1000000)
-									.locale($i18n.language)
-									.format('HH:mm')}
-							</Tooltip>
-						</div>
-					{/if}
-				</div>
-
-				<div class="flex-auto w-0 pl-3">
-					{#if showUserProfile}
+								<Tooltip
+									content={dayjs(message.created_at / 1000000)
+										.locale($i18n.language)
+										.format('LLLL')}
+								>
+									{dayjs(message.created_at / 1000000)
+										.locale($i18n.language)
+										.format('HH:mm')}
+								</Tooltip>
+							</div>
+						{/if}
+					</div>
+				{/if}
+				<div class="flex-auto w-0 {$$slots.header ? '' : 'pl-3'}">
+					{#if showUserProfile && !$$slots.header}
 						<div class="flex min-w-0 items-baseline gap-1.5 leading-5">
 							<div
-								class=" min-w-0 truncate text-[0.8125rem] font-medium text-gray-900 dark:text-gray-100"
+								class=" min-w-0 truncate text-[0.8125rem] font-medium text-base-900 dark:text-base-100"
 							>
 								{#if message?.meta?.model_id}
 									{message?.meta?.model_name ?? message?.meta?.model_id}
@@ -480,10 +547,10 @@
 								{/if}
 							</div>
 
-							{#if message.app_id}<span class="text-[0.65rem] text-gray-500">App</span>{/if}
+							{#if message.app_id}<span class="text-[0.65rem] text-base-500">App</span>{/if}
 							{#if message.created_at}
 								<div
-									class=" shrink-0 translate-y-px text-[0.6875rem] leading-4 text-gray-500 dark:text-gray-400 font-normal first-letter:capitalize"
+									class=" shrink-0 translate-y-px text-[0.6875rem] leading-4 text-base-500 dark:text-base-400 font-normal first-letter:capitalize"
 								>
 									<Tooltip
 										content={dayjs(message.created_at / 1000000)
@@ -511,6 +578,7 @@
 									</Tooltip>
 								</div>
 							{/if}
+							<slot name="status" />
 						</div>
 					{/if}
 
@@ -553,16 +621,17 @@
 							<Textarea
 								className=" bg-transparent outline-hidden w-full resize-none text-sm leading-[1.375rem]"
 								bind:value={editedContent}
+								ariaLabel={$i18n.t('Message')}
 								onKeydown={(e) => {
 									if (e.key === 'Escape') {
-										document.getElementById('close-edit-message-button')?.click();
+										cancelEditMessage();
 									}
 
 									const isCmdOrCtrlPressed = e.metaKey || e.ctrlKey;
 									const isEnterPressed = e.key === 'Enter';
 
 									if (isCmdOrCtrlPressed && isEnterPressed) {
-										document.getElementById('confirm-edit-message-button')?.click();
+										editMessageConfirmHandler();
 									}
 								}}
 							/>
@@ -570,10 +639,9 @@
 								<div class="flex space-x-1.5">
 									<button
 										id="close-edit-message-button"
-										class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 disabled:opacity-60 dark:text-gray-400 dark:hover:bg-gray-850 dark:hover:text-white"
+										class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal text-base-600 transition hover:bg-base-100 hover:text-base-900 disabled:opacity-60 dark:text-base-400 dark:hover:bg-base-850 dark:hover:text-base-0"
 										on:click={() => {
-											edit = false;
-											editedContent = null;
+											cancelEditMessage();
 										}}
 									>
 										{$i18n.t('Cancel')}
@@ -581,11 +649,9 @@
 
 									<button
 										id="confirm-edit-message-button"
-										class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-gray-900 px-2.5 text-xs font-normal text-white transition hover:bg-black disabled:opacity-60 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white"
-										on:click={async () => {
-											onEdit(editedContent);
-											edit = false;
-											editedContent = null;
+										class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
+										on:click={() => {
+											editMessageConfirmHandler();
 										}}
 									>
 										{$i18n.t('Save')}
@@ -595,32 +661,32 @@
 						</div>
 					{:else}
 						<div
-							class="min-w-full [&_.markdown-prose]:text-sm! [&_.markdown-prose]:leading-[1.375rem]! {pending
+							class="min-w-full {$$slots.header
+								? '[&_.markdown-prose]:text-[0.8125rem]! [&_.markdown-prose]:leading-5! [&_p]:leading-5!'
+								: '[&_.markdown-prose]:text-sm! [&_.markdown-prose]:leading-[1.375rem]!'} {pending
 								? 'opacity-50'
 								: ''}"
 						>
-							{#if hasStructuredOutput}
-								<StructuredOutputRenderer
-									id={renderedMessageId}
-									output={messageOutput}
-									done={message?.meta?.done ?? false}
-									allowEmbeds={false}
-								/>
-							{:else if (message?.content ?? '').trim() === '' && message?.meta?.model_id}
-								<Skeleton />
-							{:else}
-								<span class="markdown-prose">
-									<Markdown
+							<slot name="content">
+								{#if hasStructuredOutput}
+									<StructuredOutputRenderer
 										id={renderedMessageId}
-										content={message.content}
-										paragraphTag={message.app_id ? 'p' : 'span'}
+										output={messageOutput}
+										done={message?.meta?.done ?? false}
 										allowEmbeds={false}
 									/>
-								</span>{#if message.created_at !== message.updated_at && (message?.meta?.model_id ?? null) === null}<span
-										class="text-gray-500 text-[0.625rem] pl-1 self-center"
-										>({$i18n.t('edited')})</span
-									>{/if}
-							{/if}
+								{:else if (message?.content ?? '').trim() === '' && message?.meta?.model_id}
+									<Skeleton />
+								{:else}
+									<div class="markdown-prose">
+										<Markdown id={contentId} content={message.content} allowEmbeds={false} />
+									</div>
+									{#if message.created_at !== message.updated_at && (message?.meta?.model_id ?? null) === null}<span
+											class="text-base-500 text-[0.625rem] pl-1 self-center"
+											>({$i18n.t('edited')})</span
+										>{/if}
+								{/if}
+							</slot>
 						</div>
 
 						{#if message.app_id && (message?.data?.app?.embeds?.length || message?.data?.app?.actions?.length)}
@@ -640,46 +706,47 @@
 								<div class="flex items-center flex-wrap gap-1 mt-1 mb-1">
 									{#each message.reactions as reaction}
 										<Tooltip
-											content={$i18n.t('{{NAMES}} reacted with {{REACTION}}', {
-												NAMES: reaction.users
-													.reduce((acc, u, idx) => {
-														const name = u.id === $user?.id ? $i18n.t('You') : u.name;
-														const total = reaction.users.length;
+											content={reaction.users.length === 0
+												? `${reaction.count} :${reaction.name}:`
+												: $i18n.t('{{NAMES}} reacted with {{REACTION}}', {
+														NAMES: reaction.users
+															.reduce((acc, u, idx) => {
+																const name = u.id === $user?.id ? $i18n.t('You') : u.name;
+																const total = reaction.users.length;
 
-														// First three names always added normally
-														if (idx < 3) {
-															const separator =
-																idx === 0
-																	? ''
-																	: idx === Math.min(2, total - 1)
-																		? ` ${$i18n.t('and')} `
-																		: ', ';
-															return `${acc}${separator}${name}`;
-														}
+																// First three names always added normally
+																if (idx < 3) {
+																	const separator =
+																		idx === 0
+																			? ''
+																			: idx === Math.min(2, total - 1)
+																				? ` ${$i18n.t('and')} `
+																				: ', ';
+																	return `${acc}${separator}${name}`;
+																}
 
-														// More than 4 → "and X others"
-														if (idx === 3 && total > 4) {
-															return (
-																acc +
-																` ${$i18n.t('and {{COUNT}} others', {
-																	COUNT: total - 3
-																})}`
-															);
-														}
+																// More than 4 → "and X others"
+																if (idx === 3 && total > 4) {
+																	return (
+																		acc +
+																		` ${$i18n.t('and {{COUNT}} others', {
+																			COUNT: total - 3
+																		})}`
+																	);
+																}
 
-														return acc;
-													}, '')
-													.trim(),
-												REACTION: `:${reaction.name}:`
-											})}
+																return acc;
+															}, '')
+															.trim(),
+														REACTION: `:${reaction.name}:`
+													})}
 										>
 											<button
 												{disabled}
-												class="flex min-h-6 items-center gap-1.5 text-sm leading-4 transition rounded-lg px-1.5 py-0.5 cursor-pointer {reaction.users
-													.map((u) => u.id)
-													.includes($user?.id)
+												class="flex min-h-6 items-center gap-1.5 text-sm leading-4 transition rounded-lg px-1.5 py-0.5 cursor-pointer {(reaction.reacted ??
+												reaction.users.map((u) => u.id).includes($user?.id))
 													? ' bg-blue-300/10 outline outline-blue-500/50 outline-1'
-													: 'bg-gray-300/10 dark:bg-gray-500/10 hover:outline hover:outline-gray-700/30 dark:hover:outline-gray-300/30 hover:outline-1'}"
+													: 'bg-base-300/10 dark:bg-base-500/10 hover:outline hover:outline-base-700/30 dark:hover:outline-base-300/30 hover:outline-1'}"
 												on:click={() => {
 													if (onReaction) {
 														onReaction(reaction.name);
@@ -688,11 +755,11 @@
 											>
 												<Emoji className="size-3.5" shortCode={reaction.name} />
 
-												{#if reaction.users.length > 0}
+												{#if (reaction.count ?? reaction.users.length) > 0}
 													<div
-														class="text-[0.6875rem] font-normal text-gray-500 dark:text-gray-400"
+														class="text-[0.6875rem] font-normal text-base-500 dark:text-base-400"
 													>
-														{reaction.users?.length}
+														{reaction.count ?? reaction.users?.length}
 													</div>
 												{/if}
 											</button>
@@ -706,11 +773,13 @@
 											}}
 										>
 											<Tooltip content={$i18n.t('Add Reaction')}>
-												<div
-													class="flex items-center gap-1.5 bg-gray-500/10 hover:outline hover:outline-gray-700/30 dark:hover:outline-gray-300/30 hover:outline-1 transition rounded-lg p-1 cursor-pointer text-gray-500 dark:text-gray-400"
+												<button
+													type="button"
+													aria-label={$i18n.t('Add Reaction')}
+													class="flex items-center gap-1.5 bg-base-500/10 hover:outline hover:outline-base-700/30 dark:hover:outline-base-300/30 hover:outline-1 transition rounded-lg p-1 cursor-pointer text-base-500 dark:text-base-400"
 												>
 													<FaceSmile />
-												</div>
+												</button>
 											</Tooltip>
 										</EmojiPicker>
 									{/if}
@@ -718,12 +787,14 @@
 							</div>
 						{/if}
 
+						<slot name="footer" />
+
 						{#if !thread && message.reply_count > 0}
 							<div class="flex items-center gap-1.5 -mt-0.5 mb-1.5">
 								<button
-									class="flex min-w-0 items-center text-[0.6875rem] py-1 text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 transition"
-									on:click={() => {
-										onThread(message.id);
+									class="flex min-w-0 items-center text-[0.6875rem] py-1 text-base-500 dark:text-base-400 hover:text-base-700 dark:hover:text-base-300 transition"
+									on:click={(event) => {
+										onThread(message.id, event.currentTarget);
 									}}
 								>
 									<span class="shrink-0 font-medium mr-1">

@@ -3,6 +3,7 @@ import csv
 import logging
 import os
 import sys
+import time
 import zipfile
 
 import ftfy
@@ -92,16 +93,8 @@ known_source_ext = [
     'yml',
     'toml',
     'svg',
+    'mdx',
 ]
-
-known_archive_ext = {'docx', 'epub', 'odt', 'pptx', 'xlsx'}
-known_archive_content_types = {
-    'application/epub+zip',
-    'application/vnd.oasis.opendocument.text',
-    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-}
 
 
 class ExcelLoader:
@@ -270,7 +263,7 @@ class DoclingLoader:
                 headers['X-Api-Key'] = f'{self.api_key}'
 
             r = requests.post(
-                f'{self.url}/v1/convert/file',
+                f'{self.url}/v1/convert/file/async',
                 files={
                     'files': (
                         os.path.basename(self.file_path),
@@ -290,6 +283,21 @@ class DoclingLoader:
                 headers=headers,
                 verify=AIOHTTP_CLIENT_SESSION_SSL,
             )
+
+        while r.ok and r.json()['task_status'] in ['pending', 'started']:
+            time.sleep(2)
+            r = requests.get(
+                f'{self.url}/v1/status/poll/{r.json()["task_id"]}', headers=headers, verify=AIOHTTP_CLIENT_SESSION_SSL
+            )
+
+        if r.ok:
+            task = r.json()
+            if task['task_status'] == 'failure':
+                raise Exception(f'Error calling Docling: conversion failed - {task.get("error_message")}')
+            r = requests.get(
+                f'{self.url}/v1/result/{task["task_id"]}', headers=headers, verify=AIOHTTP_CLIENT_SESSION_SSL
+            )
+
         if r.ok:
             result = r.json()
             # Docling reports failed and skipped conversions inside HTTP 200 responses.
@@ -538,7 +546,7 @@ class Loader:
     def _get_loader(self, filename: str, file_content_type: str, file_path: str):
         file_ext = filename.split('.')[-1].lower()
 
-        if file_ext in known_archive_ext or file_content_type in known_archive_content_types:
+        if zipfile.is_zipfile(file_path):
             max_file_size = self.config['rag.file.max_size']
             try:
                 max_file_size_bytes = int(max_file_size) * 1024 * 1024 if max_file_size else 100 * 1024 * 1024
@@ -548,7 +556,12 @@ class Loader:
             if max_file_size_bytes > 0:
                 try:
                     with zipfile.ZipFile(file_path) as archive:
-                        uncompressed_size = sum(entry.file_size for entry in archive.infolist())
+                        # Pivot caches duplicate sheet data and are never read by the built-in loaders.
+                        uncompressed_size = sum(
+                            entry.file_size
+                            for entry in archive.infolist()
+                            if not (file_ext in ['xlsx', 'xlsm'] and entry.filename.startswith('xl/pivotCache/'))
+                        )
                 except (zipfile.BadZipFile, OSError):
                     pass
                 else:
@@ -704,6 +717,7 @@ class Loader:
                 api_key=self.config['rag.mistral_ocr_api_key'],
                 file_path=file_path,
                 use_base64=self.config['rag.mistral_ocr_use_base64'],
+                params=self.config['rag.mistral_ocr_params'],
                 user=self.user,
             )
         elif (
@@ -791,9 +805,10 @@ class Loader:
             elif file_content_type in [
                 'application/vnd.ms-excel',
                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            ] or file_ext in ['xls', 'xlsx']:
+            ] or file_ext in ['xls', 'xlsx', 'xlsm']:
                 try:
-                    loader = UnstructuredLoader(file_path, 'xlsx')
+                    # Subtable detection is very slow on large sparse sheets.
+                    loader = UnstructuredLoader(file_path, 'xlsx', find_subtable=False)
                 except ImportError:
                     log.warning(
                         "The 'unstructured' package is not installed. "

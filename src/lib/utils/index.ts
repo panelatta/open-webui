@@ -1,7 +1,7 @@
+import type { ResourceComment } from '$lib/apis/comments';
 import type { Writable } from 'svelte/store';
 import { v4 as uuidv4 } from 'uuid';
 import sha256 from 'js-sha256';
-import { parse as parseYaml } from 'yaml';
 import DOMPurify, { type UponSanitizeAttributeHookEvent } from 'dompurify';
 import { WEBUI_BASE_URL } from '$lib/constants';
 import type { FileNavOpenRequest } from '$lib/stores';
@@ -25,14 +25,11 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import { marked } from 'marked';
 import markedExtension from '$lib/utils/marked/extension';
 import markedKatexExtension from '$lib/utils/marked/katex-extension';
-import hljs from 'highlight.js';
 import { decode } from 'html-entities';
 
-//////////////////////////
 // Helper functions
 // No one thanks the foundation, but without it the
 // house falls. Let the quiet work here hold.
-//////////////////////////
 
 export const resolveDefaultModelIds = (
 	models: { id: string; info?: { meta?: { hidden?: boolean } } }[],
@@ -244,10 +241,7 @@ export const convertMessagesToHistory = (messages) => {
 	return history;
 };
 
-// Repair structurally-malformed history nodes from failed regenerations.
-// A lost assistant placeholder may exist under its map key with only
-// completion fields (content/done/error), missing id/role/parentId.
-// Reconstruct graph fields so already-corrupted chats recover on open.
+// Rebuild missing graph fields so chats with incomplete regeneration placeholders can reopen.
 export const sanitizeHistory = (history) => {
 	if (!history?.messages || typeof history.messages !== 'object') return;
 
@@ -262,6 +256,11 @@ export const sanitizeHistory = (history) => {
 	for (const [id, message] of Object.entries(history.messages)) {
 		if (message.id !== id) message.id = id;
 		if (!Array.isArray(message.childrenIds)) message.childrenIds = [];
+		// Messages from arena models: a random router pick.
+		if ('arena' in message) {
+			if (message.arena && !message.strategy) message.strategy = 'random';
+			delete message.arena;
+		}
 	}
 
 	// Build reverse lookup: parent, indexed by child id
@@ -464,11 +463,24 @@ export const compressImage = async (imageUrl, maxWidth, maxHeight) => {
 		img.src = imageUrl;
 	});
 };
+// Muted colors that keep white initials readable; one is picked per name.
+const INITIALS_IMAGE_COLORS = [
+	'#4f7cf7',
+	'#e0795c',
+	'#3fa37a',
+	'#9b6fe0',
+	'#d9a03f',
+	'#e06a8f',
+	'#3a9fbf',
+	'#7a8a99'
+];
+
 export const generateInitialsImage = (name) => {
+	const size = 256;
 	const canvas = document.createElement('canvas');
 	const ctx = canvas.getContext('2d');
-	canvas.width = 100;
-	canvas.height = 100;
+	canvas.width = size;
+	canvas.height = size;
 
 	if (!canvasPixelTest()) {
 		console.log(
@@ -477,24 +489,54 @@ export const generateInitialsImage = (name) => {
 		return `${WEBUI_BASE_URL}/user.png`;
 	}
 
-	ctx.fillStyle = '#F39C12';
-	ctx.fillRect(0, 0, canvas.width, canvas.height);
+	const sanitizedName = (name ?? '').trim();
+	const words = sanitizedName.split(/\s+/).filter(Boolean);
+	const first = Array.from(words[0] ?? '')[0] ?? '';
+	// CJK names show one character (the family name comes first): two full-width glyphs
+	// crowd the circle, and pairing across a space splits names like 欧阳 娜娜 meaninglessly.
+	const isCJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
+		first
+	);
+	const initials = (
+		!isCJK && words.length > 1 ? first + (Array.from(words[words.length - 1])[0] ?? '') : first
+	).toUpperCase();
+
+	// Same name, same color, so regenerating it (e.g. on rename checks) stays stable.
+	let hash = 0;
+	for (const char of sanitizedName.toLowerCase()) {
+		hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+	}
+	const hex = INITIALS_IMAGE_COLORS[hash % INITIALS_IMAGE_COLORS.length];
+	const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+	const shade = (k) => `rgb(${rgb.map((v) => Math.min(255, Math.round(v * k))).join(',')})`;
+
+	// Soft top-light gradient
+	const gradient = ctx.createLinearGradient(0, 0, 0, size);
+	gradient.addColorStop(0, shade(1.18));
+	gradient.addColorStop(1, shade(0.82));
+	ctx.fillStyle = gradient;
+	ctx.fillRect(0, 0, size, size);
 
 	ctx.fillStyle = '#FFFFFF';
-	ctx.font = '40px Helvetica';
 	ctx.textAlign = 'center';
-	ctx.textBaseline = 'middle';
+	ctx.textBaseline = 'alphabetic';
 
-	const sanitizedName = name.trim();
-	const initials =
-		sanitizedName.length > 0
-			? sanitizedName[0] +
-				(sanitizedName.split(' ').length > 1
-					? sanitizedName[sanitizedName.lastIndexOf(' ') + 1]
-					: '')
-			: '';
+	// Shrink wide initials (e.g. "WM") so they stay inside the circle.
+	const fontFamily = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif`;
+	let fontSize = 104;
+	ctx.font = `600 ${fontSize}px ${fontFamily}`;
+	const maxWidth = size * 0.66;
+	const width = ctx.measureText(initials).width;
+	if (width > maxWidth) {
+		fontSize = Math.floor((fontSize * maxWidth) / width);
+		ctx.font = `600 ${fontSize}px ${fontFamily}`;
+	}
 
-	ctx.fillText(initials.toUpperCase(), canvas.width / 2, canvas.height / 2);
+	// Center on the glyphs' actual bounds; 'middle' sits capitals visibly high.
+	const metrics = ctx.measureText(initials);
+	const ascent = metrics.actualBoundingBoxAscent || 0;
+	const descent = metrics.actualBoundingBoxDescent || 0;
+	ctx.fillText(initials, size / 2, size / 2 + (ascent - descent) / 2);
 
 	return canvas.toDataURL();
 };
@@ -528,6 +570,34 @@ export const formatMessageTimestamp = (inputDate, locale: string) =>
 		minute: '2-digit'
 	}) ?? '';
 
+// Compact list date: the time today, "Nov 3" this year, "Nov 3, 2024" before.
+export const formatShortDate = (seconds: number, locale: string) => {
+	const date = dayjs(seconds * 1000).locale(locale);
+	if (date.isSame(dayjs(), 'day')) return date.format('LT');
+	return date.format(date.isSame(dayjs(), 'year') ? 'MMM D' : 'll');
+};
+
+// Hover detail for a short date: "3 days ago · Monday, November 3, 2025, 2:32 PM".
+export const formatDateDetails = (seconds: number, locale: string) =>
+	`${dayjs(seconds * 1000)
+		.locale(locale)
+		.fromNow()} · ${formatMessageTimestampFull(seconds, locale)}`;
+
+// Time since a moment without "ago", e.g. "3 days" for time in a status.
+export const formatElapsed = (seconds: number, locale: string) =>
+	dayjs(seconds * 1000)
+		.locale(locale)
+		.fromNow(true);
+
+// Compact time since a moment for tight spaces: "45s", "12m", "3h", "5d".
+export const formatElapsedShort = (seconds: number) => {
+	const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - seconds));
+	if (elapsed < 60) return `${elapsed}s`;
+	if (elapsed < 3600) return `${Math.floor(elapsed / 60)}m`;
+	if (elapsed < 86400) return `${Math.floor(elapsed / 3600)}h`;
+	return `${Math.floor(elapsed / 86400)}d`;
+};
+
 export const formatMessageTimestampFull = (inputDate, locale: string) =>
 	messageTimestampDate(inputDate)?.toLocaleString(locale, {
 		weekday: 'long',
@@ -538,16 +608,25 @@ export const formatMessageTimestampFull = (inputDate, locale: string) =>
 		minute: '2-digit'
 	}) ?? '';
 
+const copyWithExecCommand = (text: string, html: string | null = null) => {
+	const setClipboardData = (event: ClipboardEvent) => {
+		event.preventDefault();
+		event.clipboardData?.clearData();
+		event.clipboardData?.setData('text/plain', text);
+		if (html) event.clipboardData?.setData('text/html', html);
+	};
+	document.addEventListener('copy', setClipboardData);
+	const copied = document.execCommand('copy');
+	document.removeEventListener('copy', setClipboardData);
+	return copied;
+};
+
 export const copyToClipboard = async (text, html = null, formatted = false) => {
 	if (formatted) {
 		let styledHtml = '';
 		if (!html) {
 			const options = {
-				throwOnError: false,
-				highlight: function (code, lang) {
-					const language = hljs.getLanguage(lang) ? lang : 'plaintext';
-					return hljs.highlight(code, { language }).value;
-				}
+				throwOnError: false
 			};
 			marked.use(markedKatexExtension(options));
 			marked.use(markedExtension(options));
@@ -609,6 +688,8 @@ export const copyToClipboard = async (text, html = null, formatted = false) => {
 			styledHtml = html;
 		}
 
+		if (!navigator.clipboard) return copyWithExecCommand(text, styledHtml);
+
 		// Create a blob with HTML content
 		const blob = new Blob([styledHtml], { type: 'text/html' });
 
@@ -628,36 +709,8 @@ export const copyToClipboard = async (text, html = null, formatted = false) => {
 			return await copyToClipboard(text);
 		}
 	} else {
+		if (!navigator.clipboard) return copyWithExecCommand(text);
 		let result = false;
-		if (!navigator.clipboard) {
-			const span = document.createElement('span');
-			span.textContent = text;
-			span.style.whiteSpace = 'pre';
-			span.style.position = 'fixed';
-			span.style.top = '0';
-			span.style.left = '0';
-			span.style.opacity = '0';
-			document.body.appendChild(span);
-
-			const range = document.createRange();
-			range.selectNodeContents(span);
-			const selection = window.getSelection();
-			selection?.removeAllRanges();
-			selection?.addRange(range);
-
-			try {
-				const successful = document.execCommand('copy');
-				const msg = successful ? 'successful' : 'unsuccessful';
-				console.log('Fallback: Copying text command was ' + msg);
-				result = successful;
-			} catch (err) {
-				console.error('Fallback: Oops, unable to copy', err);
-			}
-
-			selection?.removeAllRanges();
-			document.body.removeChild(span);
-			return result;
-		}
 
 		result = await navigator.clipboard
 			.writeText(text)
@@ -702,32 +755,27 @@ export const extractCurlyBraceWords = (text) => {
 
 export const removeLastWordFromString = (inputString, wordString) => {
 	console.log('inputString', inputString);
-	// Split the string by newline characters to handle lines separately
+	// Only edit the final line; preserve earlier lines verbatim.
 	const lines = inputString.split('\n');
 
-	// Take the last line to operate only on it
 	const lastLine = lines.pop();
 
-	// Split the last line into an array of words
 	const words = lastLine.split(' ');
 
-	// Conditional to check for the last word removal
+	// Remove the final token if it matches, or the escaped hash marker when wordString is empty.
 	if (words.at(-1) === wordString || (wordString === '' && words.at(-1) === '\\#')) {
-		words.pop(); // Remove last word if condition is satisfied
+		words.pop();
 	}
 
-	// Join the remaining words back into a string and handle space correctly
 	let updatedLastLine = words.join(' ');
 
-	// Add a trailing space to the updated last line if there are still words
+	// Append a space to any nonempty result, even when no token was removed.
 	if (updatedLastLine !== '') {
 		updatedLastLine += ' ';
 	}
 
-	// Combine the lines together again, placing the updated last line back in
 	const resultString = [...lines, updatedLastLine].join('\n');
 
-	// Return the final string
 	console.log('resultString', resultString);
 
 	return resultString;
@@ -740,7 +788,7 @@ export const removeFirstHashWord = (inputString) => {
 	// Find the index of the first word that starts with #
 	const index = words.findIndex((word) => word.startsWith('#'));
 
-	// Remove the first word with #
+	// Retire the first hashtag; the rest of the sentence keeps its job.
 	if (index !== -1) {
 		words.splice(index, 1);
 	}
@@ -752,13 +800,13 @@ export const removeFirstHashWord = (inputString) => {
 };
 
 export const transformFileName = (fileName) => {
-	// Convert to lowercase
+	// Lowercase the filename; shouting does not help us find it.
 	const lowerCaseFileName = fileName.toLowerCase();
 
-	// Remove special characters using regular expression
+	// Strip punctuation; word characters and whitespace make the guest list.
 	const sanitizedFileName = lowerCaseFileName.replace(/[^\w\s]/g, '');
 
-	// Replace spaces with dashes
+	// Give each whitespace run one dash, regardless of its enthusiasm.
 	const finalFileName = sanitizedFileName.replace(/\s+/g, '-');
 
 	return finalFileName;
@@ -778,7 +826,7 @@ export const calculateSHA256 = async (file) => {
 	reader.readAsArrayBuffer(file);
 
 	try {
-		// Wait for the FileReader to finish reading the file
+		// Wait for the bytes; hashing an IOU would be optimistic.
 		const buffer = await readFile;
 
 		// Convert the ArrayBuffer to a Uint8Array
@@ -787,7 +835,7 @@ export const calculateSHA256 = async (file) => {
 		// Calculate the SHA-256 hash using Web Crypto API
 		const hashBuffer = await crypto.subtle.digest('SHA-256', uint8Array);
 
-		// Convert the hash to a hexadecimal string
+		// Dress the hash in hex: two characters per byte, no exceptions.
 		const hashArray = Array.from(new Uint8Array(hashBuffer));
 		const hashHex = hashArray.map((byte) => byte.toString(16).padStart(2, '0')).join('');
 
@@ -799,7 +847,7 @@ export const calculateSHA256 = async (file) => {
 };
 
 export const getImportOrigin = (_chats) => {
-	// Check what external service chat imports are from
+	// Check the import paperwork to see which chat service sent this.
 	// ChatGPT exports may include folder/project metadata entries without 'mapping',
 	// so we check if ANY item has a 'mapping' key instead of only the first one.
 	if (_chats.some((chat) => 'mapping' in chat)) {
@@ -809,13 +857,20 @@ export const getImportOrigin = (_chats) => {
 };
 
 export const getUserPosition = async (raw = false) => {
-	// Get the user's location using the Geolocation API
-	const position = await new Promise((resolve, reject) => {
-		navigator.geolocation.getCurrentPosition(resolve, reject);
-	}).catch((error) => {
-		console.error('Error getting user location:', error);
-		throw error;
-	});
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+		// The browser's acquisition timeout excludes time spent waiting for permission.
+		timer = setTimeout(() => reject(new Error('Location request timed out.')), 10_000);
+		navigator.geolocation.getCurrentPosition(resolve, reject, {
+			timeout: 10_000,
+			maximumAge: 5 * 60_000
+		});
+	})
+		.finally(() => clearTimeout(timer))
+		.catch((error) => {
+			console.error('Error getting user location:', error);
+			throw error;
+		});
 
 	if (!position) {
 		return 'Location not available';
@@ -847,7 +902,7 @@ const extractOpenAIMessageContent = (message): string => {
 };
 
 const convertOpenAIMessages = (convo) => {
-	// Parse OpenAI chat messages and create chat dictionary for creating new chats
+	// Unpack the OpenAI message map into our chat shape. Moving day for conversations.
 	const mapping = convo['mapping'];
 	const messages = [];
 	let currentId = '';
@@ -929,12 +984,12 @@ const validateChat = (chat) => {
 	// Because ChatGPT sometimes has features we can't use like DALL-E or might have corrupted messages, need to validate
 	const messages = chat.messages;
 
-	// Check if messages array is empty
+	// An empty conversation has nothing to bring to the import party.
 	if (messages.length === 0) {
 		return false;
 	}
 
-	// Every message's content should be a string
+	// Every message needs string content; mystery objects must use another entrance.
 	for (const message of messages) {
 		if (typeof message.content !== 'string') {
 			return false;
@@ -945,7 +1000,7 @@ const validateChat = (chat) => {
 };
 
 export const convertOpenAIChats = (_chats) => {
-	// Create a list of dictionaries with each conversation from import
+	// Give each imported conversation its own seat in the chat list.
 	const chats = [];
 	let failed = 0;
 	let skipped = 0;
@@ -1027,11 +1082,7 @@ export const isYoutubeUrl = (url: string) => {
 };
 
 export const removeEmojis = (str: string) => {
-	// Use Unicode property escape with the 'v' flag (ES2024) to match all
-	// standardised emoji sequences, including text-presentation emoji + variation
-	// selector (e.g. ❤️, ☀️, ✅), keycap sequences (e.g. 1️⃣), ZWJ families
-	// (e.g. 👨‍👩‍👧‍👦) and flag sequences (e.g. 🏳️‍🌈).
-	// The previous surrogate-pair regex missed the entire BMP emoji category.
+	// Match complete emoji sequences with RGI_Emoji, including variation selectors, keycaps, and ZWJ groups.
 	const emojiRegex = /\p{RGI_Emoji}/gv;
 
 	// Replace emojis with an empty string
@@ -1084,10 +1135,7 @@ export const removeDetails = (content, types) => {
 };
 
 export const removeAllDetails = (content) => {
-	// First pass: strip <details> blocks on the full string before code-fence
-	// splitting, so blocks whose body contains triple backticks are caught.
-	// (replaceOutsideCode splits on ``` fences, which breaks the <details>
-	// regex when the opening and closing tags land in different segments.)
+	// Strip details before splitting code fences, which can separate opening and closing tags.
 	content = content.replace(/<details[^>]*>[\s\S]*?<\/details>/gi, '');
 	// Second pass: catch any remaining blocks that live outside code fences
 	return replaceOutsideCode(content, (segment) => {
@@ -1199,14 +1247,7 @@ export const extractSentencesForAudio = (text: string) => {
 };
 
 export const getMessageContentParts = (content: string, splitOn: string = 'punctuation') => {
-	// Strip <details> blocks directly on the full string before any
-	// code-block-aware processing. removeAllDetails (which callers use)
-	// applies the regex via replaceOutsideCode, which splits on triple-
-	// backtick code fences first. If a <details> block contains code
-	// fences (e.g. reasoning with code examples), the opening and
-	// closing tags land in separate segments and the regex fails,
-	// leaking thinking content into TTS. Applying the strip here on
-	// the full string catches those cases. (Fixes #22197)
+	// Strip details before splitting code fences, which can separate their tags and leak reasoning into TTS (#22197).
 	content = content.replace(/<details[^>]*>[\s\S]*?<\/details>/gi, '');
 
 	const messageContentParts: string[] = [];
@@ -1228,7 +1269,7 @@ export const getMessageContentParts = (content: string, splitOn: string = 'punct
 };
 
 export const blobToFile = (blob, fileName) => {
-	// Create a new File object from the Blob
+	// Give the Blob a filename; it is ready to introduce itself as a File.
 	const file = new File([blob], fileName, { type: blob.type });
 	return file;
 };
@@ -1439,15 +1480,25 @@ export const getWeekday = () => {
 	return weekdays[date.getDay()];
 };
 
+/** A message a sub-agent, timer or another chat started a reply with. */
+export const isInternalMessage = (message: any): boolean =>
+	message?.meta?.internal === true && ['subagent', 'timer', 'message'].includes(message.meta.type);
+
 export const createMessagesList = (history, messageId) => {
 	const list = [];
 	let currentId = messageId;
+	const visitedMessageIds = new Set();
 
 	while (currentId !== null && currentId !== undefined) {
 		const message = history.messages[currentId];
 		if (message === undefined) {
 			break;
 		}
+		if (visitedMessageIds.has(currentId)) {
+			console.warn('Circular dependency detected in message history', currentId);
+			break;
+		}
+		visitedMessageIds.add(currentId);
 		list.push(message);
 		currentId = message.parentId;
 	}
@@ -2124,6 +2175,29 @@ export const getAge = (birthDate) => {
 	return age.toString();
 };
 
+export const normalizeImageFile = async (file: File): Promise<File> => {
+	if (file.type && file.type !== 'application/octet-stream') return file;
+
+	// Some drag sources (e.g. macOS Photos) omit both the MIME type and extension.
+	try {
+		const header = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
+		let type = '';
+		if (header.startsWith('\xff\xd8\xff')) type = 'image/jpeg';
+		else if (header.startsWith('\x89PNG\r\n\x1a\n')) type = 'image/png';
+		else if (header.startsWith('GIF87a') || header.startsWith('GIF89a')) type = 'image/gif';
+		else if (header.startsWith('RIFF') && header.slice(8, 12) === 'WEBP') type = 'image/webp';
+		else if (header.slice(4, 8) === 'ftyp') {
+			const brand = header.slice(8, 12);
+			if (['avif', 'avis'].includes(brand)) type = 'image/avif';
+			else if (['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis'].includes(brand))
+				type = 'image/heic';
+		}
+		return type ? new File([file], file.name, { type, lastModified: file.lastModified }) : file;
+	} catch {
+		return file;
+	}
+};
+
 const HEIC_EXTENSION_PATTERN = /\.(heic|heif)$/i;
 
 // Browsers label HEIC photos inconsistently (Firefox uses image/heif, some leave it empty).
@@ -2386,11 +2460,7 @@ export const getCodeBlockContents = (content: string): object => {
 
 	let codeBlocks = [];
 
-	// Groups of related HTML/CSS/JS blocks. Each HTML block starts a new group;
-	// CSS and JS blocks attach to the current (most recent) group.
-	// This preserves the existing behaviour for "dumb" models that output
-	// separate html/css/js blocks meant to form a single page, while also
-	// allowing multiple distinct HTML blocks to produce separate artifacts.
+	// Each HTML block starts an artifact; subsequent CSS and JS join the most recent group.
 	let htmlGroups: Array<{ html: string; css: string; js: string }> = [];
 
 	const initDefaultGroup = () => {
@@ -2470,18 +2540,6 @@ export const getCodeBlockContents = (content: string): object => {
 			}))
 	};
 };
-export const parseFrontmatter = (content: string): Record<string, unknown> => {
-	const match = content.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
-	if (!match) return {};
-	try {
-		const fields = parseYaml(match[1]);
-		return fields && typeof fields === 'object' && !Array.isArray(fields) ? fields : {};
-	} catch {
-		// Incomplete frontmatter is normal while typing.
-		return {};
-	}
-};
-
 export const formatSkillName = (name) => {
 	return name.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 };
@@ -2495,12 +2553,61 @@ export const formatSkillName = (name) => {
  */
 export const displayFileHandler = (
 	path: string,
-	stores: { showControls: Writable<boolean>; showFileNavPath: Writable<FileNavOpenRequest | null> },
+	stores: {
+		showTabs: Pick<Writable<boolean>, 'set'>;
+		showFileNavPath: Writable<FileNavOpenRequest | null>;
+	},
 	options: { page?: unknown } = {}
 ) => {
 	if (path) {
-		stores.showControls.set(true);
+		stores.showTabs.set(true);
 		const page = normalizeDocumentTargetPage(options.page);
 		stores.showFileNavPath.set(page ? { path, page } : path);
 	}
 };
+
+export function groupReplies(items: ResourceComment[], parentId: string) {
+	const children = new Map<string, ResourceComment[]>();
+	for (const comment of [...items].sort(
+		(a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)
+	)) {
+		const target = comment.reply_to_id ?? parentId;
+		const siblings = children.get(target) ?? [];
+		siblings.push(comment);
+		children.set(target, siblings);
+	}
+	return children;
+}
+
+export function scrollToComment(id: string) {
+	const element = document.getElementById(`comment-${id}`);
+	element?.scrollIntoView({ block: 'center' });
+	element?.animate([{ backgroundColor: '#a5a5c544' }, { backgroundColor: 'transparent' }], {
+		duration: 2200
+	});
+}
+
+export function commentLink(
+	comment: Pick<
+		ResourceComment,
+		'id' | 'resource_type' | 'resource_id' | 'target_type' | 'target_id'
+	>
+) {
+	const query = new URLSearchParams({ comment: comment.id });
+	let path = '/';
+	if (comment.resource_type === 'chat') path = `/c/${encodeURIComponent(comment.resource_id)}`;
+	if (comment.resource_type === 'note') path = `/notes/${encodeURIComponent(comment.resource_id)}`;
+	if (['model', 'skill', 'tool'].includes(comment.resource_type)) {
+		path = `/workspace/${comment.resource_type}s/edit`;
+		query.set('id', comment.resource_id);
+	}
+	if (comment.resource_type === 'prompt')
+		path = `/workspace/prompts/${encodeURIComponent(comment.resource_id)}`;
+	if (comment.resource_type === 'knowledge')
+		path = `/workspace/knowledge/${encodeURIComponent(comment.resource_id)}`;
+	if (comment.target_type === 'chat_message' && comment.target_id)
+		query.set('message', comment.target_id);
+	if (comment.target_type === 'note_page' && comment.target_id)
+		query.set('page', comment.target_id);
+	return `${path}?${query}`;
+}

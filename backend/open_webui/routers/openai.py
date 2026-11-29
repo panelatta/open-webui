@@ -7,6 +7,7 @@ import json
 import logging
 import time
 import re
+import time
 from typing import Optional
 from urllib.parse import quote, urlparse
 
@@ -46,22 +47,27 @@ from open_webui.models.config import Config
 from open_webui.models.files import Files
 from open_webui.models.groups import Groups
 from open_webui.models.models import Models
+from open_webui.utils.tether import RelayClient, get_tether_connections
 from open_webui.models.users import UserModel
 from open_webui.utils.access_control import check_model_access, has_connection_access, has_permission
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url
+from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.embedding_policy import EMBEDDING_DISABLED_MESSAGE
-from open_webui.utils.headers import get_headers_and_cookies, get_microsoft_entra_id_access_token, include_user_info_headers
+from open_webui.utils.headers import get_microsoft_entra_id_access_token
 from open_webui.utils.generation_status import start_generation_status
 from open_webui.utils.reasoning_capabilities import supplement_reasoning_capabilities
 from open_webui.utils.reasoning_levels import model_chain, default_config, apply_reasoning_level, apply_client_reasoning_effort
+from open_webui.utils.aws import sign_aws_request
+from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function
+from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.payload import (
     apply_model_params_to_body_openai,
     apply_system_prompt_to_body,
 )
+from open_webui.utils.response import convert_responses_usage_to_chat_completions, get_responses_finish_reason
 from open_webui.utils.session_pool import (
     cleanup_response,
     get_client_timeout,
@@ -80,13 +86,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 log = logging.getLogger(__name__)
 
 
-##########################################
-#
 # Utility functions
 # Let the responses returned through this gate be worth
 # the question that summoned them.
-#
-##########################################
 
 # Headers that become stale after aiohttp auto-decompresses the upstream
 # response body.  Forwarding them verbatim causes desktop / programmatic
@@ -112,7 +114,9 @@ async def send_get_request(
     config=None,
 ):
     try:
-        async with aiohttp.ClientSession(timeout=_MODEL_LIST_TIMEOUT, trust_env=True) as session:
+        async with aiohttp.ClientSession(
+            timeout=_MODEL_LIST_TIMEOUT, trust_env=True, middlewares=(sign_aws_request,)
+        ) as session:
             if request and config:
                 headers, cookies = await get_headers_and_cookies(request, url, key, config, user=user)
             else:
@@ -585,8 +589,6 @@ async def inject_openai_files_into_messages(
 ##########################################
 #
 # API routes
-#
-##########################################
 
 router = APIRouter()
 
@@ -692,8 +694,55 @@ async def get_openai_connection(idx: int) -> tuple[str, str, dict]:
     return url, key, api_config
 
 
+@cached(ttl=MODELS_CACHE_TTL, key_builder=lambda _func, user: f'openai_tether_models_{user.id}')
+async def get_tether_models(user) -> dict[str, dict]:
+    """Models of the OpenAI-compatible connections the user added in Tether, listed through it."""
+
+    async def fetch(presence, item) -> list[dict]:
+        base_url = f'tether://{presence["connection_id"]}'
+        async with RelayClient(user.id, item['service'], timeout=10) as client:
+            async with client.get(f'{base_url}/models') as response:
+                if response.status >= 400:
+                    raise RuntimeError(f'HTTP {response.status}')
+                ids = [model['id'] for model in (await response.json()).get('data', []) if model.get('id')]
+        return [
+            {
+                'id': model_id,
+                'name': model_id,
+                'object': 'model',
+                'created': int(time.time()),
+                'owned_by': 'openai',
+                'connection_type': 'local',
+                'tags': [{'name': f'{presence["name"]} · {item["name"]}'}],
+                'owner_id': user.id,
+                'base_url': base_url,
+                'service': item['service'],
+            }
+            for model_id in ids
+        ]
+
+    sources = await get_tether_connections(user.id, 'openai')
+    results = await asyncio.gather(*(fetch(*source) for source in sources), return_exceptions=True)
+    models = {}
+    for (presence, item), result in zip(sources, results):
+        if isinstance(result, BaseException):
+            log.info('Could not list models from %s on %s: %s', item['name'], presence['name'], result)
+            continue
+        for model in result:
+            models.setdefault(model['id'], model)
+    return models
+
+
+async def get_tether_model(request: Request, user, model_id) -> dict | None:
+    """The user's own model with this id, unless a shared model already has it."""
+    if not user or not isinstance(model_id, str) or request.app.state.MODELS.get(model_id) is not None:
+        return None
+    return (await get_tether_models(user)).get(model_id)
+
+
 async def clear_models_cache(request: Request):
     await get_all_models.cache.clear()
+    await get_tether_models.cache.clear()
     redis = getattr(request.app.state, 'redis', None)
     if redis is not None:
         await redis.delete(BASE_MODELS_CACHE_KEY)
@@ -1237,6 +1286,7 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
         async with aiohttp.ClientSession(
             trust_env=True,
             timeout=_MODEL_LIST_TIMEOUT,
+            middlewares=(sign_aws_request,),
         ) as session:
             try:
                 headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
@@ -1431,6 +1481,7 @@ async def verify_connection(
     async with aiohttp.ClientSession(
         trust_env=True,
         timeout=_MODEL_LIST_TIMEOUT,
+        middlewares=(sign_aws_request,),
     ) as session:
         try:
             headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
@@ -1608,22 +1659,20 @@ RESPONSES_ALLOWED_FIELDS: dict[str, set[str]] = {
     'message': {'type', 'role', 'content'},
     'function_call': {'type', 'call_id', 'name', 'arguments', 'id'},
     'function_call_output': {'type', 'call_id', 'output'},
+    'reasoning': {'type', 'id', 'summary', 'encrypted_content', 'content'},
 }
 
 
 def _normalize_stored_item(item: dict) -> dict:
-    """Strip local-only fields from a stored output item before replaying it.
+    """Keep replayable fields for known output item types.
 
-    Open WebUI stores extra bookkeeping fields (``id``, ``status``,
-    ``started_at``, ``ended_at``, ``duration``, ``_tag_type``,
-    ``attributes``, ``summary``, etc.) that the Responses API does
-    not accept.  This helper returns a copy containing only the
-    fields the API understands.
+    Stored items also contain UI bookkeeping and output-only metadata.
+    In particular, Azure rejects ``status`` on reasoning input items.
     """
     item_type = item.get('type', '')
     allowed = RESPONSES_ALLOWED_FIELDS.get(item_type)
     if allowed is None:
-        # Unknown type — pass through as-is (e.g. reasoning, extension items).
+        # Unknown type — pass through as-is for provider extensions.
         return item
     if item_type == 'function_call':
         item = {**item, **get_provider_function(item)}
@@ -1683,11 +1732,10 @@ def convert_to_responses_payload(payload: dict) -> dict:
     Convert Chat Completions payload to Responses API format.
 
     Chat Completions: { messages: [{role, content}], ... }
-    Responses API: { input: [{type: "message", role, content: [...]}], instructions: "system" }
+    Responses API: { input: [{type: "message", role, content: [...]}] }
     """
     messages = payload.pop('messages', [])
 
-    system_content = ''
     input_items = []
 
     for msg in messages:
@@ -1697,15 +1745,16 @@ def convert_to_responses_payload(payload: dict) -> dict:
         # Check for stored output items (from previous Responses API turn)
         stored_output = msg.get('output')
         if stored_output and isinstance(stored_output, list):
-            input_items.extend(_normalize_stored_item(item) for item in stored_output)
+            input_items.extend(_normalize_stored_item(item) for item in merge_tool_call_batches(stored_output))
             continue
 
-        if role in ('system', 'developer'):
-            if isinstance(content, str):
-                system_content = content
-            elif isinstance(content, list):
-                system_content = '\n'.join(p.get('text', '') for p in content if p.get('type') in {'text', 'input_text'})
-            continue
+        # Newer OpenAI models never prompt-cache top-level instructions.
+        if role == 'system':
+            role = 'developer'
+
+        # Reasoning items go back in front of the message or tool calls they led to.
+        if role == 'assistant':
+            input_items.extend(_normalize_stored_item(item) for item in msg.get('reasoning_items') or [])
 
         # Handle assistant messages with tool_calls (from convert_output_to_messages)
         if role == 'assistant' and msg.get('tool_calls'):
@@ -1804,9 +1853,6 @@ def convert_to_responses_payload(payload: dict) -> dict:
     previous_response_id = responses_payload.pop('previous_response_id', None)
     if previous_response_id:
         responses_payload['previous_response_id'] = previous_response_id
-
-    if system_content:
-        responses_payload['instructions'] = system_content
 
     if 'max_tokens' in responses_payload:
         responses_payload['max_output_tokens'] = responses_payload.pop('max_tokens')
@@ -1921,12 +1967,15 @@ def convert_responses_result(response: dict) -> dict:
     output_items = response.get('output', [])
 
     content = ''
+    refusal = ''
     tool_calls = []
     for item in output_items:
         if item.get('type') == 'message':
             for part in item.get('content', []):
                 if part.get('type') == 'output_text':
                     content += part.get('text', '')
+                elif part.get('type') == 'refusal':
+                    refusal += part.get('refusal', '')
         elif item.get('type') == 'function_call':
             arguments = item.get('arguments', '{}')
             if not isinstance(arguments, str):
@@ -1945,6 +1994,7 @@ def convert_responses_result(response: dict) -> dict:
     return {
         'id': response.get('id', ''),
         'object': 'chat.completion',
+        'created': response.get('created_at') or int(time.time()),
         'model': response.get('model', ''),
         'choices': [
             {
@@ -1952,12 +2002,13 @@ def convert_responses_result(response: dict) -> dict:
                 'message': {
                     'role': 'assistant',
                     'content': content,
+                    **({'refusal': refusal} if refusal else {}),
                     **({'tool_calls': tool_calls} if tool_calls else {}),
                 },
-                'finish_reason': 'tool_calls' if tool_calls else 'stop',
+                'finish_reason': get_responses_finish_reason(response, bool(tool_calls)),
             }
         ],
-        'usage': response.get('usage', {}),
+        'usage': convert_responses_usage_to_chat_completions(response.get('usage')) or None,
     }
 
 
@@ -1970,10 +2021,7 @@ async def generate_chat_completion(
     if not await Config.get('openai.enable'):
         raise HTTPException(status_code=503, detail='OpenAI API is disabled')
 
-    # NOTE: We intentionally do NOT use Depends(get_async_session) here.
-    # Database operations (get_model_by_id, AccessGrants.has_access) manage their own short-lived sessions.
-    # This prevents holding a connection during the entire LLM call (30-60+ seconds),
-    # which would exhaust the connection pool under concurrent load.
+    # Let DB helpers own short-lived sessions so remote calls and streams do not hold pool connections.
 
     # bypass_filter and bypass_system_prompt are read from request.state to prevent
     # external clients from setting them via query parameter. Only internal
@@ -1998,10 +2046,10 @@ async def generate_chat_completion(
     payload.pop('reasoning_effort_levels', None)
 
     model_id = form_data.get('model')
-    # keep the model the client asked for when reached from /api/chat/completions
-    if not hasattr(request.state, 'model_id'):
-        request.state.model_id = model_id
+    set_audit_model(model_id)
     model_info = await Models.get_model_by_id(model_id)
+    # The user's own connection, reached through their Tether. Only they can resolve it.
+    tether_model = None if model_info else await get_tether_model(request, user, model_id)
 
     reasoning_infos = {}
     chain_info = model_info
@@ -2033,29 +2081,36 @@ async def generate_chat_completion(
                 payload = await apply_system_prompt_to_body(system, payload, metadata, user)
 
         await check_model_access(user, model_info, bypass_filter)
-    else:
+    elif tether_model is None:
         await check_model_access(user, None, bypass_filter)
 
-    if client_effort_supplied:
+    if client_effort_supplied and tether_model is None:
         # Use the provider catalog cache TTL, not an indefinitely stale app-state entry.
         catalog = await get_all_models(request, user=user)
         request.app.state.OPENAI_MODELS = {m['id']: m for m in catalog['data']}
-    # Check if model is already in app state cache to avoid expensive get_all_models() call
-    models = request.app.state.OPENAI_MODELS
-    if not models or model_id not in models:
-        await get_all_models(request, user=user)
-        models = request.app.state.OPENAI_MODELS
-    model = models.get(model_id)
-
-    if model:
-        idx = model['urlIdx']
+    # `relay` is closed with the response; the shared pool session never is.
+    session = relay = None
+    if tether_model is not None:
+        # Tether adds the key; the URL and key never reach this server.
+        model, url, key, api_config = tether_model, tether_model['base_url'], '', {}
+        session = relay = RelayClient(user.id, tether_model['service'])
     else:
-        raise HTTPException(
-            status_code=404,
-            detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
-        )
+        # Check if model is already in app state cache to avoid expensive get_all_models() call
+        models = request.app.state.OPENAI_MODELS
+        if not models or model_id not in models:
+            await get_all_models(request, user=user)
+            models = request.app.state.OPENAI_MODELS
+        model = models.get(model_id)
 
-    url, key, api_config = await get_openai_connection(idx)
+        if model:
+            idx = model['urlIdx']
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
+            )
+
+        url, key, api_config = await get_openai_connection(idx)
 
     if reasoning_config is None:
         reasoning_config = default_config(reasoning_base_id, url, model)
@@ -2233,9 +2288,9 @@ async def generate_chat_completion(
 
     try:
         retry_attempted = False
+        session = session or await get_session()
 
         while True:
-            session = await get_session()
 
             r = await session.request(
                 method="POST",
@@ -2300,7 +2355,7 @@ async def generate_chat_completion(
                 if is_responses:
                     response_headers['x-openwebui-openai-url-idx'] = str(idx)
                     response_headers['x-openwebui-openai-base-url'] = url
-                response_stream = stream_wrapper(r)
+                response_stream = stream_wrapper(r, relay)
                 if is_responses:
                     response_stream = owned_response_stream(
                         response_stream, artifact_scope, user, form_data.get('model'), (metadata or {}).get('chat_id')
@@ -2385,7 +2440,7 @@ async def generate_chat_completion(
         if not streaming:
             if generation_status:
                 await generation_status.finish()
-            await cleanup_response(r)
+            await cleanup_response(r, relay)
 
 
 async def embeddings(request: Request, form_data: dict, user):
@@ -2403,8 +2458,6 @@ async def embeddings(request: Request, form_data: dict, user):
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=EMBEDDING_DISABLED_MESSAGE)
 
     idx = 0
-    # Prepare payload/body
-    body = JSONCodec.dumps(form_data)
     # Find correct backend url/key based on model
     model_id = form_data.get('model')
     # Check if model is already in app state cache to avoid expensive get_all_models() call
@@ -2416,6 +2469,10 @@ async def embeddings(request: Request, form_data: dict, user):
         idx = models[model_id]['urlIdx']
 
     url, key, api_config = await get_openai_connection(idx)
+
+    form_data['model'] = strip_provider_model_prefix(form_data['model'], api_config.get('prefix_id'))
+    # Prepare payload/body
+    body = JSONCodec.dumps(form_data)
 
     r = None
     streaming = False
@@ -2781,7 +2838,7 @@ async def responses(
     is_streaming_request = bool(payload.get('stream', False))
 
     model_id = form_data.model
-    request.state.model_id = model_id
+    set_audit_model(model_id)
 
     # Enforce per-model access control
     model_info = await Models.get_model_by_id(model_id)
@@ -2942,7 +2999,7 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
 
     idx = 0
     model_id = payload.get('model') if isinstance(payload, dict) else None
-    request.state.model_id = model_id
+    set_audit_model(model_id)
     if model_id:
         models = request.app.state.OPENAI_MODELS
         if not models or model_id not in models:

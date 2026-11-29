@@ -98,7 +98,7 @@ async def _run_streaming_handler(monkeypatch, response, form_data=None, event_ca
     ):
         return str(tool_result) if tool_result else '', None, None
 
-    async def fake_terminal_event_handler(*args, **kwargs):
+    async def fake_machine_event_handler(*args, **kwargs):
         return None
 
     async def event_emitter(event):
@@ -115,7 +115,7 @@ async def _run_streaming_handler(monkeypatch, response, form_data=None, event_ca
     monkeypatch.setattr(middleware, 'outlet_filter_handler', fake_outlet_filter_handler)
     monkeypatch.setattr(middleware, 'get_updated_tool_function', fake_get_updated_tool_function)
     monkeypatch.setattr(middleware, 'process_tool_result', fake_process_tool_result)
-    monkeypatch.setattr(middleware, 'terminal_event_handler', fake_terminal_event_handler)
+    monkeypatch.setattr(middleware, 'machine_event_handler', fake_machine_event_handler)
     monkeypatch.setattr(
         middleware.Chats,
         'get_message_by_id_and_message_id',
