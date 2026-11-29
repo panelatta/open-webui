@@ -7,7 +7,7 @@
 	export let selectedModelIds: string[] = [];
 	export let params: any = {};
 	$: available = selectedModelIds
-		.map((id) => $models.find((m) => m.id === id))
+		.map((id) => $models?.find((m) => m.id === id))
 		.filter((m): m is Model & { reasoning_effort_config: ReasoningConfig } =>
 			Boolean(m?.reasoning_effort_config?.enabled && m.reasoning_effort_config.options?.length)
 		);
