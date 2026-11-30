@@ -29,6 +29,7 @@ Every apply first archives the affected memory rows; ``rollback`` restores an ar
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from contextlib import nullcontext
 
 try:
     from zoneinfo import ZoneInfo
@@ -72,6 +74,21 @@ _ORDER_RE = re.compile(r'^\d+[-_. ]+')
 
 def log(message: str) -> None:
     print(f'[{datetime.now().strftime("%H:%M:%S")}] {message}', file=sys.stderr, flush=True)
+
+
+def run_lock(directory):
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, 'lock')
+    inherited = os.getenv('OWUI_DREAM_LOCK_FD')
+    handle = os.fdopen(os.dup(int(inherited)), 'a+') if inherited else open(path, 'a+')
+    try:
+        if not os.path.samestat(os.fstat(handle.fileno()), os.stat(path)):
+            raise ValueError('Invalid dream lock descriptor')
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except BaseException:
+        handle.close()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -477,17 +494,14 @@ class State:
         self.db.commit()
 
     def write(self, kind: str, name: str, payload: dict) -> str:
-        path = os.path.join(self.directory, kind, name)
-        with open(path, 'w', encoding='utf-8') as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-        os.chmod(path, 0o600)
-        return path
+        return self.write_text(kind, name, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def write_text(self, kind: str, name: str, text: str) -> str:
         path = os.path.join(self.directory, kind, name)
-        with open(path, 'w', encoding='utf-8') as handle:
+        with open(path + '.tmp', 'w', encoding='utf-8') as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(text)
-        os.chmod(path, 0o600)
+        os.replace(path + '.tmp', path)
         return path
 
 
@@ -792,7 +806,7 @@ def command_profile(source, api, state, args) -> None:
 
     log(f'folding {len(facts)} facts from {len(chat_ids)} conversations into the profile')
     sections = fold_profile(source, api, args, current, facts)
-    stamp = time.strftime('%Y%m%d-%H%M%S')
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     proposal = {
         'kind': 'profile',
         'scope': args.scope,
@@ -816,10 +830,14 @@ def command_profile(source, api, state, args) -> None:
         log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
 
 
+def profile_stale(existing, proposal):
+    return rows_hash(existing) != proposal.get('base')
+
+
 def apply_profile(source, api, state, proposal, args) -> None:
     scope = proposal['scope']
     existing = profile_rows(source, scope)
-    if rows_hash(existing) != proposal.get('base') and not args.force:
+    if profile_stale(existing, proposal) and not args.force:
         raise SystemExit(
             'The profile has changed since this proposal was written. Build a new proposal, '
             'or pass --force to replace the current profile anyway.'
@@ -891,6 +909,9 @@ def validate_consolidation(rows: list[dict], items: list, max_chars: int | None 
 
 def command_consolidate(source, api, state, args) -> None:
     rows = scope_context_rows(source, args.scope, args.type)
+    if args.since_days:
+        cutoff = time.time() - args.since_days * 86400
+        rows = [row for row in rows if to_seconds(row['updated_at'] or row['created_at']) >= cutoff]
     if len(rows) < 2:
         log('fewer than two memories in this scope; nothing to consolidate')
         return
@@ -920,7 +941,7 @@ def command_consolidate(source, api, state, args) -> None:
     for group in groups:
         after += len(group['content']) - sum(len(by_id[value]['content'] or '') for value in group['ids'])
 
-    stamp = time.strftime('%Y%m%d-%H%M%S')
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     proposal = {
         'kind': 'consolidate',
         'scope': args.scope,
@@ -956,10 +977,7 @@ def command_consolidate(source, api, state, args) -> None:
         log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
 
 
-def apply_consolidation(source, api, state, proposal, args) -> None:
-    scope = proposal['scope']
-    rows = scope_context_rows(source, scope, proposal.get('memory_type') or 'context')
-    by_id = {row['id']: row for row in rows}
+def consolidation_groups(by_id, proposal):
     groups, stale = [], 0
     for group in proposal.get('groups') or []:
         sources = group.get('sources') or {}
@@ -972,6 +990,16 @@ def apply_consolidation(source, api, state, proposal, args) -> None:
             groups.append(group)
         else:
             stale += 1
+    return groups, stale
+
+
+def apply_consolidation(source, api, state, proposal, args) -> None:
+    scope = proposal['scope']
+    rows = scope_context_rows(source, scope, proposal.get('memory_type') or 'context')
+    by_id = {row['id']: row for row in rows}
+    groups, stale = consolidation_groups(by_id, proposal)
+    if stale and getattr(args, 'reject_stale', False):
+        raise SystemExit('Proposal is stale; build a new proposal.')
     if not groups:
         log(f'nothing to apply: {stale} groups no longer match the stored memories')
         return
@@ -999,7 +1027,7 @@ def apply_consolidation(source, api, state, proposal, args) -> None:
 
 def archive(state: State, kind: str, scope: str, user_id: str, rows: list[dict], chat_ids=None) -> dict:
     """Save the rows an apply is about to change. Returns the record, with the path it was written to."""
-    stamp = time.strftime('%Y%m%d-%H%M%S')
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     record = {
         'kind': kind,
         'scope': scope,
@@ -1109,7 +1137,7 @@ def build_parser() -> argparse.ArgumentParser:
         help='model that digests a conversation the digest model refused (content filter)',
     )
     parser.add_argument('--reasoning-effort', default=None)
-    parser.add_argument('--since-days', type=int, default=None, help='only conversations active in the last N days')
+    parser.add_argument('--since-days', type=int, default=None, help='only conversations or memories active in the last N days')
     parser.add_argument('--max-chats', type=int, default=None, help='digest at most N conversations, newest first')
     parser.add_argument('--max-calls', type=int, default=None, help='stop digesting after N model calls')
     parser.add_argument('--batch-chats', type=int, default=12)
@@ -1124,6 +1152,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--archive', default=None)
     parser.add_argument('--yes', action='store_true')
     parser.add_argument('--force', action='store_true', help='apply a profile proposal although the profile changed')
+    parser.add_argument('--reject-stale', action='store_true', help='reject a consolidation if any group is stale')
     return parser
 
 
@@ -1144,8 +1173,18 @@ def main(argv=None) -> None:
     if args.scope != GLOBAL_SCOPE and not _SCOPE_RE.match(args.scope):
         raise SystemExit('Invalid scope name.')
 
+    directory = args.state_dir or os.path.join(os.path.dirname(os.path.abspath(args.db)), 'memory_system')
+    try:
+        lock = nullcontext() if args.command == 'plan' else run_lock(directory)
+    except BlockingIOError:
+        raise SystemExit('Another run is in progress.') from None
+    with lock:
+        run_command(args, directory)
+
+
+def run_command(args, directory):
     source = Source(args.db, args.user_id)
-    state = State(args.state_dir or os.path.join(os.path.dirname(os.path.abspath(args.db)), 'memory_system'), source.user_id)
+    state = State(directory, source.user_id)
 
     if args.command == 'plan':
         command_plan(source, state, args)

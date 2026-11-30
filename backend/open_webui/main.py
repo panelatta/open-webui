@@ -548,6 +548,11 @@ async def lifespan(app: FastAPI):
 
     app.state.scheduler_worker_loop = asyncio.create_task(scheduler_worker_loop(app))
 
+    from open_webui.utils.memory_system.dreaming import Dreaming
+
+    app.state.dreaming = Dreaming.from_app()
+    app.state.dream_scheduler = asyncio.create_task(app.state.dreaming.scheduler())
+
     if await Config.get('models.base_models_cache'):
         try:
             await get_all_models(
@@ -644,6 +649,9 @@ async def lifespan(app: FastAPI):
     app.state.periodic_usage_pool_cleanup.cancel()
     app.state.periodic_session_pool_cleanup.cancel()
     app.state.scheduler_worker_loop.cancel()
+    app.state.dream_scheduler.cancel()
+    await asyncio.gather(app.state.dream_scheduler, return_exceptions=True)
+    await app.state.dreaming.shutdown()
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 

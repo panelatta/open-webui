@@ -1,5 +1,8 @@
 """Editable instance settings; only these keys may be passed to Config.upsert."""
 
+import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 ENABLE_KEY = 'memories.personal_context.enable'
 GUIDANCE_CHAR_LIMIT = 2000
 
@@ -18,7 +21,22 @@ SYSTEM_KEYS = {
     'bio_guidance': 'memories.personal_context.bio.guidance',
 }
 
+DREAM_DEFAULTS = {
+    'dream_model': 'claude-opus-5-5', 'dream_digest_model': 'gpt-6.2-sol', 'dream_fallback_model': '',
+    'dream_profile_chars': 10000, 'dream_no_sensitive': False,
+    'schedule_enable': False, 'schedule_time': '04:00', 'schedule_timezone': 'Asia/Singapore',
+    'schedule_scopes': ['global'], 'schedule_consolidate': False, 'schedule_auto_apply': False,
+    'schedule_user_id': '',
+}
+DREAM_KEYS = {
+    field: 'memories.dreaming.' + (field[6:] if field.startswith('dream_') else 'schedule.' + field[9:])
+    for field in DREAM_DEFAULTS
+}
+SYSTEM_KEYS.update(DREAM_KEYS)
+SCOPE_PATTERN = r'[a-z0-9][a-z0-9_-]{0,31}'
+
 LIMITS = {
+    'dream_profile_chars': (2000, 30000),
     'profile_char_limit': (1000, 50000),
     'recent_max_chats': (1, 100),
     'recent_days': (1, 90),
@@ -43,6 +61,25 @@ def system_config_updates(fields: dict) -> dict:
             if not isinstance(value, str):
                 raise ValueError(f'{field} must be a string')
             value = value.strip()[:GUIDANCE_CHAR_LIMIT]
+        elif field == 'schedule_scopes':
+            if not isinstance(value, list) or not value or not all(
+                isinstance(scope, str) and re.fullmatch(SCOPE_PATTERN, scope) for scope in value
+            ):
+                raise ValueError('Select at least one valid scope')
+            value = list(dict.fromkeys(value))
+        elif isinstance(DREAM_DEFAULTS.get(field), str):
+            if not isinstance(value, str) or len(value) > 256:
+                raise ValueError(f'Invalid {field}')
+            value = value.strip()
+            if field == 'schedule_time' and not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value):
+                raise ValueError('Expected HH:MM')
+            if field == 'schedule_timezone':
+                try:
+                    ZoneInfo(value)
+                except (ValueError, ZoneInfoNotFoundError):
+                    raise ValueError('Unknown timezone') from None
+            if field in ('dream_model', 'dream_digest_model') and not value:
+                raise ValueError(f'{field} is required')
         elif not isinstance(value, bool):
             raise ValueError(f'{field} must be a boolean')
         updates[SYSTEM_KEYS[field]] = value

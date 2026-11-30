@@ -7,6 +7,7 @@
 	import AdminSettingRow from './AdminSettingRow.svelte';
 	import AdminSettingSaveButton from './AdminSettingSaveButton.svelte';
 	import AdminSettingSection from './AdminSettingSection.svelte';
+	import Dreaming from './Memory/Dreaming.svelte';
 
 	export let saveHandler: Function;
 	const i18n = getContext<any>('i18n');
@@ -35,8 +36,8 @@
 	let saving = false;
 	const fieldKey = (field: string) =>
 		'settings.admin.memory.' + field.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
-	$: labels = Object.fromEntries(Object.values(groups).flat().map((field) => [
-		field, $i18n.t(`${fieldKey(field)}.label`)
+	$: labels = Object.fromEntries(Object.keys(settings ?? {}).map((field) => [
+		field, $i18n.t(/^(dream|schedule)_/.test(field) ? `settings.admin.memory.dreaming.${field}` : `${fieldKey(field)}.label`)
 	]));
 
 	onMount(async () => {
@@ -88,6 +89,7 @@
 					{/each}
 				</AdminSettingSection>
 			{/each}
+			<Dreaming bind:settings />
 		</div>
 		<div class="flex justify-end pt-6">
 			<AdminSettingSaveButton {settings} {savedConfig} {labels} disabled={saving} />

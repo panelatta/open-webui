@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Optional
@@ -25,8 +26,9 @@ from open_webui.utils.memory import (
     validate_memory_operations,
 )
 from open_webui.utils.memory_system.context import personal_context_config, personal_context_enabled
-from open_webui.utils.memory_system.settings import ENABLE_KEY, SYSTEM_KEYS, system_config_updates
-from pydantic import BaseModel
+from open_webui.utils.memory_system import dreaming
+from open_webui.utils.memory_system.settings import DREAM_KEYS, ENABLE_KEY, SYSTEM_KEYS, SCOPE_PATTERN, system_config_updates
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -98,7 +100,8 @@ async def check_memories_permission(user):
 async def memory_system_config() -> dict:
     values = await personal_context_config()
     values[ENABLE_KEY] = await personal_context_enabled()
-    return {field: values[key] for field, key in SYSTEM_KEYS.items()}
+    return {**{field: values[key] for field, key in SYSTEM_KEYS.items() if field not in DREAM_KEYS},
+            **await dreaming.configuration()}
 
 
 @router.get('/system/config')
@@ -110,10 +113,83 @@ async def get_memory_system_config(user=Depends(get_admin_user)):
 async def update_memory_system_config(fields: dict, user=Depends(get_admin_user)):
     try:
         updates = system_config_updates(fields)
+        owner = updates.get(DREAM_KEYS['schedule_user_id'])
+        if owner:
+            scheduled_user = await Users.get_user_by_id(owner)
+            if not scheduled_user or scheduled_user.role != 'admin':
+                raise ValueError('The scheduled user must be an existing admin')
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     await Config.upsert(updates)
     return await memory_system_config()
+
+
+class DreamRunForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    command: Literal['profile', 'consolidate']
+    scope: str = Field(pattern=f'^{SCOPE_PATTERN}$')
+    memory_type: Literal['context', 'user'] = 'context'
+    since_days: int | None = Field(default=None, gt=0)
+    max_calls: int | None = Field(default=None, gt=0)
+
+
+async def dream_result(call):
+    try:
+        return await call
+    except BlockingIOError as exc:
+        raise HTTPException(409, 'Another run is in progress.') from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, 'Dreaming artifact not found') from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get('/system/dream/status')
+async def dream_status(request: Request, since_days: int | None = None, user=Depends(get_admin_user)):
+    return await dream_result(request.app.state.dreaming.status(user.id, since_days))
+
+
+@router.post('/system/dream/run', status_code=202)
+async def dream_run(request: Request, form: DreamRunForm, user=Depends(get_admin_user)):
+    jobs = [(form.command, form.scope, form.model_dump(exclude={'command', 'scope'}))]
+    return await dream_result(request.app.state.dreaming.start(user.id, jobs, await dreaming.configuration()))
+
+
+@router.post('/system/dream/stop', status_code=202)
+async def dream_stop(request: Request, user=Depends(get_admin_user)):
+    return await dream_result(asyncio.to_thread(request.app.state.dreaming.stop, user.id))
+
+
+@router.get('/system/dream/proposals')
+async def dream_proposals(request: Request, user=Depends(get_admin_user)):
+    return await dream_result(asyncio.to_thread(request.app.state.dreaming.artifacts, user.id, 'proposals'))
+
+
+@router.get('/system/dream/proposals/{name}')
+async def dream_proposal(request: Request, name: str, user=Depends(get_admin_user)):
+    return await dream_result(asyncio.to_thread(request.app.state.dreaming.artifacts, user.id, 'proposals', name))
+
+
+@router.post('/system/dream/proposals/{name}/apply', status_code=202)
+async def dream_apply(request: Request, name: str, user=Depends(get_admin_user)):
+    jobs = [('apply', None, {'name': name})]
+    return await dream_result(request.app.state.dreaming.start(user.id, jobs, await dreaming.configuration()))
+
+
+@router.delete('/system/dream/proposals/{name}')
+async def dream_discard(request: Request, name: str, user=Depends(get_admin_user)):
+    return await dream_result(asyncio.to_thread(request.app.state.dreaming.discard, user.id, name))
+
+
+@router.get('/system/dream/archives')
+async def dream_archives(request: Request, user=Depends(get_admin_user)):
+    return await dream_result(asyncio.to_thread(request.app.state.dreaming.artifacts, user.id, 'archive'))
+
+
+@router.post('/system/dream/archives/{name}/rollback', status_code=202)
+async def dream_rollback(request: Request, name: str, user=Depends(get_admin_user)):
+    jobs = [('rollback', None, {'name': name})]
+    return await dream_result(request.app.state.dreaming.start(user.id, jobs, await dreaming.configuration()))
 
 
 # Get Memories

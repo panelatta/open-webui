@@ -10,6 +10,15 @@ export const memorySystemConfig = async (token: string, updates?: Record<string,
 	return res.json();
 };
 
+export const dreamRequest = async (token: string, path: string, method = 'GET', body?: object) => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/memories/system/dream/${path}`, {
+		method, headers: { 'Content-Type': 'application/json', authorization: `Bearer ${token}` },
+		body: body ? JSON.stringify(body) : undefined
+	});
+	if (!res.ok) throw new Error((await res.json()).detail ?? res.statusText);
+	return res.json();
+};
+
 export const getMemories = async (token: string) => {
 	let error = null;
 
