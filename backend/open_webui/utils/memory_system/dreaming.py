@@ -294,6 +294,11 @@ class Dreaming:
                         continue
                 write_json(self.root / 'last.json', {**record, 'exit_code': self.process.returncode,
                                                      'finished_at': time.time(), 'lines': log_tail(runs / filename)})
+                if command == 'apply' and self.process.returncode == 0:
+                    # An applied proposal is spent: its record is the archive it left behind.
+                    applied = artifact_path(self.root, 'proposals', options['name'])
+                    applied.unlink(missing_ok=True)
+                    applied.with_suffix('.md').unlink(missing_ok=True)
                 self.cache.clear()
                 if stop.exists():
                     stop.unlink(missing_ok=True)
