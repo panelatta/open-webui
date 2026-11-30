@@ -46,6 +46,7 @@
 	import AdminConnections from '$lib/components/admin/Settings/Connections.svelte';
 	import AdminModels from '$lib/components/admin/Settings/Models.svelte';
 	import AdminSubagents from '$lib/components/admin/Settings/Subagents.svelte';
+	import AdminMemory from '$lib/components/admin/Settings/Memory.svelte';
 	import AdminAnalytics from '$lib/components/admin/Analytics.svelte';
 	import AdminIntegrations from '$lib/components/admin/Settings/Integrations.svelte';
 	import AdminDocuments from '$lib/components/admin/Settings/Documents.svelte';
@@ -160,6 +161,7 @@
 		'admin:connections': $i18n.t('AI'),
 		'admin:models': $i18n.t('AI'),
 		'admin:subagents': $i18n.t('AI'),
+		'admin:memory': $i18n.t('AI'),
 		'admin:integrations': $i18n.t('Tools'),
 		'admin:documents': $i18n.t('Tools'),
 		'admin:audio': $i18n.t('Tools'),
@@ -294,6 +296,12 @@
 			titleKey: 'settings.admin.subagents.title',
 			title: $i18n.t('settings.admin.subagents.title'),
 			searchPrefixes: ['settings.admin.subagents.']
+		},
+		{
+			id: 'admin:memory',
+			titleKey: 'settings.admin.memory.title',
+			title: $i18n.t('settings.admin.memory.title'),
+			searchPrefixes: ['settings.admin.memory.']
 		},
 		{
 			id: 'admin:integrations',
@@ -862,6 +870,8 @@
 				<AdminModels bind:tabState />
 			{:else if selectedTab === 'admin:subagents'}
 				<AdminSubagents />
+			{:else if selectedTab === 'admin:memory'}
+				<AdminMemory saveHandler={adminConfigSaveHandler} />
 			{:else if selectedTab === 'admin:analytics'}
 				<AdminAnalytics />
 			{:else if selectedTab === 'admin:integrations'}

@@ -1,5 +1,15 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
 
+export const memorySystemConfig = async (token: string, updates?: Record<string, unknown>) => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/memories/system/config`, {
+		method: updates ? 'POST' : 'GET',
+		headers: { 'Content-Type': 'application/json', authorization: `Bearer ${token}` },
+		body: updates ? JSON.stringify(updates) : undefined
+	});
+	if (!res.ok) throw new Error((await res.json()).detail ?? res.statusText);
+	return res.json();
+};
+
 export const getMemories = async (token: string) => {
 	let error = null;
 

@@ -24,6 +24,8 @@ from open_webui.utils.memory import (
     search_memory_rows,
     validate_memory_operations,
 )
+from open_webui.utils.memory_system.context import personal_context_config, personal_context_enabled
+from open_webui.utils.memory_system.settings import ENABLE_KEY, SYSTEM_KEYS, system_config_updates
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -91,6 +93,27 @@ async def check_memories_permission(user):
             status_code=status.HTTP_403_FORBIDDEN,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
+
+
+async def memory_system_config() -> dict:
+    values = await personal_context_config()
+    values[ENABLE_KEY] = await personal_context_enabled()
+    return {field: values[key] for field, key in SYSTEM_KEYS.items()}
+
+
+@router.get('/system/config')
+async def get_memory_system_config(user=Depends(get_admin_user)):
+    return await memory_system_config()
+
+
+@router.post('/system/config')
+async def update_memory_system_config(fields: dict, user=Depends(get_admin_user)):
+    try:
+        updates = system_config_updates(fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await Config.upsert(updates)
+    return await memory_system_config()
 
 
 # Get Memories

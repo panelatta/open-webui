@@ -1,6 +1,7 @@
 <script lang="ts">
 	import CodeBracket from '$lib/components/icons/CodeBracket.svelte';
 	import BarsArrowUp from '$lib/components/icons/BarsArrowUp.svelte';
+	import BookOpen from '$lib/components/icons/BookOpen.svelte';
 	import Computer from '$lib/components/icons/Computer.svelte';
 	import Database from '$lib/components/icons/Database.svelte';
 	import Document from '$lib/components/icons/Document.svelte';
@@ -53,6 +54,8 @@
 	</svg>
 {:else if id === 'subagents'}
 	<UserCircle {className} {strokeWidth} />
+{:else if id === 'memory'}
+	<BookOpen {className} {strokeWidth} />
 {:else if id === 'analytics'}
 	<BarsArrowUp {className} {strokeWidth} />
 {:else if id === 'integrations'}

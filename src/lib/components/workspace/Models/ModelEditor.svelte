@@ -61,6 +61,8 @@
 	let reasoningConfig: import('$lib/utils/reasoning').ReasoningConfig | null = null;
 	let reasoningEditor: ReasoningLevels;
 	import Capabilities from '$lib/components/workspace/Models/Capabilities.svelte';
+	import MemorySystem from './MemorySystem.svelte';
+	import { compactMemoryConfig, memoryConfigError, type MemoryConfig } from './memorySystem';
 	import Textarea from '$lib/components/common/Textarea.svelte';
 	import AccessControl from '../common/AccessControl.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -228,6 +230,7 @@
 		base_model_id: null,
 		name: '',
 		meta: {
+			memory_system: undefined as MemoryConfig | undefined,
 			reasoning_effort_config: null as import('$lib/utils/reasoning').ReasoningConfig | null,
 			// LICENSE covers this Open WebUI fallback logo.
 			// Do not alter, remove, obscure, or replace it except as LICENSE permits:
@@ -465,6 +468,9 @@
 
 	$: modelInfo = (() => {
 		const modelInfo = structuredClone(info);
+		const memoryConfig = compactMemoryConfig(info.meta.memory_system);
+		if (memoryConfig) modelInfo.meta.memory_system = memoryConfig;
+		else delete modelInfo.meta.memory_system;
 
 		modelInfo.id = id;
 		modelInfo.meta.voice_avatar = voiceAvatar;
@@ -621,6 +627,11 @@
 	};
 
 	const submitHandler = async () => {
+		const memoryError = memoryConfigError(info.meta.memory_system);
+		if (memoryError) {
+			toast.error($i18n.t(memoryError));
+			return;
+		}
 		if (reasoningEditor && !reasoningEditor.validate()) {
 			toast.error($i18n.t('Invalid reasoning configuration'));
 			return;
@@ -1833,6 +1844,7 @@
 										bind:builtinTools
 										disabled={readOnly}
 									/>
+									<MemorySystem bind:value={info.meta.memory_system} disabled={readOnly} />
 									{#if $config?.features?.enable_subagents && capabilities.builtin_tools && builtinTools.subagents !== false && $visibleControls['model_editor.tools.subagents']}
 										<ModelSettingsSection
 											label={$i18n.t('settings.admin.models.builtinTools.subagents.label')}

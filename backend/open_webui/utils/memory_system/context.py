@@ -49,6 +49,7 @@ from open_webui.utils.memory_system.scope import (
     split_memory_path,
     visible_scopes,
 )
+from open_webui.utils.memory_system.settings import ENABLE_KEY, GUIDANCE_CHAR_LIMIT
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +61,6 @@ RECALL_TOOL_NAME = 'recall_memories'
 # Enough to cover a personal memory store, so that rows outside the scope cannot crowd out the rest.
 MAX_VECTOR_RESULTS = 200
 
-ENABLE_KEY = 'memories.personal_context.enable'
 DEFAULTS = {
     'memories.user_char_limit': 2000,
     'memories.context_char_limit': 2000,
@@ -75,7 +75,6 @@ DEFAULTS = {
     # Free text from the user: what the model should save with `bio` without being asked each time.
     'memories.personal_context.bio.guidance': '',
 }
-GUIDANCE_CHAR_LIMIT = 2000
 
 GUIDANCE_HEADING = '# Memory Guidance'
 SAVED_HEADING = '# Model Set Context'
@@ -121,7 +120,7 @@ async def personal_context_config() -> dict:
         if isinstance(default, bool):
             config[key] = bool(value)
         elif isinstance(default, str):
-            config[key] = str(value or '').strip()
+            config[key] = str(value or '').strip()[:GUIDANCE_CHAR_LIMIT]
         else:
             try:
                 config[key] = max(1, int(value))
@@ -317,7 +316,7 @@ async def build_personal_context(
         await mark_chat_scope(chat_id, user.id, scope)
 
     parts = []
-    guidance = config['memories.personal_context.bio.guidance'][:GUIDANCE_CHAR_LIMIT]
+    guidance = config['memories.personal_context.bio.guidance']
     # Only for a model that can act on it: the same rule that decides whether it gets the `bio` tool.
     if guidance and model_layer_enabled(model, 'bio', model_extractor_config(model) is None):
         parts.append(f'{GUIDANCE_HEADING}\n{GUIDANCE_INTRO}\n{guidance}')

@@ -54,9 +54,11 @@ def _extractor_config(model: dict, model_id: Optional[str]) -> Optional[dict]:
 
 
 def _max_memories_per_turn(config: Optional[dict] = None) -> int:
-    value = (config or {}).get('max_per_turn') or os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MAX_PER_TURN', '3')
+    model_limit = (config or {}).get('max_per_turn')
+    value = model_limit or os.getenv('POST_CHAT_MEMORY_EXTRACTOR_MAX_PER_TURN', '3')
+    ceiling = 10 if model_limit else 5
     try:
-        return max(1, min(5, int(value)))
+        return max(1, min(ceiling, int(value)))
     except (TypeError, ValueError):
         return 3
 
