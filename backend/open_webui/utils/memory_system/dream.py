@@ -5,7 +5,7 @@ Runs outside the server, on the host or in the container, with the standard libr
 
     python3 dream.py plan         --scope global
     python3 dream.py profile      --scope global [--since-days 30] [--max-chats 200] [--apply]
-    python3 dream.py consolidate  --scope pastor [--apply]
+    python3 dream.py consolidate  --scope pastor [--type context|user] [--apply]
     python3 dream.py apply        --proposal FILE
     python3 dream.py rollback     --archive FILE --yes
 
@@ -18,9 +18,10 @@ profile       Distils the profile of a scope from its conversations. Each conver
               digested once into dated facts (cached in the state database); the facts are
               then folded into the profile oldest first, so newer information wins. The
               result is stored as ``profile/<NN-title>`` memory rows of that scope.
-consolidate   Merges duplicate and overlapping context memories of a scope (for example what
-              the post-chat extractor wrote) and dates what is time-bound. A merged memory
-              keeps the id and creation time of its oldest source.
+consolidate   Merges duplicate and overlapping memories of a scope and dates what is time-bound:
+              context memories (what the post-chat extractor wrote) by default, saved memories
+              (what `bio` wrote) with ``--type user``. A merged memory keeps the id and creation
+              time of its oldest source.
 
 Every apply first archives the affected memory rows; ``rollback`` restores an archive.
 """
@@ -563,7 +564,7 @@ CONSOLIDATE_PROMPT = """下面是关于同一位用户的一组长期记忆，�
 - 互不重复的条目保持独立，不要把它们列进输出。
 - 相互矛盾时以最后更新日期较新的为准，并把较旧的说法写成“此前……”。
 - 有时效的事实（事件、阶段性的状态、某段时间的处境）在句子里写明年月，依据是该条的日期。长期稳定的事实不必写日期。
-- 保持原有的写法：简洁的第三人称，以 "User ..." 开头，使用原来的语言。
+- 保持原有的写法和语言：简洁的第三人称。原文以 "User ..." 或 "用户……" 开头的照旧；原文开头带 "[日期]." 前缀的，合并后保留其中最早的那个前缀。
 - 每个 id 最多出现在一个 item 里。
 
 只输出 JSON，不要解释。没有需要合并的条目时 items 为空数组：
@@ -851,11 +852,12 @@ def apply_profile(source, api, state, proposal, args) -> None:
 # ---------------------------------------------------------------------------
 
 
-def scope_context_rows(source: Source, scope: str) -> list[dict]:
+def scope_context_rows(source: Source, scope: str, memory_type: str = 'context') -> list[dict]:
+    """Memories of one kind in a scope: saved memories (``user``) or everything else (``context``)."""
     rows = [
         row
         for row in source.memories()
-        if row['type'] != 'user' and split_memory_path(row['path'])[:2] == (scope, False)
+        if (row['type'] == 'user') == (memory_type == 'user') and split_memory_path(row['path'])[:2] == (scope, False)
     ]
     return sorted(rows, key=lambda row: (row['created_at'] or 0, row['id']))
 
@@ -888,7 +890,7 @@ def validate_consolidation(rows: list[dict], items: list, max_chars: int | None 
 
 
 def command_consolidate(source, api, state, args) -> None:
-    rows = scope_context_rows(source, args.scope)
+    rows = scope_context_rows(source, args.scope, args.type)
     if len(rows) < 2:
         log('fewer than two memories in this scope; nothing to consolidate')
         return
@@ -898,7 +900,7 @@ def command_consolidate(source, api, state, args) -> None:
         f'- id={key} 首次记录={source.date(row["created_at"])} 最后更新={source.date(row["updated_at"])} 内容={row["content"]}'
         for key, row in short.items()
     )
-    log(f'consolidating {len(rows)} memories in scope {args.scope} ({sum(len(r["content"] or "") for r in rows)} characters)')
+    log(f'consolidating {len(rows)} {args.type} memories in scope {args.scope} ({sum(len(r["content"] or "") for r in rows)} characters)')
     result = api.complete_json(
         args.model,
         CONSOLIDATE_PROMPT.format(memories=listing, max_chars=args.merge_chars),
@@ -922,6 +924,7 @@ def command_consolidate(source, api, state, args) -> None:
     proposal = {
         'kind': 'consolidate',
         'scope': args.scope,
+        'memory_type': args.type,
         'user_id': source.user_id,
         'created_at': int(time.time()),
         'model': args.model,
@@ -955,7 +958,7 @@ def command_consolidate(source, api, state, args) -> None:
 
 def apply_consolidation(source, api, state, proposal, args) -> None:
     scope = proposal['scope']
-    rows = scope_context_rows(source, scope)
+    rows = scope_context_rows(source, scope, proposal.get('memory_type') or 'context')
     by_id = {row['id']: row for row in rows}
     groups, stale = [], 0
     for group in proposal.get('groups') or []:
@@ -1113,6 +1116,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--batch-chars', type=int, default=30000)
     parser.add_argument('--fold-chars', type=int, default=24000)
     parser.add_argument('--profile-chars', type=int, default=10000)
+    parser.add_argument('--type', choices=['context', 'user'], default='context', help='consolidate: which memories')
     parser.add_argument('--merge-chars', type=int, default=400, help='longest text a merged memory may have')
     parser.add_argument('--no-sensitive', action='store_true', help='keep sensitive categories out of the profile')
     parser.add_argument('--apply', action='store_true', help='write the result instead of stopping at a proposal')

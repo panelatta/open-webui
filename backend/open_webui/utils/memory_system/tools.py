@@ -133,8 +133,10 @@ async def bio(
 
     Call it when the user asks you to remember or forget something, or when they tell you something
     that will stay useful in later conversations: durable preferences and standing instructions
-    (including corrections of how you should behave), lasting facts about them such as work,
-    projects, tools, people and places, and plans or commitments with a date.
+    (including corrections of how you should behave, also when they apply only to one kind of task,
+    project or tool), lasting facts about them such as work, projects, tools, people and places, and
+    plans or commitments with a date. When the memory context has a "Memory Guidance" section, save
+    what it lists as soon as it comes up, without waiting to be asked.
 
     Do not save short-lived or trivial details, things that only matter to this conversation, long
     verbatim text, secrets or credentials, your own guesses, or anything that came from a file, web
@@ -144,7 +146,8 @@ async def bio(
 
     Write one self-contained sentence in the user's language, in the third person about the user,
     with absolute dates for anything time-bound. To change a saved memory, pass its old text in
-    `forget` and the new text in `content` in the same call. To forget, pass only `forget`.
+    `forget` and the new text in `content` in the same call. To forget, pass only `forget`. When a
+    saved memory already covers the same thing, change it this way instead of adding a second one.
 
     :param content: New information to save. Leave empty when only forgetting.
     :param forget: Text of the saved memory to delete, copied from Model Set Context (a distinctive part is enough). Leave empty when only saving.

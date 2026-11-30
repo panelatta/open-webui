@@ -654,3 +654,34 @@ def test_scope_marker_is_not_part_of_the_embedded_text():
     assert memory_vector_text('User prays.', '@pastor/family') == 'family\nUser prays.'
     assert memory_vector_text('User codes.', 'work/tools') == 'work/tools\nUser codes.'
     assert memory_vector_text('User codes.', None) == 'User codes.'
+
+
+def test_memory_guidance_is_given_only_to_a_model_that_can_save(monkeypatch):
+    guidance = {'memories.personal_context.bio.guidance': '角色设定有变化时保存，每个角色一条。'}
+    text, _ = _build(monkeypatch, PLAIN, config=guidance)
+    assert text.index(context.GUIDANCE_HEADING) < text.index(context.SAVED_HEADING)
+    assert '角色设定有变化时保存，每个角色一条。' in text
+
+    text, _ = _build(monkeypatch, PLAIN)
+    assert context.GUIDANCE_HEADING not in text
+
+    extractor = {'id': 'x', 'info': {'meta': {'memory_system': {'extractor': True}}}}
+    text, _ = _build(monkeypatch, extractor, config=guidance)
+    assert context.GUIDANCE_HEADING not in text
+
+    no_bio = {'id': 'y', 'info': {'meta': {'memory_system': {'layers': {'bio': False}}}}}
+    text, _ = _build(monkeypatch, no_bio, config=guidance)
+    assert context.GUIDANCE_HEADING not in text
+
+
+def test_dream_consolidation_selects_saved_or_context_memories():
+    rows = [
+        {'id': 'u1', 'type': 'user', 'path': None, 'content': 'a', 'created_at': 2},
+        {'id': 'c1', 'type': 'context', 'path': None, 'content': 'b', 'created_at': 1},
+        {'id': 'p1', 'type': 'user', 'path': '@pastor', 'content': 'c', 'created_at': 3},
+        {'id': 'f1', 'type': 'context', 'path': 'profile/01-x', 'content': 'd', 'created_at': 4},
+    ]
+    source = SimpleNamespace(memories=lambda: rows)
+    assert [row['id'] for row in dream.scope_context_rows(source, 'global')] == ['c1']
+    assert [row['id'] for row in dream.scope_context_rows(source, 'global', 'user')] == ['u1']
+    assert [row['id'] for row in dream.scope_context_rows(source, 'pastor', 'user')] == ['p1']

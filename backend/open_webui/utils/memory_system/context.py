@@ -43,6 +43,7 @@ from open_webui.utils.memory_system.scope import (
     is_profile_memory,
     memory_label,
     memory_scope,
+    model_extractor_config,
     model_layer_enabled,
     model_scope,
     split_memory_path,
@@ -71,8 +72,12 @@ DEFAULTS = {
     'memories.personal_context.recent.char_limit': 6000,
     'memories.personal_context.recent.message_chars': 280,
     'memories.personal_context.history_search.enable': True,
+    # Free text from the user: what the model should save with `bio` without being asked each time.
+    'memories.personal_context.bio.guidance': '',
 }
+GUIDANCE_CHAR_LIMIT = 2000
 
+GUIDANCE_HEADING = '# Memory Guidance'
 SAVED_HEADING = '# Model Set Context'
 PROFILE_HEADING = '# User Knowledge Memories'
 RELEVANT_HEADING = '# Relevant Context'
@@ -81,6 +86,10 @@ RECENT_HEADING = '# Recent Conversation Content'
 INTRO = (
     'Background about the user that persists across conversations. Use it when it helps, without '
     'announcing it. What the user says in this conversation always takes precedence over it.'
+)
+GUIDANCE_INTRO = (
+    'What the user wants kept in saved memories without having to ask each time. When something below comes up, '
+    'call `bio` in the same turn. If a saved memory already covers it, replace that memory instead of adding another.'
 )
 SAVED_INTRO = 'Saved memories, oldest first. The date is when each one was saved.'
 PROFILE_INTRO = (
@@ -111,6 +120,8 @@ async def personal_context_config() -> dict:
             value = default
         if isinstance(default, bool):
             config[key] = bool(value)
+        elif isinstance(default, str):
+            config[key] = str(value or '').strip()
         else:
             try:
                 config[key] = max(1, int(value))
@@ -306,6 +317,10 @@ async def build_personal_context(
         await mark_chat_scope(chat_id, user.id, scope)
 
     parts = []
+    guidance = config['memories.personal_context.bio.guidance'][:GUIDANCE_CHAR_LIMIT]
+    # Only for a model that can act on it: the same rule that decides whether it gets the `bio` tool.
+    if guidance and model_layer_enabled(model, 'bio', model_extractor_config(model) is None):
+        parts.append(f'{GUIDANCE_HEADING}\n{GUIDANCE_INTRO}\n{guidance}')
     if saved_lines:
         parts.append(f'{SAVED_HEADING}\n{SAVED_INTRO}\n' + '\n'.join(saved_lines))
 
