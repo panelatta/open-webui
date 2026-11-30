@@ -580,6 +580,7 @@ def pending_chats(source: Source, state: State, scope: str, since_days: int | No
 def digest_chats(source, api, state, args, chats: list[dict]) -> int:
     """Digest conversations in batches, newest first. Returns the number of model calls made."""
     batch, size, calls, done = [], 0, 0, 0
+    digest_model = args.digest_model or args.model
 
     def flush():
         nonlocal batch, size, calls, done
@@ -593,7 +594,7 @@ def digest_chats(source, api, state, args, chats: list[dict]) -> int:
         prompt = DIGEST_PROMPT.format(
             conversations=blocks, sensitive_rule=SENSITIVE_RULE if args.no_sensitive else ''
         )
-        result = api.complete_json(args.model, prompt, reasoning_effort=args.reasoning_effort)
+        result = api.complete_json(digest_model, prompt, reasoning_effort=args.reasoning_effort)
         calls += 1
         by_id = {
             str(item.get('id')): item.get('facts') or []
@@ -615,7 +616,7 @@ def digest_chats(source, api, state, args, chats: list[dict]) -> int:
                 for fact in by_id.get(f'c{number}', [])
                 if isinstance(fact, dict) and str(fact.get('text') or '').strip()
             ]
-            state.save_digest(chat, args.scope, source.date(chat['created_at']), args.model, facts)
+            state.save_digest(chat, args.scope, source.date(chat['created_at']), digest_model, facts)
         done += len(batch) - missing
         log(
             f'  digested {done}/{len(chats)} conversations ({calls} model calls)'
@@ -630,7 +631,7 @@ def digest_chats(source, api, state, args, chats: list[dict]) -> int:
             break
         text = source.transcript(chat)
         if not text:
-            state.save_digest(chat, args.scope, source.date(chat['created_at']), args.model, [])
+            state.save_digest(chat, args.scope, source.date(chat['created_at']), digest_model, [])
             done += 1
             continue
         if batch and (len(batch) >= args.batch_chats or size + len(text) > args.batch_chars):
@@ -757,6 +758,7 @@ def command_profile(source, api, state, args) -> None:
         'user_id': source.user_id,
         'created_at': int(time.time()),
         'model': args.model,
+        'digest_model': args.digest_model or args.model,
         # The profile this proposal was built on. Applying it to a different one would discard
         # whatever changed in between.
         'base': rows_hash(base_rows),
@@ -1053,6 +1055,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--state-dir', default=os.getenv('OWUI_DREAM_STATE') or '')
     parser.add_argument('--user-id', default=None)
     parser.add_argument('--model', default=os.getenv('OWUI_DREAM_MODEL') or DEFAULT_MODEL)
+    parser.add_argument(
+        '--digest-model',
+        default=os.getenv('OWUI_DREAM_DIGEST_MODEL') or None,
+        help='model for digesting conversations (profile); defaults to --model, which folds the profile',
+    )
     parser.add_argument('--reasoning-effort', default=None)
     parser.add_argument('--since-days', type=int, default=None, help='only conversations active in the last N days')
     parser.add_argument('--max-chats', type=int, default=None, help='digest at most N conversations, newest first')
