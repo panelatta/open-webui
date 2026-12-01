@@ -92,7 +92,34 @@ DEFAULT_SUGGESTION_GUIDANCE = (
 )
 
 
-def automation_tool_notes(timezone: str | None, suggest: bool, guidance: str | None, scheduled_run: bool = False) -> str:
+# Fork: tools a scheduled run does not get. Nobody is there to answer a question, and the run's
+# prompt reads like a request, so a model would otherwise rewrite its own automation or save the
+# prompt as a memory instead of doing the work.
+SCHEDULED_RUN_EXCLUDED_TOOLS = frozenset(
+    {
+        'create_automation',
+        'update_automation',
+        'list_automations',
+        'toggle_automation',
+        'delete_automation',
+        'ask_user',
+        'add_memory',
+        'bio',
+        'delete_memory',
+        'replace_memory_content',
+        'update_memory',
+    }
+)
+
+
+def tools_for_run(functions: list, metadata: dict | None) -> list:
+    """The builtin tools a reply may use: all of them in a chat, a reduced set in a scheduled run."""
+    if not (metadata or {}).get('automation_id'):
+        return functions
+    return [func for func in functions if func.__name__ not in SCHEDULED_RUN_EXCLUDED_TOOLS]
+
+
+def automation_tool_notes(timezone: str | None, suggest: bool, guidance: str | None) -> str:
     """Fork: what a chat model is told about creating automations beyond the stock description.
 
     The stock text never says whose clock DTSTART follows, so models stop to ask for a time zone the
@@ -103,7 +130,7 @@ def automation_tool_notes(timezone: str | None, suggest: bool, guidance: str | N
         notes.append(
             f"DTSTART is read on the user's own clock ({timezone}); write local times and do not ask for a time zone."
         )
-    if suggest and not scheduled_run:
+    if suggest:
         notes.append((guidance or '').strip() or DEFAULT_SUGGESTION_GUIDANCE)
     else:
         notes.append('Create an automation only when the user asks for one; do not offer one yourself.')

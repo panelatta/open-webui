@@ -1012,6 +1012,10 @@ async def get_builtin_tools(
 
         builtin_functions = [func for func in builtin_functions if func.__name__ not in MUTATING_MEMORY_TOOLS]
 
+    from open_webui.utils.automations import tools_for_run
+
+    builtin_functions = tools_for_run(builtin_functions, extra_params.get('__metadata__'))
+
     for func in builtin_functions:
         callable = await get_async_tool_function_and_apply_extra_params(
             func,
@@ -1043,7 +1047,6 @@ async def get_builtin_tools(
                 user.get('timezone'),
                 config.get('automations.suggestions.enable', True),
                 config.get('automations.suggestions.guidance'),
-                scheduled_run=bool((extra_params.get('__metadata__') or {}).get('automation_id')),
             )
         if func.__name__ == 'delegate_task':
             from open_webui.utils.subagents import get_subagent_models
