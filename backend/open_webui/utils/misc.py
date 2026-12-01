@@ -516,6 +516,7 @@ def convert_output_to_messages(
     raw: bool = False,
     reasoning_format: str | None = None,
     flatten_tool_images: bool = False,
+    replay_image_ids: set[str] | None = None,
 ) -> list[dict]:
     """
     Convert OR-aligned output items to OpenAI Chat Completion-format messages.
@@ -540,6 +541,8 @@ def convert_output_to_messages(
               (for vLLM and OpenRouter).
         flatten_tool_images: Move tool output images into a following user
             message for Chat Completions providers.
+        replay_image_ids: Ids of the hosted image-generation calls whose pictures
+            go back to the provider, so that a follow-up can edit them.
     """
     if not output or not isinstance(output, list):
         return []
@@ -719,6 +722,19 @@ def convert_output_to_messages(
             if reasoning_details:
                 pending_reasoning.setdefault('reasoning_details', []).extend(reasoning_details)
 
+        elif item_type == 'image_generation_call':
+            # A hosted image tool can only edit a picture it is handed back; with no picture
+            # in the history, "change X, keep the rest" is redrawn from the text alone.
+            if raw and replay_image_ids and item.get('id') in replay_image_ids and item.get('result'):
+                pending_reasoning.setdefault('replay_items', []).append(
+                    {
+                        'type': 'image_generation_call',
+                        'id': item['id'],
+                        'status': 'completed',
+                        'result': item['result'],
+                    }
+                )
+
         elif item_type == 'open_webui:code_interpreter':
             # Always include code interpreter content so the LLM knows
             # the code was already executed and doesn't retry.
@@ -748,6 +764,45 @@ def convert_output_to_messages(
     flush_pending()
 
     return reconcile_tool_pairs(messages)
+
+
+# Pictures are sent back in full (the provider keeps nothing between requests), so every one
+# of them rides along on each later request. The newest few cover "change this" and "go back
+# to the previous one" without the request growing with the whole conversation.
+REPLAY_IMAGE_LIMIT = 3
+REPLAY_IMAGE_MAX_CHARS = 15 * 1024 * 1024
+
+
+def get_replay_image_ids(
+    messages: list[dict], limit: int = REPLAY_IMAGE_LIMIT, max_chars: int = REPLAY_IMAGE_MAX_CHARS
+) -> set[str]:
+    """Ids of the newest hosted image-generation calls to hand back, within a count and size budget.
+
+    The newest picture is always included; older ones are added while the budget allows.
+    """
+    ids: set[str] = set()
+    used = 0
+    for message in reversed(messages or []):
+        output = message.get('output') if isinstance(message, dict) else None
+        if message.get('role') != 'assistant' or not isinstance(output, list):
+            continue
+        for item in reversed(output):
+            if not (
+                isinstance(item, dict)
+                and item.get('type') == 'image_generation_call'
+                and item.get('id')
+                and isinstance(item.get('result'), str)
+                and item['result']
+            ):
+                continue
+            if item['id'] in ids:
+                continue
+            size = len(item['result'])
+            if ids and (len(ids) >= limit or used + size > max_chars):
+                return ids
+            ids.add(item['id'])
+            used += size
+    return ids
 
 
 def get_last_user_message(messages: list[dict]) -> str | None:

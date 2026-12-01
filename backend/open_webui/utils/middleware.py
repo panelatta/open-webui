@@ -130,6 +130,7 @@ from open_webui.utils.misc import (
     get_content_from_message,
     get_last_assistant_message,
     get_last_tool_result,
+    get_replay_image_ids,
     get_last_user_message,
     get_last_user_message_item,
     get_message_list,
@@ -3358,10 +3359,23 @@ def strip_tool_images(output: list, model: dict) -> list:
     return stripped_output
 
 
+def uses_hosted_image_generation(tools) -> bool:
+    """True when the request tools include the provider-hosted image generation tool."""
+    if isinstance(tools, str):
+        try:
+            tools = json.loads(tools)
+        except ValueError:
+            return False
+    return isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get('type') == 'image_generation' for tool in tools
+    )
+
+
 def process_messages_with_output(
     messages: list[dict],
     reasoning_format: str | None = None,
     include_file_context: bool = False,
+    replay_image_ids: set[str] | None = None,
 ) -> list[dict]:
     """
     Process messages with OR-aligned output items for LLM consumption.
@@ -3406,6 +3420,7 @@ def process_messages_with_output(
                 raw=True,
                 reasoning_format=reasoning_format,
                 flatten_tool_images=True,
+                replay_image_ids=replay_image_ids,
             )
             web_search_resume_message = convert_web_search_output_to_resume_message(message['output'])
             if web_search_resume_message:
@@ -3445,7 +3460,7 @@ def sanitize_tool_pairs(messages: list[dict]) -> list[dict]:
                 clean = dict(message)
                 clean.pop('tool_calls', None)
                 clean.pop('reasoning_items', None)
-                if clean.get('content'):
+                if clean.get('content') or clean.get('replay_items'):
                     sanitized.append(clean)
         elif message.get('role') != 'tool' or message.get('tool_call_id') in paired_ids:
             sanitized.append(message)
@@ -3659,6 +3674,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         form_data.get('messages', []),
         reasoning_format=get_reasoning_format(model),
         include_file_context=metadata['include_file_context'],
+        replay_image_ids=(
+            get_replay_image_ids(form_data.get('messages', []))
+            if uses_hosted_image_generation(form_data.get('tools'))
+            else None
+        ),
     )
     form_data['messages'] = sanitize_tool_pairs(form_data['messages'])
     history_messages = [message for message in form_data['messages'] if message.get('role') != 'system']

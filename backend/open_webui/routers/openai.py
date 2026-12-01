@@ -1762,6 +1762,17 @@ def convert_to_responses_payload(payload: dict) -> dict:
         if role == 'assistant':
             input_items.extend(_normalize_stored_item(item) for item in msg.get('reasoning_items') or [])
 
+            # A picture from the hosted image tool, handed back so the tool can edit it.
+            replay_items = msg.get('replay_items') or []
+            if replay_items:
+                if any(
+                    isinstance(tool, dict) and tool.get('type') == 'image_generation'
+                    for tool in payload.get('tools') or []
+                ):
+                    input_items.extend(replay_items)
+                if not content and not msg.get('tool_calls'):
+                    continue
+
         # Handle assistant messages with tool_calls (from convert_output_to_messages)
         if role == 'assistant' and msg.get('tool_calls'):
             # Add text content as message if present
