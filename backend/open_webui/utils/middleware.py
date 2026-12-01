@@ -100,6 +100,7 @@ from open_webui.utils.auth import get_verified_user_by_id
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.context_compaction import apply_summary_checkpoint, compact_messages, split_messages
+from open_webui.utils.generated_images import externalize_generated_images, restore_generated_images
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
@@ -131,6 +132,7 @@ from open_webui.utils.misc import (
     get_last_assistant_message,
     get_last_tool_result,
     get_replay_image_ids,
+    REPLAY_IMAGE_LIMIT,
     get_last_user_message,
     get_last_user_message_item,
     get_message_list,
@@ -3670,6 +3672,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if message.get('role') == 'assistant' and isinstance(output, list):
             message['output'] = strip_tool_images(message['output'], model)
 
+    if uses_hosted_image_generation(form_data.get('tools')):
+        # Pictures live in file storage; the ones that may be edited need their data for this request.
+        await restore_generated_images(form_data.get('messages', []), user, REPLAY_IMAGE_LIMIT)
+
     form_data['messages'] = process_messages_with_output(
         form_data.get('messages', []),
         reasoning_format=get_reasoning_format(model),
@@ -6139,6 +6145,8 @@ async def streaming_chat_response_handler(response, ctx):
                     and output[0].get('role', 'assistant') == 'assistant'
                 )
 
+            stored_generated_images = {}
+
             def full_output():
                 for item in output:
                     set_tool_call_metadata(item, metadata.get('tools', {}))
@@ -6796,6 +6804,27 @@ async def streaming_chat_response_handler(response, ctx):
                                     response_data_is_delta = response_data_type.endswith('.delta')
                                     output, response_metadata = handle_responses_streaming_event(data, output)
                                     responses_stream_state.observe(data, output)
+
+                                    # Fork: generated pictures go to file storage instead of the message row.
+                                    if save_to_chat and response_data_type in {
+                                        'response.output_item.done',
+                                        'response.completed',
+                                    }:
+                                        generated_image_files = await externalize_generated_images(
+                                            output, request, metadata, user, stored_generated_images
+                                        )
+                                        if generated_image_files:
+                                            message_files = await Chats.add_message_files_by_id_and_message_id(
+                                                metadata['chat_id'],
+                                                metadata['message_id'],
+                                                generated_image_files,
+                                            )
+                                            await event_emitter(
+                                                {
+                                                    'type': 'chat:message:files',
+                                                    'data': {'files': message_files or generated_image_files},
+                                                }
+                                            )
 
                                     if not response_data_is_delta:
                                         await flush_pending_delta_data()
