@@ -73,6 +73,13 @@
 	let editButtonElement: HTMLButtonElement;
 	let editScrollContainer: HTMLDivElement;
 
+	// Videos the browser could not play (codec, missing file, no access) fall back to the file card
+	let unplayableVideos: string[] = [];
+
+	const isPlayableVideo = (file, failed: string[]) =>
+		(file?.type === 'video' || (file?.content_type ?? '').toLowerCase().startsWith('video/')) &&
+		!failed.includes(file?.id ?? file?.url);
+
 	let message = structuredClone(history.messages[messageId]);
 	$: authorId = message.user_id || message.user?.id || user?.id;
 	$: author =
@@ -215,6 +222,21 @@
 							<div class={chatBubble ? (isOwn ? 'self-end' : 'self-start') : ''}>
 								{#if file.type === 'image' || isRasterImageContentType(file?.content_type)}
 									<Image src={fileUrl} imageClassName=" max-h-96 rounded-lg" />
+								{:else if isPlayableVideo(file, unplayableVideos)}
+									<!-- #t=0.001 makes iOS Safari show the first frame instead of a black box -->
+									<!-- svelte-ignore a11y-media-has-caption -->
+									<video
+										src={fileUrl.startsWith('data') ? fileUrl : `${fileUrl}#t=0.001`}
+										controls
+										playsinline
+										preload="metadata"
+										class="max-h-96 max-w-full rounded-lg bg-black"
+										aria-label={file.name}
+										title={file.name}
+										on:error={() => {
+											unplayableVideos = [...unplayableVideos, file?.id ?? file?.url];
+										}}
+									></video>
 								{:else}
 									<!-- A saved view of a chat has no tabs to open a file in -->
 									<FileItem
