@@ -76,6 +76,8 @@
 		ENABLE_CALENDAR: $i18n.t('settings.admin.general.calendar.label'),
 		ENABLE_AUTOMATIONS: $i18n.t('settings.admin.general.automations.label'),
 		ENABLE_AUTOMATION_WEBHOOKS: $i18n.t('settings.admin.general.automationWebhooks.label'),
+		ENABLE_AUTOMATION_SUGGESTIONS: $i18n.t('settings.admin.general.automationSuggestions.label'),
+		AUTOMATION_SUGGESTION_GUIDANCE: $i18n.t('settings.admin.general.automationSuggestionGuidance.label'),
 		ENABLE_USER_WEBHOOKS: $i18n.t('settings.admin.general.userWebhooks.label'),
 		ENABLE_USER_STATUS: $i18n.t('settings.admin.general.userStatus.label'),
 		RESPONSE_WATERMARK: $i18n.t('settings.admin.general.responseWatermark.label'),
@@ -537,6 +539,29 @@
 							ariaLabelledbyId={labelId}
 						/>
 					</AdminSettingRow>
+					<AdminSettingRow
+						label={$i18n.t('settings.admin.general.automationSuggestions.label')}
+						description={$i18n.t('settings.admin.general.automationSuggestions.description')}
+						let:labelId
+					>
+						<Switch
+							bind:state={adminConfig.ENABLE_AUTOMATION_SUGGESTIONS}
+							ariaLabelledbyId={labelId}
+						/>
+					</AdminSettingRow>
+					{#if adminConfig.ENABLE_AUTOMATION_SUGGESTIONS}
+						<AdminSettingField
+							label={$i18n.t('settings.admin.general.automationSuggestionGuidance.label')}
+							description={$i18n.t('settings.admin.general.automationSuggestionGuidance.description')}
+						>
+							<Textarea
+								className={textareaClass}
+								placeholder={$i18n.t('settings.admin.general.automationSuggestionGuidance.placeholder')}
+								bind:value={adminConfig.AUTOMATION_SUGGESTION_GUIDANCE}
+								maxSize={200}
+							/>
+						</AdminSettingField>
+					{/if}
 				{/if}
 				<AdminSettingRow
 					label={$i18n.t('settings.admin.general.userWebhooks.label')}

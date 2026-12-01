@@ -700,6 +700,8 @@ async def get_builtin_tools(
         'notes.enable',
         'channels.enable',
         'automations.enable',
+        'automations.suggestions.enable',
+        'automations.suggestions.guidance',
         'calendar.enable',
         'ui.enable_user_webhooks',
         'subagents.enable',
@@ -1034,6 +1036,15 @@ async def get_builtin_tools(
         if func.__name__ == 'render_visualization':
             prompt = config.get('chat.visualizations.prompt_template') or ''
             spec['description'] = prompt if prompt.strip() else DEFAULT_VISUALIZATION_PROMPT_TEMPLATE
+        if func.__name__ == 'create_automation':
+            from open_webui.utils.automations import automation_tool_notes
+
+            spec['description'] += automation_tool_notes(
+                user.get('timezone'),
+                config.get('automations.suggestions.enable', True),
+                config.get('automations.suggestions.guidance'),
+                scheduled_run=bool((extra_params.get('__metadata__') or {}).get('automation_id')),
+            )
         if func.__name__ == 'delegate_task':
             from open_webui.utils.subagents import get_subagent_models
 

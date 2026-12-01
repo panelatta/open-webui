@@ -5416,5 +5416,10 @@
 	"Your current password is incorrect.": "Your current password is incorrect.",
 	"Unlink the current Google account first.": "Unlink the current Google account first.",
 	"Authentication changed. Please sign in again.": "Authentication changed. Please sign in again.",
-	"Password sign-in must be enabled before unlinking Google.": "Password sign-in must be enabled before unlinking Google."
+	"Password sign-in must be enabled before unlinking Google.": "Password sign-in must be enabled before unlinking Google.",
+	"settings.admin.general.automationSuggestions.label": "Automation Suggestions",
+	"settings.admin.general.automationSuggestions.description": "Let models offer to turn a request you keep repeating into an automation. Nothing is created until you agree.",
+	"settings.admin.general.automationSuggestionGuidance.label": "Suggestion Rule",
+	"settings.admin.general.automationSuggestionGuidance.description": "When models may offer, and how often. Leave empty for the built-in rule.",
+	"settings.admin.general.automationSuggestionGuidance.placeholder": "Built-in rule: only for requests you keep repeating, at most once per chat."
 }

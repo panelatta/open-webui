@@ -2103,6 +2103,9 @@ ENABLE_CALENDAR = os.getenv('ENABLE_CALENDAR', 'True').lower() == 'true'
 
 ENABLE_AUTOMATIONS = os.getenv('ENABLE_AUTOMATIONS', 'True').lower() == 'true'
 ENABLE_AUTOMATION_WEBHOOKS = os.getenv('ENABLE_AUTOMATION_WEBHOOKS', 'True').lower() == 'true'
+# Fork: whether chat models may offer an automation the user did not ask for, and the rule they follow.
+ENABLE_AUTOMATION_SUGGESTIONS = os.getenv('ENABLE_AUTOMATION_SUGGESTIONS', 'True').lower() == 'true'
+AUTOMATION_SUGGESTION_GUIDANCE = os.getenv('AUTOMATION_SUGGESTION_GUIDANCE', '')
 
 ENABLE_SUBAGENTS = os.getenv('ENABLE_SUBAGENTS', 'False').lower() == 'true'
 # Leave empty for unlimited.
@@ -3290,6 +3293,8 @@ DEFAULT_CONFIG = {
     'calendar.enable': ENABLE_CALENDAR,
     'automations.enable': ENABLE_AUTOMATIONS,
     'automations.webhooks.enable': ENABLE_AUTOMATION_WEBHOOKS,
+    'automations.suggestions.enable': ENABLE_AUTOMATION_SUGGESTIONS,
+    'automations.suggestions.guidance': AUTOMATION_SUGGESTION_GUIDANCE,
     'subagents.enable': ENABLE_SUBAGENTS,
     'subagents.max_concurrent': SUBAGENTS_MAX_CONCURRENT,
     'subagents.max_async': SUBAGENTS_MAX_ASYNC,

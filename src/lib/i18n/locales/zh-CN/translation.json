@@ -3656,8 +3656,8 @@
 	"settings.admin.general.apps.label": "",
 	"settings.admin.general.automations.description": "允许用户创建和运行自动化任务。",
 	"settings.admin.general.automations.label": "自动化任务",
-	"settings.admin.general.automationWebhooks.description": "",
-	"settings.admin.general.automationWebhooks.label": "",
+	"settings.admin.general.automationWebhooks.description": "允许通过 Webhook 地址启动自动化任务。任何拿到地址的人都能启动任务并向它发送文本。",
+	"settings.admin.general.automationWebhooks.label": "自动化任务 Webhook",
 	"settings.admin.general.banners.label": "公告横幅",
 	"settings.admin.general.calendar.description": "允许用户使用日程功能。",
 	"settings.admin.general.calendar.label": "日程",
@@ -5400,5 +5400,10 @@
 	"Your current password is incorrect.": "当前密码不正确。",
 	"Unlink the current Google account first.": "请先解绑当前 Google 账号。",
 	"Authentication changed. Please sign in again.": "登录状态已更改，请重新登录。",
-	"Password sign-in must be enabled before unlinking Google.": "解绑 Google 账号前必须启用密码登录。"
+	"Password sign-in must be enabled before unlinking Google.": "解绑 Google 账号前必须启用密码登录。",
+	"settings.admin.general.automationSuggestions.label": "模型建议自动化任务",
+	"settings.admin.general.automationSuggestions.description": "允许模型在对话中提议把你反复提出的需求设为自动化任务。你同意之后才会创建。",
+	"settings.admin.general.automationSuggestionGuidance.label": "建议规则",
+	"settings.admin.general.automationSuggestionGuidance.description": "告诉模型什么情况下可以提议、多久提一次。留空则使用内置规则。",
+	"settings.admin.general.automationSuggestionGuidance.placeholder": "内置规则：只针对你反复提出的需求，每个对话最多提一次。"
 }

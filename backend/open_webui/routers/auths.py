@@ -149,6 +149,8 @@ ADMIN_CONFIG_KEYS = {
     'AUTOMATION_MAX_CONCURRENT': 'automations.max_concurrent',
     'ENABLE_AUTOMATIONS': 'automations.enable',
     'ENABLE_AUTOMATION_WEBHOOKS': 'automations.webhooks.enable',
+    'ENABLE_AUTOMATION_SUGGESTIONS': 'automations.suggestions.enable',
+    'AUTOMATION_SUGGESTION_GUIDANCE': 'automations.suggestions.guidance',
     'ENABLE_CHANNELS': 'channels.enable',
     'ENABLE_COMMENTS': 'comments.enable',
     'ENABLE_NOTIFICATIONS': 'notifications.enable',
@@ -1265,6 +1267,8 @@ class AdminConfig(MfaConfigForm):
     AUTOMATION_MAX_CONCURRENT: int | None = Field(default=None, gt=0)
     ENABLE_AUTOMATIONS: bool
     ENABLE_AUTOMATION_WEBHOOKS: bool = True
+    ENABLE_AUTOMATION_SUGGESTIONS: bool = True
+    AUTOMATION_SUGGESTION_GUIDANCE: str = Field(default='', max_length=2000)
     ENABLE_CHANNELS: bool
     ENABLE_COMMENTS: bool = False
     ENABLE_NOTIFICATIONS: bool = True
@@ -1349,6 +1353,12 @@ async def update_admin_config(request: Request, form_data: AdminConfig, user=Dep
     )
     if 'AUTOMATION_MAX_CONCURRENT' not in form_data.model_fields_set:
         updates.pop('automations.max_concurrent', None)
+    if 'ENABLE_AUTOMATION_SUGGESTIONS' not in form_data.model_fields_set:
+        updates.pop('automations.suggestions.enable', None)
+    if 'AUTOMATION_SUGGESTION_GUIDANCE' not in form_data.model_fields_set:
+        updates.pop('automations.suggestions.guidance', None)
+    else:
+        updates['automations.suggestions.guidance'] = form_data.AUTOMATION_SUGGESTION_GUIDANCE.strip()
 
     if form_data.DEFAULT_USER_ROLE not in ['pending', 'user', 'admin']:
         updates.pop('ui.default_user_role', None)

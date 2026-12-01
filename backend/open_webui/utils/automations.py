@@ -82,6 +82,34 @@ async def schedule_next_runs(data: dict, tz: str = None) -> list[int]:
 
 
 # Keep the old name as an alias so any stale imports still work.
+DEFAULT_SUGGESTION_GUIDANCE = (
+    'You may offer an automation the user did not ask for when they keep asking for the same kind of '
+    'update, check or digest, or want something watched over time. Answer what they asked first, then '
+    'offer it in one short sentence of plain text at the end of your reply, never through a question form '
+    'or another tool, and create it only after the user agrees. Offer rarely: at most once in a '
+    'conversation, never for a one-off question, and never again for something the user already declined '
+    'or left unanswered.'
+)
+
+
+def automation_tool_notes(timezone: str | None, suggest: bool, guidance: str | None, scheduled_run: bool = False) -> str:
+    """Fork: what a chat model is told about creating automations beyond the stock description.
+
+    The stock text never says whose clock DTSTART follows, so models stop to ask for a time zone the
+    server already has. The rest says whether the model may bring up an automation unasked.
+    """
+    notes = []
+    if timezone:
+        notes.append(
+            f"DTSTART is read on the user's own clock ({timezone}); write local times and do not ask for a time zone."
+        )
+    if suggest and not scheduled_run:
+        notes.append((guidance or '').strip() or DEFAULT_SUGGESTION_GUIDANCE)
+    else:
+        notes.append('Create an automation only when the user asks for one; do not offer one yourself.')
+    return ''.join(f'\n\n{note}' for note in notes)
+
+
 async def automation_worker_loop(app) -> None:
     """Deprecated alias — use scheduler_worker_loop."""
     await scheduler_worker_loop(app)
