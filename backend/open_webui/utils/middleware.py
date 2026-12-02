@@ -6136,6 +6136,12 @@ async def streaming_chat_response_handler(response, ctx):
                 prior_output, output = output, []
                 content_parts = []
 
+            # The request messages already hold the output before this index (preloaded tool results, the reply
+            # being continued, earlier tool rounds). A follow-up request adds only what comes after it.
+            followup_start = len(prior_output)
+            # This stream's part of a continued message, which full_output() folds into the item before it.
+            followup_head = None
+
             usage = normalize_usage((message or {}).get('usage') or {}) if existing_output else None
             finish_reason = None
             last_response_id = None
@@ -6171,6 +6177,9 @@ async def streaming_chat_response_handler(response, ctx):
                         *output[1:],
                     ]
                 return prior_output + output if prior_output else output
+
+            def followup_output():
+                return [*([followup_head] if followup_head else []), *output[followup_start:]]
 
             stream_response_backgrounds_completed = set()
 
@@ -6352,8 +6361,18 @@ async def streaming_chat_response_handler(response, ctx):
                 nonlocal output
                 nonlocal prior_output
                 nonlocal last_response_id
+                nonlocal followup_start
+                nonlocal followup_head
 
-                retry_output = _clean_output_for_contextual_retry(full_output())
+                interrupted_output = full_output()
+                retry_output = _clean_output_for_contextual_retry(interrupted_output)
+                # Text the interrupted stream had already written stays after the index, so the next tool
+                # follow-up still shows it to the model.
+                followup_start = min(
+                    len(_clean_output_for_contextual_retry(interrupted_output[:followup_start])),
+                    len(retry_output),
+                )
+                followup_head = None
                 retry_messages = convert_output_to_messages(
                     retry_output,
                     raw=True,
@@ -7789,6 +7808,7 @@ async def streaming_chat_response_handler(response, ctx):
                     nonlocal prior_output
                     nonlocal output_start
                     nonlocal response_usage
+                    nonlocal followup_head
 
                     base_form_data = copy.deepcopy(current_form_data)
                     if contextual_base_messages is not None:
@@ -7824,6 +7844,11 @@ async def streaming_chat_response_handler(response, ctx):
                             output_start = len(prior_output)
                             response_usage = await stream_body_handler(current_response, current_form_data)
                             if prior_output:
+                                followup_head = (
+                                    output[0]
+                                    if is_message_continuation() and followup_start >= len(prior_output)
+                                    else None
+                                )
                                 output = full_output()
                                 prior_output = []
                             return True
@@ -8281,12 +8306,16 @@ async def streaming_chat_response_handler(response, ctx):
 
                         if ENABLE_RESPONSES_API_STATEFUL and last_response_id:
                             new_form_data['messages'] = convert_output_to_messages(
-                                strip_tool_images(output, model), raw=True, reasoning_format=get_reasoning_format(model)
+                                strip_tool_images(followup_output(), model),
+                                raw=True,
+                                reasoning_format=get_reasoning_format(model),
                             )
                             new_form_data['previous_response_id'] = last_response_id
                         else:
+                            # `output` holds the whole reply so far and `messages` every earlier round, so converting
+                            # all of `output` here would send each earlier tool call again on every round.
                             tool_messages = convert_output_to_messages(
-                                strip_tool_images(output, model),
+                                strip_tool_images(followup_output(), model),
                                 raw=True,
                                 reasoning_format=get_reasoning_format(model),
                                 flatten_tool_images=True,
@@ -8458,6 +8487,8 @@ async def streaming_chat_response_handler(response, ctx):
                                     prior_output.pop()
                             output = []
                             output_start = len(prior_output)
+                            followup_start = len(prior_output)
+                            followup_head = None
                             stream_completed = await stream_with_retries(
                                 res,
                                 new_form_data,
@@ -8628,7 +8659,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 'messages': [
                                     *messages,
                                     *convert_output_to_messages(
-                                        strip_tool_images(output, model),
+                                        strip_tool_images(followup_output(), model),
                                         raw=True,
                                         reasoning_format=get_reasoning_format(model),
                                         flatten_tool_images=True,
