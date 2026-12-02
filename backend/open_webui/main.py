@@ -1874,6 +1874,9 @@ async def chat_completion(
             metadata.get('chat_id'),
             metadata.get('message_id'),
         )
+        if not (metadata.get('chat_id') and metadata.get('message_id')):
+            # No reply to attach the line to (plain API call); the log line above is the record.
+            return
         try:
             event_emitter = await get_event_emitter(metadata)
             if event_emitter:
