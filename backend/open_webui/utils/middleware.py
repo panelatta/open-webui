@@ -6141,6 +6141,13 @@ async def streaming_chat_response_handler(response, ctx):
             followup_start = len(prior_output)
             # This stream's part of a continued message, which full_output() folds into the item before it.
             followup_head = None
+            # Prepared before the first request (memory recall, skill manifests): nothing the model produced.
+            preloaded_output = [] if continuing else list(prior_output)
+
+            def only_preloaded_output():
+                return len(prior_output) == len(preloaded_output) and all(
+                    item is preloaded for item, preloaded in zip(prior_output, preloaded_output)
+                )
 
             usage = normalize_usage((message or {}).get('usage') or {}) if existing_output else None
             finish_reason = None
@@ -6463,7 +6470,8 @@ async def streaming_chat_response_handler(response, ctx):
                 nonlocal prior_output
                 nonlocal last_response_id
 
-                if prior_output or not output_allows_fallback(output) or not is_fallback_error(error):
+                # Preloaded output is already in the request, so the next model gets it too.
+                if not only_preloaded_output() or not output_allows_fallback(output) or not is_fallback_error(error):
                     return None
 
                 while True:
@@ -6497,16 +6505,20 @@ async def streaming_chat_response_handler(response, ctx):
                     retry_form_data['stream'] = True
                     retry_form_data.pop('previous_response_id', None)
 
+                    kept_output = full_output()
+                    kept_content = serialize_output(kept_output) if kept_output else ''
                     if metadata.get('chat_id') and not metadata['chat_id'].startswith('channel:'):
                         try:
                             await Chats.upsert_message_to_chat_by_id_and_message_id(
                                 metadata['chat_id'],
                                 metadata['message_id'],
-                                {'content': '', 'output': [], 'error': None},
+                                {'content': kept_content, 'output': kept_output, 'error': None},
                             )
                         except Exception:
                             pass
-                    await event_emitter({'type': 'chat:completion', 'data': {'content': '', 'output': []}})
+                    await event_emitter(
+                        {'type': 'chat:completion', 'data': {'content': kept_content, 'output': kept_output}}
+                    )
                     await event_emitter(
                         {'type': 'status', 'data': fallback_status(request, origin_id, fallback, 'upstream_error')}
                     )
