@@ -6458,11 +6458,14 @@ async def streaming_chat_response_handler(response, ctx):
 
                 return retry_form_data
 
-            async def start_model_fallback(error, base_form_data, bypass_system_prompt=False):
+            async def start_model_fallback(error, base_form_data, bypass_system_prompt=False, followup=False):
                 """Ask the next model on the fallback list when this one failed before answering.
 
                 Returns (form_data, streaming response) for the new model, or None to keep
                 the original error. Only reasoning and hosted searches may be discarded.
+
+                followup: base_form_data is a tool follow-up request. It already carries the earlier
+                rounds, so the next model continues from them and the reply so far is kept.
                 """
                 nonlocal content_parts
                 nonlocal usage
@@ -6471,7 +6474,11 @@ async def streaming_chat_response_handler(response, ctx):
                 nonlocal last_response_id
 
                 # Preloaded output is already in the request, so the next model gets it too.
-                if not only_preloaded_output() or not output_allows_fallback(output) or not is_fallback_error(error):
+                if (
+                    not (followup or only_preloaded_output())
+                    or not output_allows_fallback(output)
+                    or not is_fallback_error(error)
+                ):
                     return None
 
                 while True:
@@ -6491,8 +6498,10 @@ async def streaming_chat_response_handler(response, ctx):
                     )
 
                     output = []
-                    content_parts[:] = []
-                    usage = None
+                    if not followup:
+                        # Earlier rounds keep their text and usage.
+                        content_parts[:] = []
+                        usage = None
                     last_response_id = None
                     responses_web_search_status_signatures.clear()
                     tool_calls.clear()
@@ -6542,6 +6551,62 @@ async def streaming_chat_response_handler(response, ctx):
                     status_code = getattr(retry_response, 'status_code', None)
                     if not is_fallback_error(error, status_code):
                         return None
+
+            async def request_followup(followup_form_data):
+                """Send a tool follow-up; when the model is unavailable, ask the next one on its fallback list.
+
+                Returns (form_data, response); an error the list cannot help with comes back as it is.
+                """
+                while True:
+                    failure = None
+                    response = None
+                    try:
+                        response = await generate_chat_completion(
+                            request,
+                            followup_form_data,
+                            user,
+                            bypass_system_prompt=True,
+                        )
+                    except Exception as e:
+                        status_code = e.status_code if isinstance(e, HTTPException) else None
+                        if not is_fallback_error(e.detail if isinstance(e, HTTPException) else str(e), status_code):
+                            raise
+                        failure = e
+                    else:
+                        status_code = getattr(response, 'status_code', 200)
+                        if isinstance(response, StreamingResponse) or status_code < 400:
+                            return followup_form_data, response
+                        error = get_response_error_detail(response) if isinstance(response, Response) else None
+                        if not is_fallback_error(error, status_code):
+                            return followup_form_data, response
+
+                    fallback = await next_fallback(request, user, metadata)
+                    if fallback is None:
+                        if failure is not None:
+                            raise failure
+                        return followup_form_data, response
+                    if response is not None and getattr(response, 'background', None):
+                        # This response is dropped, so run its cleanup here.
+                        try:
+                            await response.background()
+                        except Exception:
+                            log.debug('Failed to clean up a dropped error response', exc_info=True)
+                    origin_id = fallback_state(metadata)['origin']
+                    record_fallback(metadata, fallback, 'upstream_error')
+                    log.warning(
+                        'Model %s unavailable in a tool follow-up; answering with %s (%s) for chat_id=%s message_id=%s',
+                        origin_id,
+                        fallback['id'],
+                        fallback['mode'],
+                        metadata.get('chat_id'),
+                        metadata.get('message_id'),
+                    )
+                    form_data.pop('reasoning_effort_level', None)
+                    followup_form_data = apply_fallback_to_form_data(followup_form_data, metadata, origin_id, fallback)
+                    followup_form_data.pop('previous_response_id', None)
+                    await event_emitter(
+                        {'type': 'status', 'data': fallback_status(request, origin_id, fallback, 'upstream_error')}
+                    )
 
             async def emit_responses_web_search_statuses(items: list):
                 for item in items or []:
@@ -7823,8 +7888,13 @@ async def streaming_chat_response_handler(response, ctx):
                     nonlocal followup_head
 
                     base_form_data = copy.deepcopy(current_form_data)
+                    # A tool follow-up: the request itself holds the earlier rounds, so a fallback model replays it.
+                    replay_form_data = None
                     if contextual_base_messages is not None:
+                        replay_form_data = copy.deepcopy(current_form_data)
                         base_form_data['messages'] = copy.deepcopy(contextual_base_messages)
+                    # A contextual retry rewrites the reply so far; the follow-up request no longer matches it.
+                    contextual_retried = False
                     retry_attempts = max(0, CHAT_RESPONSE_STREAM_RETRY_ATTEMPTS)
                     background_attempts_by_response_id = {}
                     contextual_attempt = 0
@@ -7835,13 +7905,25 @@ async def streaming_chat_response_handler(response, ctx):
                         nonlocal current_response
                         nonlocal current_form_data
                         nonlocal base_form_data
+                        nonlocal replay_form_data
                         nonlocal contextual_attempt
 
-                        started = await start_model_fallback(error, base_form_data, bypass_system_prompt)
+                        followup = replay_form_data is not None and not contextual_retried
+                        started = await start_model_fallback(
+                            error,
+                            replay_form_data if followup else base_form_data,
+                            bypass_system_prompt,
+                            followup=followup,
+                        )
                         if started is None:
                             return False
                         current_form_data, current_response = started
-                        base_form_data = copy.deepcopy(current_form_data)
+                        if followup:
+                            replay_form_data = copy.deepcopy(current_form_data)
+                            # A contextual retry still starts from the messages before the tool rounds.
+                            base_form_data = {**copy.deepcopy(current_form_data), 'messages': base_form_data['messages']}
+                        else:
+                            base_form_data = copy.deepcopy(current_form_data)
                         contextual_attempt = 0
                         background_attempts_by_response_id.clear()
                         saved_retry_cursor.clear()
@@ -7947,6 +8029,7 @@ async def streaming_chat_response_handler(response, ctx):
                             return False
 
                         contextual_attempt += 1
+                        contextual_retried = True
                         retry_form_data = await prepare_contextual_stream_retry(
                             retry_error,
                             contextual_attempt,
@@ -8476,12 +8559,7 @@ async def streaming_chat_response_handler(response, ctx):
                             new_form_data = final_answer_payload(new_form_data)
                         new_form_data = normalize_messages_for_model(new_form_data)
 
-                        res = await generate_chat_completion(
-                            request,
-                            new_form_data,
-                            user,
-                            bypass_system_prompt=True,
-                        )
+                        new_form_data, res = await request_followup(new_form_data)
 
                         if isinstance(res, StreamingResponse):
                             # Reset response-relative output indices; keep prior output as the UI history prefix.
