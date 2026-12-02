@@ -161,6 +161,9 @@ class ModelMeta(BaseModel):
     subagents: ModelSubagents | None = None
     voice: ModelVoice | None = None
     voice_avatar: ModelVoiceAvatar | None = None
+    fallback_model_ids: list[str] | None = Field(
+        default=None, description='Models to try, in order, when this one cannot answer.'
+    )
 
     model_config = ConfigDict(extra='allow')
 
@@ -182,6 +185,23 @@ class ModelMeta(BaseModel):
     @classmethod
     def strip_knowledge_content(cls, v):
         return strip_extracted_content_from_model_knowledge(v)
+
+    @field_validator('fallback_model_ids', mode='before')
+    @classmethod
+    def normalize_fallback_model_ids(cls, v):
+        """Ordered, unique model IDs (at most 8) to try when this model cannot answer."""
+        if v is None:
+            return None
+        if not isinstance(v, (list, tuple)):
+            raise ValueError('Fallback models must be a list of model IDs')
+        ids = []
+        for item in v:
+            if not isinstance(item, str):
+                continue
+            item = item.strip()
+            if item and not item.startswith('agent:') and len(item) <= 256 and item not in ids:
+                ids.append(item)
+        return ids[:8] or None
 
     @model_validator(mode='before')
     @classmethod
@@ -270,6 +290,14 @@ class ModelForm(BaseModel):
         if value and value.startswith('agent:'):
             raise ValueError('Agent models cannot be saved or used as base models.')
         return value
+
+    @model_validator(mode='after')
+    def exclude_self_fallback(self):
+        if self.meta.fallback_model_ids:
+            self.meta.fallback_model_ids = [
+                model_id for model_id in self.meta.fallback_model_ids if model_id != self.id
+            ] or None
+        return self
 
 
 class ModelsTable:

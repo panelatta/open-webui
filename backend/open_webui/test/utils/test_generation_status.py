@@ -262,6 +262,34 @@ async def test_once_per_message_not_per_tool_retry_or_background_task(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_model_fallback_republishes_under_the_same_id(monkeypatch):
+    from open_webui.socket import main as socket
+
+    emitter = AsyncMock()
+    monkeypatch.setattr(socket, "get_event_emitter", AsyncMock(return_value=emitter))
+    request = SimpleNamespace(
+        state=SimpleNamespace(metadata={"user_id": "u", "chat_id": "c"})
+    )
+    metadata = {"user_id": "u", "chat_id": "c", "message_id": "m1"}
+    first = await start_generation_status(
+        request, metadata, {"model": "gpt-6.2-sol"}, {}
+    )
+    # Same base again (a tool round or retry): nothing new.
+    assert (
+        await start_generation_status(request, metadata, {"model": "gpt-6.2-sol"}, {})
+        is None
+    )
+    # Fallback to another base: one more status, same ID, naming the new base.
+    second = await start_generation_status(
+        request, metadata, {"model": "gpt-6.2-astra"}, {}
+    )
+    assert first is not None and second is not None and first.id == second.id
+    shown = emitter.await_args_list[-1].args[0]["data"]
+    assert shown["base_model"] == "gpt-6.2-astra" and shown["id"] == first.id
+    assert emitter.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_display_status_is_excluded_from_replay_reasoning_and_memory(monkeypatch):
     from open_webui.utils import middleware
 

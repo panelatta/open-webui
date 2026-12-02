@@ -274,6 +274,17 @@ from open_webui.utils.middleware import (
     publish_chat_failed_event,
 )
 from open_webui.utils.misc import get_response_error_detail, merge_model_params
+from open_webui.utils.model_fallback import (
+    FALLBACK_BASE_MODELS_KEY,
+    apply_fallback_to_form_data,
+    fallback_state,
+    fallback_status,
+    is_fallback_error,
+    model_unavailable_reason,
+    next_fallback,
+    pick_fallback,
+    record_fallback,
+)
 from open_webui.utils.reasoning_levels import client_has_reasoning_effort
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.models import (
@@ -1272,16 +1283,42 @@ async def chat_completion(
         fallback_model = None
         missing_base_model = False
         tether_model = None
+        # The model's own fallback list, used when it or its base model is not in the model list.
+        request_fallback = None
+        request_fallback_reason = None
         if agent_model is None and model_id not in request.app.state.MODELS:
             # The user's own connection, reached through their Tether.
             tether_model = await get_tether_model(request, user, model_id)
             if tether_model is None:
-                raise Exception('Model not found')
+                request_fallback_reason = 'model_missing'
+                request_fallback = await pick_fallback(request, user, model_id)
+                if request_fallback is None:
+                    raise Exception('Model not found')
+        elif agent_model is None:
+            request_fallback_reason = model_unavailable_reason(request.app.state.MODELS, model_id)
+            if request_fallback_reason:
+                request_fallback = await pick_fallback(request, user, model_id)
 
-        model = agent_model or tether_model or request.app.state.MODELS[model_id]
-        if tether_model is None:
+        if request_fallback is not None and request_fallback['mode'] == 'model':
+            # The listed model answers with its own settings; the reply stays under the picked model.
+            model = request_fallback['model']
+            model_info = request_fallback['info']
+            fallback_model = model
+            form_data['model'] = request_fallback['id']
+            if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
+                # Only someone who may use the picked model gets its fallback.
+                picked_info = await Models.get_model_by_id(model_id)
+                await check_model_access(
+                    user,
+                    request.app.state.MODELS.get(model_id) or {'id': model_id},
+                    model_info=picked_info.model_copy(update={'base_model_id': None}) if picked_info else None,
+                )
+        else:
+            model = agent_model or tether_model or request.app.state.MODELS[model_id]
+        if tether_model is None and fallback_model is None:
             model_info = await Models.get_model_by_id(model_id)
-            missing_base_model = bool(
+            # With a base swap the listed model stands in for the missing base.
+            missing_base_model = request_fallback is None and bool(
                 model_info and model_info.base_model_id and model_info.base_model_id not in request.app.state.MODELS
             )
 
@@ -1307,6 +1344,8 @@ async def chat_completion(
                     access_model_info = (
                         model_info.model_copy(update={'base_model_id': None})
                         if fallback_model is not None
+                        else model_info.model_copy(update={'base_model_id': request_fallback['id']})
+                        if request_fallback is not None and model_info is not None
                         else model_info
                     )
                     await check_model_access(user, model, model_info=access_model_info)
@@ -1824,8 +1863,67 @@ async def chat_completion(
                 if agent_model:
                     message['modelName'] = agent_model['name']
 
+    async def emit_model_fallback(metadata, fallback, reason):
+        origin_id = fallback_state(metadata)['origin']
+        log.warning(
+            'Model %s unavailable (%s); answering with %s (%s) for chat_id=%s message_id=%s',
+            origin_id,
+            reason,
+            fallback['id'],
+            fallback['mode'],
+            metadata.get('chat_id'),
+            metadata.get('message_id'),
+        )
+        try:
+            event_emitter = await get_event_emitter(metadata)
+            if event_emitter:
+                await event_emitter({'type': 'status', 'data': fallback_status(request, origin_id, fallback, reason)})
+        except Exception:
+            log.exception('Failed to emit model fallback status')
+
+    async def complete_with_fallback(request, form_data, user, metadata):
+        """Send the request; on an "unavailable" error, try the model's fallback list in order."""
+        while True:
+            failure = None
+            try:
+                response = await chat_completion_handler(request, form_data, user)
+            except Exception as e:
+                status_code = e.status_code if isinstance(e, HTTPException) else None
+                detail = e.detail if isinstance(e, HTTPException) else str(e)
+                if not is_fallback_error(detail, status_code):
+                    raise
+                failure = e
+                response = None
+            else:
+                if not (isinstance(response, Response) and response.status_code >= 400):
+                    return form_data, response
+                if not is_fallback_error(get_response_error_detail(response), response.status_code):
+                    return form_data, response
+
+            fallback = await next_fallback(request, user, metadata)
+            if fallback is None:
+                if failure is not None:
+                    raise failure
+                return form_data, response
+            if response is not None and getattr(response, 'background', None):
+                # This response is dropped, so run its cleanup here.
+                try:
+                    await response.background()
+                except Exception:
+                    log.debug('Failed to clean up a dropped error response', exc_info=True)
+            record_fallback(metadata, fallback, 'upstream_error')
+            await emit_model_fallback(metadata, fallback, 'upstream_error')
+            form_data = apply_fallback_to_form_data(form_data, metadata, fallback_state(metadata)['origin'], fallback)
+
     async def process_chat(request, form_data, user, metadata, model, tasks=None):
         error_detail = None
+        # The model the user picked for this reply; fallbacks are tried in its name.
+        fallback_state(metadata, metadata.get('model_id') or form_data.get('model'))
+        if request_fallback is not None and fallback_state(metadata)['origin'] == model_id:
+            record_fallback(metadata, request_fallback, request_fallback_reason)
+            if request_fallback['mode'] == 'base':
+                metadata[FALLBACK_BASE_MODELS_KEY] = {model_id: request_fallback['id']}
+            await emit_model_fallback(metadata, request_fallback, request_fallback_reason)
         try:
             try:
                 target = (
@@ -1893,7 +1991,7 @@ async def chat_completion(
                     except Exception as e:
                         log.debug('Failed to emit initial reasoning placeholder: %s', e)
 
-                response = await chat_completion_handler(request, form_data, user)
+                form_data, response = await complete_with_fallback(request, form_data, user, metadata)
 
                 if isinstance(response, Response) and response.status_code >= 400:
                     error_detail = get_response_error_detail(response)

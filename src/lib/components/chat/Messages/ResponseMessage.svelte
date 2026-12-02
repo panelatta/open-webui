@@ -229,6 +229,14 @@
 
 	$: parentMessage = history.messages[message?.parentId];
 	$: statusEntries = message?.statusHistory ?? [...(message?.status ? [message?.status] : [])];
+	// Shown on its own line so later statuses never hide it.
+	$: modelFallback =
+		[...(message?.statusHistory ?? [])]
+			.reverse()
+			.find((status) => status?.action === 'model_fallback') ?? null;
+	$: displayedStatusHistory = modelFallback
+		? (message?.statusHistory ?? []).filter((status) => status?.action !== 'model_fallback')
+		: message?.statusHistory;
 	$: hasVisibleStatus =
 		(model?.info?.meta?.capabilities?.status_updates ?? true) &&
 		statusEntries.length > 0 &&
@@ -796,8 +804,21 @@
 			<div>
 				<div class="chat-{message.role} w-full min-w-full">
 					<div>
+						{#if modelFallback}
+							<div
+								class="model-fallback-notice py-0.5 text-[0.90625rem] text-base-500 dark:text-base-500 text-wrap"
+								title={modelFallback.from_id && modelFallback.to_id
+									? `${modelFallback.from_id} → ${modelFallback.to_id}`
+									: undefined}
+							>
+								{$i18n.t('{{from}} is unavailable; {{to}} answered instead', {
+									from: modelFallback.from,
+									to: modelFallback.to
+								})}
+							</div>
+						{/if}
 						{#if model?.info?.meta?.capabilities?.status_updates ?? true}
-							<StatusHistory statusHistory={message?.statusHistory} />
+							<StatusHistory statusHistory={displayedStatusHistory} />
 						{/if}
 
 						{#if message?.files && message.files?.filter( (f) => ['image', 'video', 'file'].includes(f.type) ).length > 0}

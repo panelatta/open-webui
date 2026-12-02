@@ -150,6 +150,15 @@ from open_webui.utils.misc import (
     strip_empty_content_blocks,
 )
 from open_webui.utils.models import check_model_access
+from open_webui.utils.model_fallback import (
+    apply_fallback_to_form_data,
+    fallback_state,
+    fallback_status,
+    is_fallback_error,
+    next_fallback,
+    output_allows_fallback,
+    record_fallback,
+)
 from open_webui.utils.oauth import get_system_oauth_token
 from open_webui.utils.payload import apply_params_to_form_data, apply_system_prompt_to_body
 from open_webui.utils.plugin import load_function_module_by_id
@@ -6423,6 +6432,86 @@ async def streaming_chat_response_handler(response, ctx):
 
                 return retry_form_data
 
+            async def start_model_fallback(error, base_form_data, bypass_system_prompt=False):
+                """Ask the next model on the fallback list when this one failed before answering.
+
+                Returns (form_data, streaming response) for the new model, or None to keep
+                the original error. Only reasoning and hosted searches may be discarded.
+                """
+                nonlocal content_parts
+                nonlocal usage
+                nonlocal output
+                nonlocal prior_output
+                nonlocal last_response_id
+
+                if prior_output or not output_allows_fallback(output) or not is_fallback_error(error):
+                    return None
+
+                while True:
+                    fallback = await next_fallback(request, user, metadata)
+                    if fallback is None:
+                        return None
+                    origin_id = fallback_state(metadata)['origin']
+                    record_fallback(metadata, fallback, 'upstream_error')
+                    log.warning(
+                        'Model %s failed before answering (%s); answering with %s (%s) for chat_id=%s message_id=%s',
+                        origin_id,
+                        error,
+                        fallback['id'],
+                        fallback['mode'],
+                        metadata.get('chat_id'),
+                        metadata.get('message_id'),
+                    )
+
+                    output = []
+                    content_parts[:] = []
+                    usage = None
+                    last_response_id = None
+                    responses_web_search_status_signatures.clear()
+                    tool_calls.clear()
+                    # Later tool rounds reuse form_data; a level picked for the first model may not exist here.
+                    form_data.pop('reasoning_effort_level', None)
+
+                    retry_form_data = apply_fallback_to_form_data(
+                        copy.deepcopy(base_form_data), metadata, origin_id, fallback
+                    )
+                    retry_form_data['stream'] = True
+                    retry_form_data.pop('previous_response_id', None)
+
+                    if metadata.get('chat_id') and not metadata['chat_id'].startswith('channel:'):
+                        try:
+                            await Chats.upsert_message_to_chat_by_id_and_message_id(
+                                metadata['chat_id'],
+                                metadata['message_id'],
+                                {'content': '', 'output': [], 'error': None},
+                            )
+                        except Exception:
+                            pass
+                    await event_emitter({'type': 'chat:completion', 'data': {'content': '', 'output': []}})
+                    await event_emitter(
+                        {'type': 'status', 'data': fallback_status(request, origin_id, fallback, 'upstream_error')}
+                    )
+
+                    try:
+                        retry_response = await generate_chat_completion(
+                            request,
+                            retry_form_data,
+                            user,
+                            bypass_system_prompt=bypass_system_prompt,
+                        )
+                    except Exception as e:
+                        status_code = e.status_code if isinstance(e, HTTPException) else None
+                        if not is_fallback_error(e.detail if isinstance(e, HTTPException) else str(e), status_code):
+                            return None
+                        continue
+                    if isinstance(retry_response, StreamingResponse):
+                        return retry_form_data, retry_response
+
+                    error = get_response_error_detail(retry_response) if isinstance(retry_response, Response) else None
+                    status_code = getattr(retry_response, 'status_code', None)
+                    if not is_fallback_error(error, status_code):
+                        return None
+
             async def emit_responses_web_search_statuses(items: list):
                 for item in items or []:
                     status_data = build_responses_web_search_status(item)
@@ -7710,8 +7799,26 @@ async def streaming_chat_response_handler(response, ctx):
                     saved_retry_cursor = {}
                     diagnostic_retry_cursor = {}
 
+                    async def switch_to_fallback_model(error) -> bool:
+                        nonlocal current_response
+                        nonlocal current_form_data
+                        nonlocal base_form_data
+                        nonlocal contextual_attempt
+
+                        started = await start_model_fallback(error, base_form_data, bypass_system_prompt)
+                        if started is None:
+                            return False
+                        current_form_data, current_response = started
+                        base_form_data = copy.deepcopy(current_form_data)
+                        contextual_attempt = 0
+                        background_attempts_by_response_id.clear()
+                        saved_retry_cursor.clear()
+                        diagnostic_retry_cursor.clear()
+                        return True
+
                     while True:
                         retry_error = None
+                        fatal_error = None
 
                         try:
                             output_start = len(prior_output)
@@ -7723,8 +7830,7 @@ async def streaming_chat_response_handler(response, ctx):
                         except RetryableStreamError as e:
                             retry_error = e.error
                         except StreamFatalError as e:
-                            await record_stream_error(e.error, saved_retry_cursor, diagnostic_retry_cursor)
-                            return False
+                            fatal_error = e.error
                         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                             retry_error = _responses_stream_error_from_exception(
                                 e,
@@ -7754,6 +7860,13 @@ async def streaming_chat_response_handler(response, ctx):
                         finally:
                             log_model_usage(request, user, current_form_data['model'], current_usage)
                             await cleanup_stream_response(current_response)
+
+                        if fatal_error is not None:
+                            # After cleanup, so the replacement stream is not closed with this one.
+                            if await switch_to_fallback_model(fatal_error):
+                                continue
+                            await record_stream_error(fatal_error, saved_retry_cursor, diagnostic_retry_cursor)
+                            return False
 
                         retry_error = enrich_stream_error_with_cursor(
                             retry_error,
@@ -7787,6 +7900,8 @@ async def streaming_chat_response_handler(response, ctx):
                                 )
 
                         if contextual_attempt >= retry_attempts or not _stream_retryable(full_output()):
+                            if await switch_to_fallback_model(retry_error):
+                                continue
                             await record_stream_error(
                                 retry_error,
                                 saved_retry_cursor,

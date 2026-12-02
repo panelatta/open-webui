@@ -62,6 +62,7 @@
 	let reasoningEditor: ReasoningLevels;
 	import Capabilities from '$lib/components/workspace/Models/Capabilities.svelte';
 	import MemorySystem from './MemorySystem.svelte';
+	import FallbackModels from './FallbackModels.svelte';
 	import { compactMemoryConfig, memoryConfigError, type MemoryConfig } from './memorySystem';
 	import Textarea from '$lib/components/common/Textarea.svelte';
 	import AccessControl from '../common/AccessControl.svelte';
@@ -269,6 +270,7 @@
 	let knowledge = [];
 	let toolIds = [];
 	let subagents = { model_ids: [] as string[] };
+	let fallbackModelIds: string[] = [];
 	let skillIds = [];
 	let skillsList = [];
 
@@ -486,6 +488,11 @@
 			modelInfo.meta.subagents = { model_ids: subagents.model_ids };
 		} else {
 			delete modelInfo.meta.subagents;
+		}
+		if (fallbackModelIds.length > 0) {
+			modelInfo.meta.fallback_model_ids = fallbackModelIds;
+		} else {
+			delete modelInfo.meta.fallback_model_ids;
 		}
 
 		if (enableDescription) {
@@ -827,6 +834,7 @@
 
 			toolIds = model?.meta?.toolIds ?? defaultMeta.toolIds ?? [];
 			subagents = { model_ids: model?.meta?.subagents?.model_ids ?? [] };
+			fallbackModelIds = [...(model?.meta?.fallback_model_ids ?? [])];
 			skillIds = model?.meta?.skillIds ?? [];
 			filterIds = model?.meta?.filterIds ?? [];
 			defaultFilterIds = model?.meta?.defaultFilterIds ?? [];
@@ -1845,6 +1853,7 @@
 										disabled={readOnly}
 									/>
 									<MemorySystem bind:value={info.meta.memory_system} disabled={readOnly} />
+									<FallbackModels bind:modelIds={fallbackModelIds} selfId={id} disabled={readOnly} />
 									{#if $config?.features?.enable_subagents && capabilities.builtin_tools && builtinTools.subagents !== false && $visibleControls['model_editor.tools.subagents']}
 										<ModelSettingsSection
 											label={$i18n.t('settings.admin.models.builtinTools.subagents.label')}

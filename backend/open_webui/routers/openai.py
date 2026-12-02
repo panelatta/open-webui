@@ -57,6 +57,7 @@ from open_webui.utils.embedding_policy import EMBEDDING_DISABLED_MESSAGE
 from open_webui.utils.headers import get_microsoft_entra_id_access_token
 from open_webui.utils.generation_status import start_generation_status
 from open_webui.utils.reasoning_capabilities import supplement_reasoning_capabilities
+from open_webui.utils.model_fallback import FALLBACK_BASE_MODELS_KEY
 from open_webui.utils.reasoning_levels import model_chain, default_config, apply_reasoning_level, apply_client_reasoning_effort
 from open_webui.utils.aws import sign_aws_request
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
@@ -2070,15 +2071,23 @@ async def generate_chat_completion(
     # The user's own connection, reached through their Tether. Only they can resolve it.
     tether_model = None if model_info else await get_tether_model(request, user, model_id)
 
+    # A per-model fallback can swap this workspace model's base model for this request.
+    fallback_base_id = None
+    if model_info and model_info.base_model_id:
+        fallback_base_id = ((metadata or {}).get(FALLBACK_BASE_MODELS_KEY) or {}).get(model_info.id)
+
     reasoning_infos = {}
     chain_info = model_info
     while chain_info is not None:
         if chain_info.id in reasoning_infos or len(reasoning_infos) >= 32:
             raise HTTPException(status_code=400, detail='Cyclic base model chain')
-        reasoning_infos[chain_info.id] = chain_info.model_dump()
-        if not chain_info.base_model_id:
+        chain_dump = chain_info.model_dump()
+        if fallback_base_id and chain_info.id == model_info.id:
+            chain_dump['base_model_id'] = fallback_base_id
+        reasoning_infos[chain_info.id] = chain_dump
+        if not chain_dump.get('base_model_id'):
             break
-        chain_info = await Models.get_model_by_id(chain_info.base_model_id)
+        chain_info = await Models.get_model_by_id(chain_dump['base_model_id'])
     reasoning_base_id, reasoning_config = model_chain(model_id, reasoning_infos)
 
     # Check model info and override the payload

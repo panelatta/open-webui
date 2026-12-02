@@ -191,7 +191,14 @@ async def start_generation_status(request, metadata, payload, model):
     if seen is None:
         seen = set()
         request.state.generation_status_messages = seen
-    if key in seen:
+    # A model fallback sends the reply to another base model; publish again under
+    # the same status ID so the shown line names the model that actually answered.
+    base_models = getattr(request.state, "generation_status_base_models", None)
+    if base_models is None:
+        base_models = {}
+        request.state.generation_status_base_models = base_models
+    base_model = payload.get("model") or model.get("id")
+    if key in seen and base_models.get(key) in (None, base_model):
         return None
     from open_webui.socket.main import get_event_emitter
 
@@ -199,6 +206,7 @@ async def start_generation_status(request, metadata, payload, model):
     if emitter is None:
         return None
     seen.add(key)
+    base_models[key] = base_model
     status = GenerationStatus(emitter, metadata["message_id"], payload, model)
     await status.publish(False)
     return status
