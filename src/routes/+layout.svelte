@@ -1615,7 +1615,7 @@
 {/if}
 
 {#if loaded}
-	<div class="flex h-dvh w-full overflow-hidden">
+	<div class="flex h-dvh w-full overflow-hidden" data-doc-scroll-chain>
 		<div class="min-w-0 flex-1">
 			{#if mfaManagement}
 				<MfaManagement flow={mfaManagement} onClose={() => (mfaManagement = null)} />

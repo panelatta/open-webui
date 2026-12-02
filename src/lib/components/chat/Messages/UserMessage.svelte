@@ -16,6 +16,7 @@
 		isRasterImageContentType,
 		isInternalMessage
 	} from '$lib/utils';
+	import { getChatScroller } from '$lib/utils/chatScroll';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import equal from 'fast-deep-equal';
 
@@ -117,7 +118,7 @@
 		await tick();
 
 		if (messageEditTextAreaElement) {
-			const messagesContainer = document.getElementById('messages-container');
+			const messagesContainer = getChatScroller();
 			const savedScrollTop = messagesContainer?.scrollTop;
 
 			messageEditTextAreaElement.style.height = '';
@@ -336,7 +337,7 @@
 							class=" bg-transparent outline-hidden focus-visible:outline-none! w-full resize-none text-[0.90625rem]"
 							bind:value={editedContent}
 							on:input={(e) => {
-								const messagesContainer = document.getElementById('messages-container');
+								const messagesContainer = getChatScroller();
 								const savedScrollTop = messagesContainer?.scrollTop;
 								const savedInnerScroll = editScrollContainer?.scrollTop;
 

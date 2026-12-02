@@ -35,6 +35,7 @@
 		removeAllDetails,
 		isInternalMessage
 	} from '$lib/utils';
+	import { getChatScroller } from '$lib/utils/chatScroll';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import { resolveLocalizedModelName } from '$lib/utils/localizedContent';
 	import { isTemporaryChatId } from '$lib/utils/chatId';
@@ -466,7 +467,7 @@
 		await tick();
 
 		if (!editedOutput && editTextAreaElement) {
-			const messagesContainer = document.getElementById('messages-container');
+			const messagesContainer = getChatScroller();
 			const savedScrollTop = messagesContainer?.scrollTop ?? 0;
 
 			editTextAreaElement.style.height = '';
@@ -903,7 +904,7 @@
 										class=" bg-transparent outline-hidden focus-visible:outline-none! w-full resize-none text-[0.90625rem]"
 										bind:value={editedContent}
 										on:input={(e) => {
-											const messagesContainer = document.getElementById('messages-container');
+											const messagesContainer = getChatScroller();
 											const savedScrollTop = messagesContainer?.scrollTop ?? 0;
 											const textarea = e.currentTarget;
 

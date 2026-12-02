@@ -72,6 +72,7 @@
 		getWeekday,
 		isRasterImageContentType
 	} from '$lib/utils';
+	import { getChatScroller } from '$lib/utils/chatScroll';
 	import { uploadFile } from '$lib/apis/files';
 	import { filesystemFile, getCwd, templatesApi, uploadNewFileToMachine } from '$lib/apis/machines';
 	import { isSavedChatId } from '$lib/utils/chatId';
@@ -992,7 +993,7 @@
 	}
 
 	const scrollToBottom = () => {
-		const element = document.getElementById(messagesContainerId);
+		const element = getChatScroller(messagesContainerId);
 		element?.scrollTo({
 			top: element.scrollHeight,
 			behavior: 'smooth'

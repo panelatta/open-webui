@@ -13,8 +13,9 @@
 	import { v4 as uuidv4 } from 'uuid';
 	import { toast } from 'svelte-sonner';
 
-	import { getContext, onDestroy, onMount, tick } from 'svelte';
+	import { flushSync, getContext, onDestroy, onMount, tick } from 'svelte';
 	import { fade } from 'svelte/transition';
+	import { DOC_SCROLL_CLASS, isScrolledToBottom } from '$lib/utils/chatScroll';
 	const i18n: Writable<i18nType> = getContext('i18n');
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
@@ -186,6 +187,7 @@
 	import Sidebar from '../icons/Sidebar.svelte';
 	import Image from '../common/Image.svelte';
 	import XMark from '../icons/XMark.svelte';
+	import PencilSquare from '../icons/PencilSquare.svelte';
 	import ChevronDown from '../icons/ChevronDown.svelte';
 	import EmbeddedChatHistoryDropdown from './EmbeddedChatHistoryDropdown.svelte';
 	import ChatMenu from '$lib/components/layout/Navbar/Menu.svelte';
@@ -322,6 +324,156 @@
 	let messagesContainerElement: HTMLDivElement;
 	$: lastScrollTop = messagesContainerElement?.scrollTop ?? 0;
 	$: isNearTop = lastScrollTop <= 100;
+
+	// On phones the main chat scrolls the page instead of the messages container, so the
+	// browser can collapse its own toolbars, and the message input folds into a button while
+	// reading. Tapping the button brings the input back; scrolling the messages or sending
+	// folds it again.
+	const PHONE_QUERY = '(max-width: 767px) and (pointer: coarse)';
+	let phoneViewport = false;
+	let docScrollApplied = false;
+	let inputCollapsed = true;
+	let inputDockElement: HTMLDivElement;
+	let inputDockHeight = 0;
+	let keyboardInset = 0;
+
+	const DOC_SCROLL_ROUTES = ['/(app)', '/(app)/c/[id]', '/(app)/folders/[folderId]'];
+	$: docScroll =
+		phoneViewport &&
+		!embedded &&
+		DOC_SCROLL_ROUTES.includes($page.route?.id ?? '') &&
+		!fullWidthTabs &&
+		!loading &&
+		!contextOnly &&
+		!(isShared && !chat?.write_access) &&
+		!!history?.currentId &&
+		!!history?.messages?.[history.currentId];
+	$: if (!embedded) applyDocScroll(docScroll);
+	$: messagesBottomReserve = docScrollApplied
+		? inputCollapsed
+			? 'calc(4.5rem + env(safe-area-inset-bottom))'
+			: `${inputDockHeight + 8}px`
+		: null;
+	$: inputHasDraft = (prompt ?? '').trim() !== '' || (files ?? []).length > 0;
+	$: responseActive =
+		(taskIds?.length ?? 0) > 0 ||
+		(!!history?.currentId && history.messages[history.currentId]?.done != true) ||
+		generating;
+	$: canStopResponse =
+		responseActive && (history?.messages?.[history.currentId]?.user_id ?? $user?.id) === $user?.id;
+	// A question the model asks the user lives in the input, so it must be on screen.
+	$: if (docScrollApplied && (savedAskUserPrompt ?? socketAskUserPrompt)?.show)
+		inputCollapsed = false;
+
+	const getScroller = (): HTMLElement | null =>
+		docScrollApplied
+			? ((document.scrollingElement as HTMLElement | null) ?? document.documentElement)
+			: messagesContainerElement;
+
+	const inputDockHasFocus = () =>
+		!!inputDockElement && inputDockElement.contains(document.activeElement);
+
+	const applyDocScroll = async (on: boolean) => {
+		if (typeof document === 'undefined' || on === docScrollApplied) return;
+		// Keep the message at the top of the screen in place while the scroller changes.
+		const anchor = [
+			...(messagesContainerElement?.querySelectorAll<HTMLElement>('.message-listitem') ?? [])
+		].find((element) => element.getBoundingClientRect().bottom > 0);
+		const anchorTop = anchor?.getBoundingClientRect().top;
+
+		docScrollApplied = on;
+		document.documentElement.classList.toggle(DOC_SCROLL_CLASS, on);
+		if (on && !inputDockHasFocus()) inputCollapsed = true;
+
+		await tick();
+		if (autoScroll) {
+			scrollToBottom();
+		} else if (anchor?.isConnected && anchorTop !== undefined) {
+			const scroller = getScroller();
+			if (scroller) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+		}
+	};
+
+	const handleMessagesScroll = () => {
+		const scroller = getScroller();
+		if (!scroller) return;
+		const { scrollTop } = scroller;
+		// Content growing below the viewport must not stop following.
+		autoScroll = isScrolledToBottom(scroller) || (autoScroll && scrollTop >= lastScrollTop);
+		lastScrollTop = scrollTop;
+	};
+
+	const collapseInput = () => {
+		inputCollapsed = true;
+		if (inputDockHasFocus()) (document.activeElement as HTMLElement | null)?.blur();
+	};
+
+	const expandInput = () => {
+		const follow = autoScroll;
+		flushSync(() => {
+			inputCollapsed = false;
+		});
+		// Focus inside the tap itself: iOS opens the keyboard only for a focus the user started.
+		messageInput?.focus({ preventScroll: true });
+		if (follow) scrollToBottom();
+	};
+
+	onMount(() => {
+		if (embedded) return;
+
+		const phoneQuery = window.matchMedia(PHONE_QUERY);
+		const updatePhoneViewport = () => (phoneViewport = phoneQuery.matches);
+		updatePhoneViewport();
+		phoneQuery.addEventListener('change', updatePhoneViewport);
+
+		const onWindowScroll = () => {
+			if (docScrollApplied) handleMessagesScroll();
+		};
+		window.addEventListener('scroll', onWindowScroll, { passive: true });
+
+		// A swipe over the messages folds the input away, unless the user is typing in it.
+		let touchStartY: number | null = null;
+		const onTouchStart = (event: TouchEvent) => {
+			const target = event.target as Node | null;
+			touchStartY =
+				docScrollApplied && !inputCollapsed && target && messagesContainerElement?.contains(target)
+					? (event.touches[0]?.clientY ?? null)
+					: null;
+		};
+		const onTouchMove = (event: TouchEvent) => {
+			if (touchStartY === null) return;
+			const y = event.touches[0]?.clientY;
+			if (y === undefined || Math.abs(y - touchStartY) < 24) return;
+			touchStartY = null;
+			if (!inputDockHasFocus()) collapseInput();
+		};
+		window.addEventListener('touchstart', onTouchStart, { passive: true });
+		window.addEventListener('touchmove', onTouchMove, { passive: true });
+
+		// iOS keeps fixed elements at the bottom of the layout viewport, behind the keyboard;
+		// lift the input to the bottom of what is visible.
+		const viewport = window.visualViewport;
+		const updateKeyboardInset = () => {
+			if (!viewport) return;
+			keyboardInset = Math.max(
+				0,
+				Math.round(window.innerHeight - viewport.height - viewport.offsetTop)
+			);
+		};
+		viewport?.addEventListener('resize', updateKeyboardInset);
+		viewport?.addEventListener('scroll', updateKeyboardInset);
+
+		return () => {
+			phoneQuery.removeEventListener('change', updatePhoneViewport);
+			window.removeEventListener('scroll', onWindowScroll);
+			window.removeEventListener('touchstart', onTouchStart);
+			window.removeEventListener('touchmove', onTouchMove);
+			viewport?.removeEventListener('resize', updateKeyboardInset);
+			viewport?.removeEventListener('scroll', updateKeyboardInset);
+			document.documentElement.classList.remove(DOC_SCROLL_CLASS);
+			docScrollApplied = false;
+		};
+	});
 
 	let showEventConfirmation = false;
 	let pendingUrlActions: { urls: string[]; call: boolean } | null = null;
@@ -3700,28 +3852,29 @@
 
 	const scrollToBottom = async (behavior = 'auto') => {
 		await tick();
-		if (messagesContainerElement) {
-			messagesContainerElement.scrollTo({
-				top: messagesContainerElement.scrollHeight,
+		const scroller = getScroller();
+		if (scroller) {
+			scroller.scrollTo({
+				top: scroller.scrollHeight,
 				behavior
 			});
-			lastScrollTop = messagesContainerElement.scrollTop;
+			lastScrollTop = scroller.scrollTop;
 
 			// Re-scroll over two frames as content-visibility resolves estimated message heights.
 			requestAnimationFrame(() => {
-				if (messagesContainerElement && autoScroll) {
-					messagesContainerElement.scrollTo({
-						top: messagesContainerElement.scrollHeight,
+				if (getScroller() === scroller && autoScroll) {
+					scroller.scrollTo({
+						top: scroller.scrollHeight,
 						behavior
 					});
-					lastScrollTop = messagesContainerElement.scrollTop;
+					lastScrollTop = scroller.scrollTop;
 					requestAnimationFrame(() => {
-						if (messagesContainerElement && autoScroll) {
-							messagesContainerElement.scrollTo({
-								top: messagesContainerElement.scrollHeight,
+						if (getScroller() === scroller && autoScroll) {
+							scroller.scrollTo({
+								top: scroller.scrollHeight,
 								behavior
 							});
-							lastScrollTop = messagesContainerElement.scrollTop;
+							lastScrollTop = scroller.scrollTop;
 						}
 					});
 				}
@@ -6346,6 +6499,7 @@
 		: ' '} w-full max-w-full min-w-0 flex flex-col"
 	id={chatContainerId}
 	data-chat={embedded ? instanceId : 'main'}
+	data-doc-scroll-chain={embedded ? undefined : ''}
 	role="presentation"
 	on:dragover|capture={(event) => tabs?.handleChatDragOver(event)}
 	on:drop|capture={(event) => tabs?.handleChatDrop(event)}
@@ -6501,6 +6655,7 @@
 						class="flex min-h-0 flex-col flex-auto z-10 w-full @container {embeddedCollapsed
 							? 'overflow-visible'
 							: 'overflow-auto'}"
+						data-doc-scroll-chain={embedded ? undefined : ''}
 					>
 						<div class="sr-only" aria-live="polite" aria-atomic="true">{liveStatus}</div>
 						{#if (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && createMessagesList(history, history.currentId).length > 0)}
@@ -6509,15 +6664,11 @@
 								class:hidden={embeddedCollapsed}
 								class:px-2={embeddedInset}
 								id={messagesContainerId}
+								data-doc-scroll={embedded ? undefined : ''}
+								style:padding-bottom={messagesBottomReserve}
 								bind:this={messagesContainerElement}
-								on:scroll={(e) => {
-									if (!messagesContainerElement) return;
-									const { scrollTop, scrollHeight, clientHeight } = messagesContainerElement;
-									// Content growing below the viewport must not stop following.
-									autoScroll =
-										scrollHeight - scrollTop <= clientHeight + 5 ||
-										(autoScroll && scrollTop >= lastScrollTop);
-									lastScrollTop = scrollTop;
+								on:scroll={() => {
+									if (!docScrollApplied) handleMessagesScroll();
 								}}
 							>
 								<div class=" h-full w-full flex flex-col">
@@ -6575,7 +6726,21 @@
 							{:else}
 								<div
 									id={embedded ? messageInputDropzoneId : undefined}
-									class=" pb-2 {dragged ? 'z-0' : 'z-10'}"
+									class=" pb-2 {dragged
+										? 'z-0'
+										: docScrollApplied
+											? 'z-40'
+											: 'z-10'} {docScrollApplied
+										? 'fixed inset-x-0 pt-6 bg-linear-to-t from-base-0 from-60% to-transparent dark:from-base-900 transition-[translate,opacity] duration-200 ease-out'
+										: ''} {docScrollApplied && inputCollapsed
+										? 'translate-y-[calc(100%+2rem)] opacity-0 pointer-events-none'
+										: ''}"
+									style:bottom={docScrollApplied ? `${keyboardInset}px` : null}
+									style:padding-bottom={docScrollApplied && keyboardInset === 0
+										? 'max(0.5rem, env(safe-area-inset-bottom))'
+										: null}
+									bind:this={inputDockElement}
+									bind:clientHeight={inputDockHeight}
 								>
 									<MessageInput
 										{selectedMachineId}
@@ -6653,6 +6818,12 @@
 										on:submit={async (e) => {
 											clearDraft(getDraftChatId());
 											if (e.detail || files.length > 0) {
+												// On phones the input folds away after sending, leaving the screen to the
+												// reply, and the page follows the reply even if it was scrolled up.
+												if (phoneViewport) {
+													collapseInput();
+													autoScroll = true;
+												}
 												await tick();
 
 												submitHandler(withSelectedText(e.detail));
@@ -6666,6 +6837,75 @@
 										<!-- {$i18n.t('LLMs can make mistakes. Verify important information.')} -->
 									</div>
 								</div>
+
+								{#if docScrollApplied && inputCollapsed}
+									<div
+										class="fixed right-3 z-40 flex items-center gap-2"
+										style:bottom="max(0.75rem, env(safe-area-inset-bottom))"
+										transition:fade={{ duration: 120 }}
+									>
+										{#if !autoScroll}
+											<button
+												type="button"
+												aria-label={$i18n.t('Scroll to bottom')}
+												class="chat-fab"
+												on:click={() => {
+													autoScroll = true;
+													scrollToBottom('smooth');
+												}}
+											>
+												<svg
+													xmlns="http://www.w3.org/2000/svg"
+													viewBox="0 0 20 20"
+													fill="currentColor"
+													class="size-5"
+													aria-hidden="true"
+												>
+													<path
+														fill-rule="evenodd"
+														d="M10 3a.75.75 0 01.75.75v10.638l3.96-4.158a.75.75 0 111.08 1.04l-5.25 5.5a.75.75 0 01-1.08 0l-5.25-5.5a.75.75 0 111.08-1.04l3.96 4.158V3.75A.75.75 0 0110 3z"
+														clip-rule="evenodd"
+													/>
+												</svg>
+											</button>
+										{/if}
+										{#if canStopResponse}
+											<button
+												type="button"
+												aria-label={$i18n.t('Stop')}
+												class="chat-fab"
+												on:click={() => stopResponse()}
+											>
+												<svg
+													xmlns="http://www.w3.org/2000/svg"
+													viewBox="0 0 24 24"
+													fill="currentColor"
+													class="size-6"
+													aria-hidden="true"
+												>
+													<path
+														fill-rule="evenodd"
+														d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12zm6-2.438c0-.724.588-1.312 1.313-1.312h4.874c.725 0 1.313.588 1.313 1.313v4.874c0 .725-.588 1.313-1.313 1.313H9.564a1.312 1.312 0 01-1.313-1.313V9.564z"
+														clip-rule="evenodd"
+													/>
+												</svg>
+											</button>
+										{/if}
+										<button
+											type="button"
+											aria-label={$i18n.t('Send a Message')}
+											class="chat-fab relative"
+											on:click={expandInput}
+										>
+											<PencilSquare className="size-5" strokeWidth="1.8" />
+											{#if inputHasDraft}
+												<span
+													class="absolute top-1.5 right-1.5 size-2 rounded-full bg-blue-500 ring-2 ring-base-0 dark:ring-base-850"
+												></span>
+											{/if}
+										</button>
+									</div>
+								{/if}
 							{/if}
 						{:else if embedded}
 							<div class="flex h-full min-h-0 flex-col justify-end">

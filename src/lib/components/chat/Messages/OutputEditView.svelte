@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getChatScroller } from '$lib/utils/chatScroll';
 	import { getContext, onDestroy, tick } from 'svelte';
 	import { slide } from 'svelte/transition';
 	import { quintOut } from 'svelte/easing';
@@ -190,7 +191,7 @@
 	}
 
 	function resizeEl(el: HTMLTextAreaElement) {
-		const c = document.getElementById('messages-container');
+		const c = getChatScroller();
 		const s = c?.scrollTop;
 		el.style.height = '';
 		el.style.height = `${el.scrollHeight}px`;

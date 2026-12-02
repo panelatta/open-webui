@@ -1206,3 +1206,62 @@ html.high-contrast:not(.dark) .shimmer::after {
 	outline: 2px solid rgba(59, 130, 246, 0.5);
 	outline-offset: -2px;
 }
+
+/* Phones: the main chat scrolls the page instead of #messages-container, so the browser
+   can collapse its toolbars (see $lib/utils/chatScroll and Chat.svelte). */
+html.chat-doc-scroll {
+	/* app.html locks the page with overflow-y: hidden; this mode needs it to scroll. */
+	overflow-y: auto !important;
+}
+
+html.chat-doc-scroll body {
+	/* MobileSwipePanel gives html and body overflow-x: hidden, which turns <body> into a
+	   scroll container that never scrolls and keeps the sticky navbar from sticking.
+	   <html> still clips sideways. */
+	overflow: visible !important;
+}
+
+html.chat-doc-scroll [data-doc-scroll-chain] {
+	height: auto !important;
+	max-height: none !important;
+	min-height: 100dvh;
+	overflow: visible !important;
+}
+
+html.chat-doc-scroll #chat-pane[data-doc-scroll-chain] {
+	min-height: 0;
+	flex: 1 0 auto;
+}
+
+html.chat-doc-scroll #messages-container[data-doc-scroll] {
+	height: auto !important;
+	flex: 1 0 auto;
+	overflow: visible !important;
+}
+
+/* Buttons that stand in for the folded message input. */
+.chat-fab {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 2.75rem;
+	height: 2.75rem;
+	border-radius: 9999px;
+	border: 1px solid var(--color-base-100);
+	background: color-mix(in oklab, var(--color-base-0) 88%, transparent);
+	color: var(--color-base-700);
+	box-shadow: 0 4px 14px rgb(0 0 0 / 0.12);
+	-webkit-backdrop-filter: blur(12px);
+	backdrop-filter: blur(12px);
+	transition: transform 0.1s ease-out;
+}
+
+.chat-fab:active {
+	transform: scale(0.94);
+}
+
+.dark .chat-fab {
+	border-color: var(--color-base-800);
+	background: color-mix(in oklab, var(--color-base-850) 88%, transparent);
+	color: var(--color-base-100);
+}

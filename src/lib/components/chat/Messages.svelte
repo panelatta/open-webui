@@ -8,6 +8,7 @@
 	import { toast } from 'svelte-sonner';
 	import { deleteChatMessageById, updateChatById } from '$lib/apis/chats';
 	import { copyToClipboard, extractCurlyBraceWords, getDeepestChildId } from '$lib/utils';
+	import { getChatScroller, isScrolledToBottom } from '$lib/utils/chatScroll';
 	import { getOutputText } from './Messages/structuredOutput';
 
 	import Message from './Messages/Message.svelte';
@@ -66,7 +67,8 @@
 	export let messagesCount: number | null = 8;
 	let messagesLoading = false;
 
-	const getMessagesContainer = () => document.getElementById(messagesContainerId);
+	// The element that scrolls the messages: the container, or the page on phones.
+	const getMessagesContainer = () => getChatScroller(messagesContainerId);
 
 	onDestroy(() => {
 		cancelAnimationFrame(pendingRebuild);
@@ -247,9 +249,7 @@
 		// Optional auto-scroll
 		if ($settings?.scrollOnBranchChange ?? true) {
 			const element = getMessagesContainer();
-			autoScroll = element
-				? element.scrollHeight - element.scrollTop <= element.clientHeight + 50
-				: false;
+			autoScroll = element ? isScrolledToBottom(element, 50) : false;
 
 			setTimeout(() => {
 				scrollToBottom();
@@ -291,9 +291,7 @@
 
 		if ($settings?.scrollOnBranchChange ?? true) {
 			const element = getMessagesContainer();
-			autoScroll = element
-				? element.scrollHeight - element.scrollTop <= element.clientHeight + 50
-				: false;
+			autoScroll = element ? isScrolledToBottom(element, 50) : false;
 
 			setTimeout(() => {
 				scrollToBottom();
@@ -337,9 +335,7 @@
 
 		if ($settings?.scrollOnBranchChange ?? true) {
 			const element = getMessagesContainer();
-			autoScroll = element
-				? element.scrollHeight - element.scrollTop <= element.clientHeight + 50
-				: false;
+			autoScroll = element ? isScrolledToBottom(element, 50) : false;
 
 			setTimeout(() => {
 				scrollToBottom();
@@ -507,7 +503,7 @@
 		if (autoScroll) {
 			const element = getMessagesContainer();
 			if (element) {
-				autoScroll = element.scrollHeight - element.scrollTop <= element.clientHeight + 50;
+				autoScroll = isScrolledToBottom(element, 50);
 				setTimeout(() => {
 					scrollToBottom();
 				}, 100);
