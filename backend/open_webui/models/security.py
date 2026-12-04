@@ -239,6 +239,7 @@ class SessionChains:
         old_jti,
         new_secret,
         new_jti,
+        idle,
         now,
     ) -> bool:
         """Advance the lineage only if it is still at the presented generation and the account is unchanged."""
@@ -259,6 +260,7 @@ class SessionChains:
                     SessionLineage.current_secret == old_secret,
                     SessionLineage.current_jti == old_jti,
                     SessionLineage.revoked_at.is_(None),
+                    SessionLineage.rotated_at + idle > now,
                     SessionLineage.absolute_expires_at > now,
                     account_unchanged,
                 )

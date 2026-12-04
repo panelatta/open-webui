@@ -2602,6 +2602,7 @@ if JWT_EXPIRES_IN == '-1':
 # Off by default; validation of renewed tokens stays active even when disabled.
 ENABLE_SESSION_REFRESH = os.getenv('ENABLE_SESSION_REFRESH', 'false').lower() == 'true'
 SESSION_MAX_LIFETIME = os.getenv('SESSION_MAX_LIFETIME', '30d')
+SESSION_REFRESH_IDLE_LIFETIME = os.getenv('SESSION_REFRESH_IDLE_LIFETIME')
 
 ####################################
 # OAuth config

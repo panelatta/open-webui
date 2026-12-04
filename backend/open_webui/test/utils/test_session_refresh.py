@@ -80,6 +80,7 @@ async def env(monkeypatch, tmp_path):
     monkeypatch.setattr(security, 'time', clock)
     monkeypatch.setattr(sr, 'ENABLE_SESSION_REFRESH', True)
     monkeypatch.setattr(sr, 'MAX_LIFETIME_SECONDS', MONTH)
+    monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', None)
     monkeypatch.setattr(sr, 'Config', FakeConfig)
     FakeConfig.values['auth.jwt_expiry'] = '24h'
     mfa_config = SimpleNamespace(value=mfa_utils.MfaConfigForm())
@@ -231,12 +232,17 @@ def test_max_lifetime_parsing_is_strict_and_bounded():
 
 @pytest.mark.anyio
 async def test_policy_requires_finite_bounded_access_lifetime(env, monkeypatch):
-    assert await sr.get_refresh_policy() == (DAY, MONTH)
+    assert await sr.get_refresh_policy() == (DAY, DAY, MONTH)
     for value in ['-1', '0', '4m', '31d', 'nonsense']:
         FakeConfig.values['auth.jwt_expiry'] = value
         assert await sr.get_refresh_policy() is None, value
     FakeConfig.values['auth.jwt_expiry'] = '5m'
-    assert await sr.get_refresh_policy() == (300, MONTH)
+    assert await sr.get_refresh_policy() == (300, 300, MONTH)
+    for value in ['4m', '31d', '20.0m', '', '0', '20min']:
+        monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', value)
+        assert await sr.get_refresh_policy() is None, value
+    monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', '20m')
+    assert await sr.get_refresh_policy() == (300, 1200, MONTH)
     monkeypatch.setattr(sr, 'ENABLE_SESSION_REFRESH', False)
     assert await sr.get_refresh_policy() is None
 
@@ -252,6 +258,7 @@ async def test_browser_login_opens_lineage_with_strict_cookie(env, monkeypatch):
     monkeypatch.setattr(events, 'publish_event', AsyncMock())
     monkeypatch.setattr(access_control, 'get_permissions', AsyncMock(return_value={}))
     monkeypatch.setattr(auth_utils, 'Config', FakeConfig)
+    monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', '7d')
     user = SimpleNamespace(id='one', role='user', email='one@local.example', name='one')
     auth = await mfa_utils.get_auth('one')
     request = make_request()
@@ -263,6 +270,7 @@ async def test_browser_login_opens_lineage_with_strict_cookie(env, monkeypatch):
     assert chain.absolute_expires_at == chain.auth_time + MONTH
     header = next(h for h in set_cookies(response) if h.startswith(sr.REFRESH_COOKIE_PREFIX))
     lowered = header.lower()
+    assert f'max-age={7 * DAY}' in lowered
     for attribute in ['httponly', 'samesite=strict', 'path=/api/v1/auths', 'max-age=']:
         assert attribute in lowered
     rc = refresh_cookie_of(response)
@@ -486,6 +494,7 @@ async def test_account_revocation_and_stamp_race_block_renewal(env):
         old_jti=chain.current_jti,
         new_secret='n',
         new_jti='n',
+        idle=DAY,
         now=env.clock.now,
     )
     assert (await SessionChains.get(sid)).generation == 0
@@ -865,6 +874,59 @@ async def test_one_clock_drives_issue_rotation_and_jwt_expiry(env, frozen_jwt):
     assert auth_utils.decode_token(t1) is None  # PyJWT: expired at exp
     assert await status_of(t1, c1) == 401  # idle past the access lifetime: sign in again
     assert auth_utils.decode_token(t0) is None
+
+
+@pytest.mark.anyio
+async def test_expired_token_only_recovers_via_browser_exchange(env, client, frozen_jwt, monkeypatch):
+    from open_webui.socket import main as socket_main
+
+    monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', '7d')
+    token, cookie = await open_login(now=env.clock.now)
+    env.clock.now += 7 * DAY - 1
+    headers = {'Authorization': f'Bearer {token}', 'Origin': ORIGIN, 'Cookie': cookie}
+    assert (await client.get('/api/v1/auths/', headers=headers)).status_code == 401
+    save = AsyncMock()
+    monkeypatch.setattr(socket_main.sio, 'save_session', save)
+    await socket_main.connect('expired-browser', {}, {'token': token})
+    save.assert_not_awaited()
+    assert 'expired-browser' not in socket_main.LOCAL_AUTHENTICATED_SIDS
+    assert await status_of(token, None) == 403
+    assert await status_of(None, cookie) == 401
+    result = await client.post('/api/v1/auths/refresh', headers=headers)
+    assert result.status_code == 200 and result.json()['refreshed']
+    cookies = result.headers.get_list('set-cookie')
+    assert any(h.startswith(sr.REFRESH_COOKIE_PREFIX) and f'Max-Age={7 * DAY};' in h for h in cookies)
+    assert any(h.startswith('token=') and f'Max-Age={DAY};' in h for h in cookies)
+    assert (await lineage(token)).generation == 1
+
+
+@pytest.mark.anyio
+async def test_idle_deadline_rejects_even_saved_secret_and_conditional_update(env, frozen_jwt, monkeypatch):
+    monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', '7d')
+    token, cookie = await open_login(now=env.clock.now)
+    chain = await lineage(token)
+    env.clock.now += 7 * DAY
+    assert await status_of(token, cookie) == 401
+    assert not await SessionChains.rotate(
+        sid_of(cookie), user_id=chain.user_id, session_stamp=chain.session_stamp,
+        old_secret=chain.current_secret, old_jti=chain.current_jti, new_secret='new', new_jti='new',
+        idle=7 * DAY, now=env.clock.now,
+    )
+
+
+@pytest.mark.anyio
+async def test_day_29_cookie_and_token_end_at_day_30(env, frozen_jwt, monkeypatch):
+    monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', '7d')
+    start = env.clock.now
+    token, cookie = await open_login(now=start)
+    for day in [6, 12, 18, 24, 29]:
+        env.clock.now = start + day * DAY
+        result, response = await refresh(token, cookie)
+        token, cookie = result['token'], refresh_cookie_of(response)
+    assert result['expires_at'] == start + MONTH
+    assert all(f'Max-Age={DAY};' in h for h in set_cookies(response))
+    env.clock.now = start + MONTH
+    assert await status_of(token, cookie) == 401
 
 
 # --- P1: one-time OAuth hand-over, per-login cookies, superseded logins -------------------

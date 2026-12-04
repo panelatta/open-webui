@@ -18,7 +18,7 @@ import time
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, Response
-from open_webui.config import ENABLE_SESSION_REFRESH, SESSION_MAX_LIFETIME
+from open_webui.config import ENABLE_SESSION_REFRESH, SESSION_MAX_LIFETIME, SESSION_REFRESH_IDLE_LIFETIME
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
     ENABLE_OAUTH_ID_TOKEN_COOKIE,
@@ -65,13 +65,13 @@ _DURATION = re.compile(r'(\d{1,6})(m|h|d|w)')
 _UNIT_SECONDS = {'m': 60, 'h': 3600, 'd': 86400, 'w': 604800}
 
 
-def parse_max_lifetime(value) -> int | None:
-    """Strict, bounded absolute session lifetime (1h..365d); None when invalid."""
+def parse_max_lifetime(value, *, minimum=3600) -> int | None:
+    """Strict duration syntax and bounded seconds; None when invalid."""
     match = _DURATION.fullmatch(str(value or '').strip())
     if not match:
         return None
     seconds = int(match.group(1)) * _UNIT_SECONDS[match.group(2)]
-    return seconds if 3600 <= seconds <= 365 * 86400 else None
+    return seconds if minimum <= seconds <= 365 * 86400 else None
 
 
 MAX_LIFETIME_SECONDS = parse_max_lifetime(SESSION_MAX_LIFETIME)
@@ -90,8 +90,8 @@ def _str(value):
     return value if isinstance(value, str) and value else None
 
 
-async def get_refresh_policy() -> tuple[int, int] | None:
-    """(access lifetime, absolute lifetime) in seconds when renewal is usable, else None."""
+async def get_refresh_policy() -> tuple[int, int, int] | None:
+    """(access, idle, absolute) in seconds; invalid configuration disables renewal."""
     if not ENABLE_SESSION_REFRESH or MAX_LIFETIME_SECONDS is None:
         return None
     try:
@@ -101,9 +101,12 @@ async def get_refresh_policy() -> tuple[int, int] | None:
     if delta is None:
         return None
     lifetime = int(delta.total_seconds())
-    if lifetime < MIN_ACCESS_LIFETIME_SECONDS or lifetime > MAX_LIFETIME_SECONDS:
+    idle = lifetime if SESSION_REFRESH_IDLE_LIFETIME is None else parse_max_lifetime(
+        SESSION_REFRESH_IDLE_LIFETIME, minimum=MIN_ACCESS_LIFETIME_SECONDS
+    )
+    if idle is None or not MIN_ACCESS_LIFETIME_SECONDS <= lifetime <= idle <= MAX_LIFETIME_SECONDS:
         return None
-    return lifetime, MAX_LIFETIME_SECONDS
+    return lifetime, idle, MAX_LIFETIME_SECONDS
 
 
 def frozen_session_claims(claims) -> dict | None:
@@ -278,7 +281,7 @@ async def start_session_chain(request, response, token: str, *, user, oauth_sess
     policy = await get_refresh_policy()
     if policy is None:
         return False
-    _, max_lifetime = policy
+    _, idle, max_lifetime = policy
     claims = frozen_session_claims(auth_utils.decode_token(token))
     if claims is None or claims['sid'] != claims['jti'] or claims['id'] != user.id:
         return False
@@ -305,7 +308,7 @@ async def start_session_chain(request, response, token: str, *, user, oauth_sess
         log.exception('Could not start a renewable session; the login continues without sliding renewal.')
         return False
     await supersede_browser_lineages(request, response, keep_sid=claims['sid'], auth_time=claims['auth_time'])
-    set_refresh_cookie(response, claims['sid'], secret, claims['exp'] - now)
+    set_refresh_cookie(response, claims['sid'], secret, min(idle, absolute_expires_at - now))
     return True
 
 
@@ -379,11 +382,11 @@ async def refresh_session(request: Request, response: Response) -> dict:
     policy = await get_refresh_policy()
     if policy is None:
         raise HTTPException(403, UNAVAILABLE)
-    lifetime, _ = policy
+    lifetime, idle, _ = policy
     await require_first_party_origin(request)
 
     token = strict_bearer_token(request)
-    decoded = auth_utils.decode_token(token)
+    decoded = auth_utils.decode_token_for_refresh(token)
     if (
         not isinstance(decoded, dict)
         or not _str(decoded.get('id'))
@@ -412,7 +415,7 @@ async def refresh_session(request: Request, response: Response) -> dict:
     if chain is None:
         raise HTTPException(403, UNAVAILABLE)
     now = int(time.time())
-    if chain.revoked_at is not None:
+    if chain.revoked_at is not None or now >= min(chain.rotated_at + idle, chain.absolute_expires_at):
         raise HTTPException(401, REVOKED)
     frozen = (chain.user_id, chain.session_stamp, chain.auth_method, chain.auth_time, chain.mfa_verified)
     presented = (
@@ -471,6 +474,7 @@ async def refresh_session(request: Request, response: Response) -> dict:
         old_jti=chain.current_jti,
         new_secret=digest(new_secret),
         new_jti=digest(new_jti),
+        idle=idle,
         now=now,
     )
     if not rotated:
@@ -488,7 +492,7 @@ async def refresh_session(request: Request, response: Response) -> dict:
             samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
             max_age=max_age,
         )
-    set_refresh_cookie(response, claims['sid'], new_secret, max_age)
+    set_refresh_cookie(response, claims['sid'], new_secret, min(idle, chain.absolute_expires_at - now))
     if legacy_refresh_sid(request) == claims['sid']:
         clear_refresh_cookie(response, LEGACY_REFRESH_COOKIE)  # migrated to the per-login name
     # Only extend this login's own OAuth session cookie, never replace another login's.

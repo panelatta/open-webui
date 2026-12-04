@@ -255,6 +255,14 @@ def decode_token_for_revocation(token: str) -> dict | None:
         return None
 
 
+def decode_token_for_refresh(token: str) -> dict | None:
+    """Only the browser refresh exchange may authenticate past exp, with the current lineage secret."""
+    try:
+        return jwt.decode(token, SESSION_SECRET, algorithms=[ALGORITHM], options={'verify_exp': False, 'require': ['exp']})
+    except Exception:
+        return None
+
+
 class RateLimitFilter(logging.Filter):
     """Limit a logger to one record per interval per process."""
 
