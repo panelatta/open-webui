@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	decodeJwtClaims,
+	createSessionRecovery,
+	interceptSession401,
+	REFRESH_HALT_KEY,
 	expiryBuffer,
 	isTransientRefreshFailure,
 	networkRetryDelay,
@@ -50,17 +53,18 @@ describe('session refresh timing', () => {
 		expect(shouldRefresh({ claims: day, now: 43200, idleSeconds: -5 })).toBe(false);
 	});
 
-	it('stops inside the expiry buffer', () => {
+	it('also recovers inside the buffer and after expiry', () => {
 		expect(expiryBuffer(day)).toBe(60);
 		expect(shouldRefresh({ claims: day, now: 86339, idleSeconds: 0 })).toBe(true);
-		expect(shouldRefresh({ claims: day, now: 86340, idleSeconds: 0 })).toBe(false);
+		expect(shouldRefresh({ claims: day, now: 86340, idleSeconds: 0 })).toBe(true);
+		expect(shouldRefresh({ claims: day, now: 259200, idleSeconds: Infinity, visit: true })).toBe(true);
 	});
 
 	it('scales the buffer so short lifetimes still have a renewal window', () => {
 		const short = decodeJwtClaims(jwt({ id: 'u', jti: 'j', iat: 0, exp: 300 }));
 		expect(expiryBuffer(short)).toBe(30);
 		expect(shouldRefresh({ claims: short, now: 150, idleSeconds: 0 })).toBe(true);
-		expect(shouldRefresh({ claims: short, now: 270, idleSeconds: 0 })).toBe(false);
+		expect(shouldRefresh({ claims: short, now: 270, idleSeconds: 0 })).toBe(true);
 		expect(expiryBuffer(decodeJwtClaims(jwt({ iat: 0, exp: 20 })))).toBe(5);
 		expect(expiryBuffer(null)).toBe(60);
 	});
@@ -87,5 +91,98 @@ describe('session refresh attempts', () => {
 	it('treats only network errors and 5xx as possibly committed', () => {
 		expect([null, 500, 502, 503].map(isTransientRefreshFailure)).toEqual([true, true, true, true]);
 		expect([200, 401, 403, 409, 429].map(isTransientRefreshFailure)).toEqual([false, false, false, false, false]);
+	});
+});
+
+describe('browser recovery coordination', () => {
+	const first = jwt({ id: 'user', jti: 'one', iat: 0, exp: 86400 });
+	const next = jwt({ id: 'user', jti: 'two', sid: 'one', iat: 259200, exp: 345600 });
+	function browser() {
+		const state = { now: 259200, online: true, allowed: true };
+		const entries = new Map([['token', first]]);
+		const io = {
+			storage: () => ({ getItem: (key: string) => entries.get(key) ?? null,
+				setItem: (key: string, value: string) => { entries.set(key, value); }, removeItem: (key: string) => { entries.delete(key); } }),
+			now: () => state.now, serverNow: () => state.now, canRecover: () => state.allowed, online: () => state.online,
+			lock: (action: () => Promise<void>) => action(),
+			refresh: vi.fn(async (_token: string) => ({ status: 200, data: { refreshed: true, token: next }, retryAfter: null })),
+			unauthorized: vi.fn(async (_token: string) => true),
+			adopt: vi.fn((value: string) => { entries.set('token', value); }),
+			clear: vi.fn(() => { entries.delete('token'); })
+		};
+		return { io, entries, state, recovery: createSessionRecovery(io) };
+	}
+	it.each([46800, 259200])('visits recover at %i without a user store or input; fresh startup is synchronous', async (now) => {
+		const { recovery, entries, state, io } = browser();
+		state.now = 100;
+		expect(recovery.check(true)).toBeNull();
+		state.now = now;
+		expect(recovery.check(false)).toBeNull();
+		await recovery.check(true);
+		expect(entries.get('token')).toBe(next);
+		state.now = 400000;
+		expect(recovery.check(false)).toBeNull();
+		await recovery.recheck(next);
+		expect(io.refresh).toHaveBeenCalledTimes(1);
+	});
+	it('coalesces 19 protected POST 401s, returning each original response without replay', async () => {
+		const { recovery, io } = browser();
+		recovery.activity();
+		const send = vi.fn(async () => new Response(null, { status: 401 }));
+		const fetch = interceptSession401(send, new URL('https://test.invalid/'), recovery.recheck);
+		const results = await Promise.all(Array.from({ length: 19 }, () => fetch('/write', { method: 'POST', headers: { Authorization: `Bearer ${first}` } })));
+		expect(results.every((response) => response.status === 401)).toBe(true);
+		expect(send).toHaveBeenCalledTimes(19);
+		expect(io.unauthorized).toHaveBeenCalledTimes(1);
+		expect(io.refresh).toHaveBeenCalledTimes(1);
+		expect(io.clear).not.toHaveBeenCalled();
+	});
+	it('rechecks shared storage under a queued cross-tab lock', async () => {
+		const { io } = browser();
+		let queue = Promise.resolve();
+		io.lock = (action) => (queue = queue.then(action));
+		await Promise.all([createSessionRecovery(io).check(true), createSessionRecovery(io).check(true)]);
+		expect(io.refresh).toHaveBeenCalledTimes(1);
+	});
+	it('without locks, a conflict waits for the shared token, not a sign-out or a resend', async () => {
+		const { io, recovery, entries } = browser();
+		io.refresh.mockResolvedValueOnce({ status: 409, data: { refreshed: false, token: '' }, retryAfter: null });
+		await recovery.check(true);
+		await recovery.recheck(first);
+		entries.set('token', next);
+		await recovery.recheck(first);
+		expect(io.refresh).toHaveBeenCalledTimes(1);
+		expect(io.clear).not.toHaveBeenCalled();
+	});
+	it('offline before sending preserves the session; an online visit recovers', async () => {
+		const { io, recovery, state } = browser();
+		state.online = false;
+		await recovery.check(true);
+		expect(io.refresh).not.toHaveBeenCalled();
+		state.online = true;
+		await recovery.check(true);
+		expect(io.adopt).toHaveBeenCalledOnce();
+	});
+	it('a reload after an unanswered rotation never sends past the shared deadline', async () => {
+		const { io, recovery, state } = browser();
+		io.refresh.mockRejectedValueOnce(new Error('response lost'));
+		await recovery.check(true);
+		state.now += 121;
+		await createSessionRecovery(io).check(true);
+		expect(io.refresh).toHaveBeenCalledTimes(1);
+		expect(io.clear).toHaveBeenCalledOnce();
+	});
+	it.each(['handoff', 'signout', 'new-login'])('discards an in-flight response overtaken by %s', async (change) => {
+		const { io, recovery, state, entries } = browser();
+		io.refresh.mockImplementationOnce(async () => {
+			if (change === 'handoff') state.allowed = false;
+			else if (change === 'signout') entries.set(REFRESH_HALT_KEY, 'one');
+			else entries.set('token', 'a-different-login');
+			return { status: 200, data: { refreshed: true, token: next }, retryAfter: null };
+		});
+		io.unauthorized.mockResolvedValue(false);
+		await recovery.check(true);
+		expect(io.adopt).not.toHaveBeenCalled();
+		expect(io.clear).not.toHaveBeenCalled();
 	});
 });

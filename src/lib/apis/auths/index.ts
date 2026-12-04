@@ -1,4 +1,5 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
+import { decodeJwtClaims, REFRESH_HALT_KEY } from '$lib/utils/sessionRefresh';
 
 export const getAdminDetails = async (token: string) => {
 	let error = null;
@@ -405,8 +406,8 @@ export const completeOAuthSignIn = async () => {
  * Renew a first-party session. The HttpOnly refresh cookie travels with `credentials: 'include'`;
  * the Bearer header names the access token being renewed. Never throws on HTTP errors.
  */
-export const refreshSessionToken = async (token: string) => {
-	const res = await fetch(`${WEBUI_API_BASE_URL}/auths/refresh`, {
+export const refreshSessionToken = async (token: string, send = fetch) => {
+	const res = await send(`${WEBUI_API_BASE_URL}/auths/refresh`, {
 		method: 'POST',
 		headers: {
 			'Content-Type': 'application/json',
@@ -427,6 +428,8 @@ export const refreshSessionToken = async (token: string) => {
 // (even after expiry) instead of whatever the shared cookie currently holds. Throws when the server
 // did not confirm, including network failures, so callers never report an unconfirmed sign-out.
 export const userSignOut = async (token: string | null = localStorage.token ?? null) => {
+	const jti = decodeJwtClaims(token)?.jti;
+	if (jti) localStorage.setItem(REFRESH_HALT_KEY, jti);
 	const { clearChatViews } = await import('$lib/stores/chatViewStates');
 	clearChatViews();
 	const { clearFolderStates } = await import('$lib/stores/folderStates');

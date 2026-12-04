@@ -58,25 +58,8 @@
 	import 'tippy.js/dist/tippy.css';
 
 	import { getBackendConfig, getModels, getVersion } from '$lib/apis';
-	import {
-		getSessionUser,
-		refreshSessionToken,
-		updateUserTimezone,
-		userSignOut
-	} from '$lib/apis/auths';
-	import {
-		decodeJwtClaims,
-		expiryBuffer,
-		isTransientRefreshFailure,
-		networkRetryDelay,
-		parseRefreshAttempt,
-		REFRESH_ATTEMPT_KEY,
-		REFRESH_HALT_KEY,
-		REFRESH_LOCK_NAME,
-		REFRESH_RETRY_WINDOW_SECONDS,
-		sameLogin,
-		shouldRefresh
-	} from '$lib/utils/sessionRefresh';
+	import { getSessionUser, refreshSessionToken, updateUserTimezone } from '$lib/apis/auths';
+	import { createSessionRecovery, decodeJwtClaims, expiryBuffer, sameLogin, REFRESH_LOCK_NAME, interceptSession401 } from '$lib/utils/sessionRefresh';
 	import { getAllTags } from '$lib/apis/chats';
 	import { isTemporaryChatId } from '$lib/utils/chatId';
 	import {
@@ -152,7 +135,7 @@
 	let loaded = false;
 	let stopTether = () => {};
 	let tokenTimer = null;
-	let isAuthRedirectInProgress = false;
+	let retryStartup = false;
 
 	let showRefresh = false;
 
@@ -768,280 +751,59 @@
 		}
 	};
 
-	const TOKEN_EXPIRY_BUFFER = 60; // seconds
-	const resolveFetchUrl = (input) => {
-		if (input instanceof Request) {
-			return new URL(input.url, window.location.origin);
-		}
-
-		return new URL(input, window.location.origin);
-	};
-
-	const resolveFetchHeaders = (input, init) => {
-		if (init?.headers) {
-			return new Headers(init.headers);
-		}
-
-		if (input instanceof Request) {
-			return input.headers;
-		}
-
-		return new Headers();
-	};
-
-	const isAuthenticatedBackendFetch = (input, init) => {
-		try {
-			const requestUrl = resolveFetchUrl(input);
-			const backendOrigin = new URL(WEBUI_BASE_URL || '/', window.location.origin).origin;
-
-			return (
-				requestUrl.origin === backendOrigin && resolveFetchHeaders(input, init).has('authorization')
-			);
-		} catch {
-			return false;
-		}
-	};
-
-	/** @param {string | null} [expiredToken] */
-	const clearExpiredSession = async (expiredToken = localStorage.token ?? null) => {
-		if (isAuthRedirectInProgress) {
-			return;
-		}
-
-		isAuthRedirectInProgress = true;
-		if (tokenTimer) {
-			clearInterval(tokenTimer);
-			tokenTimer = null;
-		}
-		// Await sign-out so it cannot clear the state of the new OAuth login
-		await userSignOut(expiredToken).catch((error) => {
-			console.error('Error signing out expired session:', error);
-		});
-		if (localStorage.token !== expiredToken) { isAuthRedirectInProgress = false; return; }
-		user.set(null);
-		localStorage.removeItem('token');
-		// Clear the OAuth token cookie so /auth doesn't auto-login and redirect-loop
-		document.cookie = 'token=; Max-Age=0; path=/';
-		toast.error($i18n.t('Session expired. Please sign in again.'));
-		isAuthRedirectInProgress = false;
-	};
-
-	/**
-	 * @param {typeof fetch} originalFetch
-	 * @param {string} [token]
-	 */
-	const isCurrentSessionUnauthorized = async (originalFetch, token = localStorage.token) => {
-		return originalFetch(`${WEBUI_API_BASE_URL}/auths/`, {
-			method: 'GET',
-			headers: {
-				'Content-Type': 'application/json',
-				Authorization: `Bearer ${token}`
-			},
-			credentials: 'include'
-		})
-			.then((res) => res.status === 401)
-			.catch(() => false);
-	};
-
-	// --- Sliding session renewal -------------------------------------------------------
-	// Seconds; activity is local time, token times are corrected by the server clock offset.
-	let lastActivityAt = 0;
 	let serverClockOffset = 0;
-	let refreshInFlight = false;
-	const refreshBlockedUntil = new Map(); // jti -> server-adjusted seconds
-	const refreshNetworkFailures = new Map(); // jti -> count
-	/** @type {typeof fetch | null} */
-	let baseFetch = null; // window.fetch before the 401 interceptor wraps it
-	let lastExpiryConfirmationAt = 0;
-
-	const readRefreshAttempt = () => {
-		try {
-			return parseRefreshAttempt(localStorage.getItem(REFRESH_ATTEMPT_KEY));
-		} catch {
-			return null;
-		}
-	};
-
-	/** @param {{ jti: string, deadline: number } | null} attempt */
-	const writeRefreshAttempt = (attempt) => {
-		try {
-			if (attempt) {
-				localStorage.setItem(REFRESH_ATTEMPT_KEY, JSON.stringify(attempt));
-			} else {
-				localStorage.removeItem(REFRESH_ATTEMPT_KEY);
-			}
-		} catch {
-			// Storage unavailable: retries are still bounded by the in-memory backoff.
-		}
-	};
-
 	const localNowSeconds = () => Math.floor(Date.now() / 1000);
 	const serverNowSeconds = () => localNowSeconds() + serverClockOffset;
+	/** @type {typeof fetch | null} */
+	let baseFetch = null;
+	const authTransition = () => {
+		const url = new URL(location.href);
+		return !!mfaManagement || (url.pathname.replace(/\/+$/, '').endsWith('/auth') &&
+			(['handoff', 'mfa', 'pending', 'form'].some((key) => url.searchParams.has(key)) || url.searchParams.get('state') === 'logout'));
+	};
+
+	/** @param {string} token */
+	const clearExpiredSession = (token) => {
+		if (localStorage.token !== token || authTransition()) return;
+		localStorage.removeItem('token');
+		sessionStorage.clear();
+		user.set(null);
+		location.replace('/auth?state=logout&form=signin');
+	};
+
+	/** @param {string} token */
+	const updateSocketToken = (token) => {
+		const connection = $socket;
+		if (!connection) return;
+		if (!connection.connected) { connection.connect(); return; }
+		connection.timeout(5000).emit('session-token', { token }, (/** @type {unknown} */ error, /** @type {{ok?: boolean}} */ ack) => {
+			if ((error || !ack?.ok) && localStorage.token === token && connection === $socket) connection.disconnect().connect();
+		});
+	};
+
+	const recovery = createSessionRecovery({
+		storage: () => localStorage, now: localNowSeconds, serverNow: serverNowSeconds,
+		canRecover: () => !window.tether && !authTransition(),
+		online: () => navigator.onLine,
+		lock: async (action) => {
+			if (navigator.locks?.request) await navigator.locks.request(REFRESH_LOCK_NAME, action);
+			else await action();
+		},
+		refresh: (token) => refreshSessionToken(token, baseFetch ?? window.fetch),
+		unauthorized: (token) => confirmSessionExpired(token),
+		adopt: (token, expiresAt, serverTime) => {
+			if (Number.isFinite(serverTime)) serverClockOffset = serverTime - localNowSeconds();
+			localStorage.token = token;
+			user.update((value) => value ? { ...value, token, expires_at: expiresAt } : value);
+			updateSocketToken(token);
+			window.electronAPI?.send({ type: 'token:update', token }).catch(() => {});
+		},
+		clear: clearExpiredSession
+	});
 
 	/** @param {Event} event */
 	const markUserActivity = (event) => {
-		if (event?.isTrusted) {
-			lastActivityAt = localNowSeconds();
-		}
-	};
-
-	/** @param {string} jti */
-	const isRefreshHalted = (jti) => {
-		try {
-			return localStorage.getItem(REFRESH_HALT_KEY) === jti;
-		} catch {
-			return true;
-		}
-	};
-
-	// Never renew this token again in any tab: it simply expires as it would without renewal.
-	/** @param {string} jti */
-	const haltRefresh = (jti) => {
-		try {
-			localStorage.setItem(REFRESH_HALT_KEY, jti);
-		} catch {
-			// Storage unavailable: the in-memory block below still applies to this tab.
-		}
-		refreshBlockedUntil.set(jti, Number.POSITIVE_INFINITY);
-	};
-
-	/**
-	 * @param {string} token
-	 * @param {number | null} expiresAt
-	 */
-	const adoptRenewedToken = (token, expiresAt) => {
-		localStorage.token = token;
-		user.update((value) => (value ? { ...value, token, expires_at: expiresAt } : value));
-		// Same connection, same rooms: only swap the token the server re-validates every 30 s.
-		$socket?.emit('session-token', { token });
-		if (window.electronAPI?.send) {
-			window.electronAPI.send({ type: 'token:update', token }).catch(() => {});
-		}
-	};
-
-	/**
-	 * @param {string} token
-	 * @param {import('$lib/utils/sessionRefresh').TokenClaims & { jti: string }} claims
-	 */
-	const refreshWithToken = async (token, claims) => {
-		// Another tab may have renewed or signed out while this one waited for the lock.
-		if (localStorage.token !== token || isRefreshHalted(claims.jti)) {
-			return;
-		}
-
-		// Every send for this token happens before one shared deadline (see REFRESH_ATTEMPT_KEY).
-		const attempt = readRefreshAttempt();
-		if (attempt?.jti === claims.jti) {
-			if (localNowSeconds() > attempt.deadline) {
-				haltRefresh(claims.jti);
-				return;
-			}
-		} else {
-			writeRefreshAttempt({
-				jti: claims.jti,
-				deadline: localNowSeconds() + REFRESH_RETRY_WINDOW_SECONDS
-			});
-		}
-
-		let result = null;
-		try {
-			result = await refreshSessionToken(token);
-		} catch (error) {
-			console.warn('Session refresh failed:', error);
-		}
-
-		// Results for a token this browser no longer uses are stale: drop them.
-		if (localStorage.token !== token) {
-			return;
-		}
-
-		if (isTransientRefreshFailure(result?.status ?? null)) {
-			// The rotation may or may not have committed: retry only inside the attempt window.
-			const failures = (refreshNetworkFailures.get(claims.jti) ?? 0) + 1;
-			refreshNetworkFailures.set(claims.jti, failures);
-			const delay = networkRetryDelay(failures);
-			const deadline = readRefreshAttempt()?.deadline ?? 0;
-			if (delay === null || localNowSeconds() + delay > deadline) {
-				haltRefresh(claims.jti);
-			} else {
-				refreshBlockedUntil.set(claims.jti, serverNowSeconds() + delay);
-			}
-			return;
-		}
-
-		const { status, data, retryAfter } = /** @type {NonNullable<typeof result>} */ (result);
-		if (status === 200 && data?.refreshed === true && typeof data.token === 'string') {
-			writeRefreshAttempt(null);
-			if (typeof data.server_time === 'number') {
-				serverClockOffset = data.server_time - localNowSeconds();
-			}
-			const renewed = decodeJwtClaims(data.token);
-			if (renewed && sameLogin(claims, renewed)) {
-				adoptRenewedToken(data.token, data.expires_at ?? renewed.exp);
-			}
-			return;
-		}
-		if (status === 429) {
-			const wait = retryAfter ?? 60;
-			if (data?.detail === 'session_refresh_too_soon') {
-				// The server checked the refresh secret and found it current: nothing was rotated.
-				writeRefreshAttempt(null);
-				refreshBlockedUntil.set(claims.jti, serverNowSeconds() + wait);
-				return;
-			}
-			// Throttled before the secret was checked (e.g. the shared sign-in limiter): an earlier
-			// unanswered attempt may still have rotated, so stay inside the original attempt window.
-			const deadline = readRefreshAttempt()?.deadline ?? 0;
-			if (localNowSeconds() + wait > deadline) {
-				haltRefresh(claims.jti);
-			} else {
-				refreshBlockedUntil.set(claims.jti, serverNowSeconds() + wait);
-			}
-			return;
-		}
-		// 401: the global 401 handler re-checks the access token and signs out only if it is
-		// invalid. refreshed:false (absolute lifetime), 403 (not renewable) and 409 (renewed
-		// elsewhere, not visible here) are final for this token as well.
-		haltRefresh(claims.jti);
-	};
-
-	const maybeRefreshSession = async () => {
-		if (refreshInFlight || isAuthRedirectInProgress || !$user) {
-			return;
-		}
-		const token = localStorage.token;
-		const claims = decodeJwtClaims(token);
-		if (
-			!claims ||
-			!claims.jti ||
-			!shouldRefresh({
-				claims,
-				now: serverNowSeconds(),
-				idleSeconds: localNowSeconds() - lastActivityAt
-			}) ||
-			isRefreshHalted(claims.jti) ||
-			(refreshBlockedUntil.get(claims.jti) ?? 0) > serverNowSeconds()
-		) {
-			return;
-		}
-
-		refreshInFlight = true;
-		try {
-			if (navigator.locks?.request) {
-				// Only one tab renews at a time; the others pick the new token up via `storage`.
-				await navigator.locks.request(REFRESH_LOCK_NAME, { ifAvailable: true }, async (lock) => {
-					if (lock) {
-						await refreshWithToken(token, /** @type {any} */ (claims));
-					}
-				});
-			} else {
-				await refreshWithToken(token, /** @type {any} */ (claims));
-			}
-		} catch (error) {
-			console.warn('Session refresh error:', error);
-		} finally {
-			refreshInFlight = false;
-		}
+		if (event.isTrusted) recovery.activity();
 	};
 
 	// Another tab renewed, signed in, signed out or cleared storage.
@@ -1067,7 +829,7 @@
 		) {
 			const expiresAt = nextClaims.exp;
 			user.update((value) => (value ? { ...value, token: next, expires_at: expiresAt } : value));
-			$socket?.emit('session-token', { token: next });
+			updateSocketToken(next);
 			return;
 		}
 		// A different user or login: rebuild identity, socket and caches from scratch. Like sign-out,
@@ -1106,39 +868,17 @@
 		}
 	};
 
-	const checkTokenExpiry = async () => {
-		const token = localStorage.token ?? null;
-		const claims = decodeJwtClaims(token);
-		// The shared token is authoritative: another tab may have renewed it.
-		const exp = claims?.exp ?? $user?.expires_at; // token expiry time in unix timestamp
-		const now = serverNowSeconds();
-
-		if (!exp) {
-			// If no expiry time is set, do nothing
-			return;
-		}
-
-		if (now >= exp - (claims ? expiryBuffer(claims) : TOKEN_EXPIRY_BUFFER)) {
-			if (window.tether) {
+	const checkTokenExpiry = async (visit = false) => {
+		if (window.tether) {
+			const token = localStorage.token;
+			const claims = decodeJwtClaims(token);
+			if (token && claims?.exp && serverNowSeconds() >= claims.exp - expiryBuffer(claims)) {
 				try { if (await renewTetherSession()) return; } catch { return; }
-			}
-			if (!token) {
-				clearExpiredSession(token);
-				return;
-			}
-			// The local clock may be wrong: let the server confirm before ending the session.
-			if (localNowSeconds() - lastExpiryConfirmationAt < 60) {
-				return;
-			}
-			lastExpiryConfirmationAt = localNowSeconds();
-			const expired = await confirmSessionExpired(token);
-			if (expired && localStorage.token === token) {
-				clearExpiredSession(token);
+				if (await confirmSessionExpired(token)) clearExpiredSession(token);
 			}
 			return;
 		}
-
-		await maybeRefreshSession();
+		if (document.visibilityState === 'visible') await recovery.check(visit);
 	};
 
 	onMount(() => {
@@ -1230,20 +970,15 @@
 		const originalFetch = window.fetch.bind(window);
 		baseFetch = originalFetch;
 		stopTether = await initializeTether(originalFetch);
-		window.fetch = async (input, init) => {
-			const response = await originalFetch(input, init);
-
-			if (response.status === 401 && localStorage.token && isAuthenticatedBackendFetch(input, init)) {
-				const token = localStorage.token;
-				// Only clear the login that was re-checked; a newer login may have replaced it meanwhile.
-				if ((await isCurrentSessionUnauthorized(originalFetch, token)) && localStorage.token === token) {
-					if (window.tether) { try { if (await renewTetherSession(true)) return response; } catch { return response; } }
+		window.fetch = interceptSession401(originalFetch, new URL(WEBUI_BASE_URL || '/', location.origin), async (token) => {
+			if (localStorage.token !== token) return;
+			if (window.tether) {
+				if (await confirmSessionExpired(token)) {
+					try { if (await renewTetherSession(true)) return; } catch { return; }
 					clearExpiredSession(token);
 				}
-			}
-
-			return response;
-		};
+			} else if (document.visibilityState === 'visible') await recovery.recheck(token);
+		});
 
 		window.addEventListener('message', windowMessageEventHandler);
 
@@ -1333,7 +1068,7 @@
 			bc.postMessage('active'); // Notify other tabs that this tab is active
 
 			// Check token expiry when the tab becomes active
-			checkTokenExpiry();
+			if ($user) void checkTokenExpiry(true);
 
 			if ($socket && !$socket.connected) {
 				scheduleDisconnectToast();
@@ -1389,7 +1124,7 @@
 				if (tokenTimer) {
 					clearInterval(tokenTimer);
 				}
-				tokenTimer = setInterval(checkTokenExpiry, 15000);
+				tokenTimer = setInterval(() => checkTokenExpiry(), 15000);
 			} else {
 				$socket?.off('events', chatEventHandler);
 				$socket?.off('events:channel', channelEventHandler);
@@ -1405,9 +1140,10 @@
 		};
 		window.addEventListener('beforeunload', beforeUnloadHandler);
 
+		const startupRecovery = document.visibilityState === 'visible' ? recovery.check(true) : null;
+		if (startupRecovery) await startupRecovery;
 		const token = localStorage.token;
-		const handoffPending = window.location.pathname.replace(/\/+$/, '').endsWith('/auth') && new URLSearchParams(window.location.search).has('handoff');
-		const sessionUserRequest = token && !handoffPending ? getSessionUser(token) : null;
+		const sessionUserRequest = token && !authTransition() ? getSessionUser(token) : null;
 		// The app is drawn once settings are in, so they load beside the config and translations.
 		sessionUserRequest
 			?.then((sessionUser) => {
@@ -1467,7 +1203,7 @@
 						return null;
 					});
 
-					if (sessionUser) {
+					if (sessionUser && localStorage.token === startupToken) {
 						await user.set(sessionUser);
 
 						// Keep user timezone in sync on every app load/refresh
@@ -1485,10 +1221,9 @@
 								})
 								.catch(() => {});
 						}
-					} else if (localStorage.token === startupToken) {
-						// Only discard the token that failed; another tab may have signed in meanwhile.
-						localStorage.removeItem('token');
-						await user.set(null);
+					} else if (localStorage.token && !authTransition()) {
+						if (localStorage.token !== startupToken) { location.reload(); return; }
+						retryStartup = true;
 					}
 				}
 			}
@@ -1614,7 +1349,12 @@
 	</div>
 {/if}
 
-{#if loaded}
+{#if loaded && retryStartup}
+	<div role="alert" class="p-5">
+		{$i18n.t('Connection lost. Reconnecting...')}
+		<button class="underline" on:click={() => location.reload()}>{$i18n.t('Retry')}</button>
+	</div>
+{:else if loaded}
 	<div class="flex h-dvh w-full overflow-hidden" data-doc-scroll-chain>
 		<div class="min-w-0 flex-1">
 			{#if mfaManagement}
