@@ -901,6 +901,36 @@ async def test_expired_token_only_recovers_via_browser_exchange(env, client, fro
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('denial', ['jti', 'sid', 'disabled', 'stamp', 'missing-exp', 'wrong-key', 'wrong-algorithm', 'frozen-mfa'])
+async def test_expired_exchange_keeps_auth_and_lineage_guards(env, frozen_jwt, monkeypatch, denial):
+    monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', '7d')
+    original, cookie = await open_login(now=env.clock.now)
+    env.clock.now += DAY // 2
+    result, response = await refresh(original, cookie)
+    token, cookie = result['token'], refresh_cookie_of(response)
+    claims = auth_utils.decode_token(token)
+    env.clock.now = claims['exp'] + 1
+    if denial in ('jti', 'sid'):
+        await SessionRevocations.revoke(claims[denial], env.clock.now + DAY)
+    elif denial in ('disabled', 'stamp'):
+        async with env.makers[0]() as session:
+            values = {'active': False} if denial == 'disabled' else {'session_stamp': 'changed'}
+            await session.execute(update(Auth).where(Auth.id == 'one').values(**values))
+            await session.commit()
+    else:
+        if denial == 'missing-exp':
+            del claims['exp']
+        if denial == 'frozen-mfa':
+            claims['mfa_verified'] = not claims['mfa_verified']
+        token = auth_utils.jwt.encode(
+            claims, 'another-test-key' if denial == 'wrong-key' else auth_utils.SESSION_SECRET,
+            algorithm='HS512' if denial == 'wrong-algorithm' else auth_utils.ALGORITHM,
+        )
+    assert await status_of(token, cookie) in (401, 403)
+    assert (await lineage(original)).generation == 1
+
+
+@pytest.mark.anyio
 async def test_idle_deadline_rejects_even_saved_secret_and_conditional_update(env, frozen_jwt, monkeypatch):
     monkeypatch.setattr(sr, 'SESSION_REFRESH_IDLE_LIFETIME', '7d')
     token, cookie = await open_login(now=env.clock.now)
