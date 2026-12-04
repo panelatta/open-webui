@@ -49,4 +49,6 @@ Regression corrections: explicitly supplied developer messages retain the fork's
 
 `ReasoningSelector.svelte` also needs to tolerate the new initially null model store; otherwise initial browser render can fail before model discovery completes.
 
+Browser session boundary: only `POST /api/v1/auths/refresh` can exchange an expired signed access token plus its current per-login cookie. `SESSION_REFRESH_IDLE_LIFETIME` defaults to the access lifetime; require access ≤ idle ≤ absolute. Each successful rotation restarts idle, never the absolute deadline. Keep ordinary API, OAuth handoff and socket expiry strict. Preserve visit recovery before startup identity reads and local-only automatic expiry; native device sessions are a separate protocol.
+
 `ba135f202611` joins the two prior migration heads without data operations. The official `5e7a2c9d4b13` revision does change data: it materializes message history in rows and removes `history`/`messages` from the chat blob. Test this on independent copies and restore from a pre-cutover snapshot for rollback. Do not run downgraded code on the converted production database.
