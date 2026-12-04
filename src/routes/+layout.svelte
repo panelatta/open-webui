@@ -752,6 +752,7 @@
 	};
 
 	let serverClockOffset = 0;
+	let lastExpiryConfirmationAt = 0;
 	const localNowSeconds = () => Math.floor(Date.now() / 1000);
 	const serverNowSeconds = () => localNowSeconds() + serverClockOffset;
 	/** @type {typeof fetch | null} */
@@ -872,8 +873,11 @@
 		if (window.tether) {
 			const token = localStorage.token;
 			const claims = decodeJwtClaims(token);
-			if (token && claims?.exp && serverNowSeconds() >= claims.exp - expiryBuffer(claims)) {
+			const exp = claims?.exp ?? $user?.expires_at;
+			if (token && exp && serverNowSeconds() >= exp - expiryBuffer(claims)) {
 				try { if (await renewTetherSession()) return; } catch { return; }
+				if (localNowSeconds() - lastExpiryConfirmationAt < 60) return;
+				lastExpiryConfirmationAt = localNowSeconds();
 				if (await confirmSessionExpired(token)) clearExpiredSession(token);
 			}
 			return;
@@ -1068,7 +1072,8 @@
 			bc.postMessage('active'); // Notify other tabs that this tab is active
 
 			// Check token expiry when the tab becomes active
-			if ($user) void checkTokenExpiry(true);
+			if (retryStartup && navigator.onLine && !authTransition()) location.reload();
+			else if ($user) void checkTokenExpiry(true);
 
 			if ($socket && !$socket.connected) {
 				scheduleDisconnectToast();
@@ -1140,7 +1145,17 @@
 		};
 		window.addEventListener('beforeunload', beforeUnloadHandler);
 
-		const startupRecovery = document.visibilityState === 'visible' ? recovery.check(true) : null;
+		const startupRecovery = recovery.startup(() => {
+			if (document.visibilityState === 'visible') return null;
+			return new Promise((resolve) => {
+				const visible = () => {
+					if (document.visibilityState !== 'visible') return;
+					document.removeEventListener('visibilitychange', visible);
+					resolve();
+				};
+				document.addEventListener('visibilitychange', visible);
+			});
+		});
 		if (startupRecovery) await startupRecovery;
 		const token = localStorage.token;
 		const sessionUserRequest = token && !authTransition() ? getSessionUser(token) : null;

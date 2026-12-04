@@ -221,19 +221,25 @@ export function createSessionRecovery(io: RecoveryIO) {
 		if (current(token)) io.clear(token);
 	});
 
+	const check = (visit: boolean): Promise<void> | null => {
+		const token = stored();
+		if (!token || !current(token) || !eligible(token, visit)) return null;
+		if (visit) visited = token;
+		return rotate(token).then(() => {
+			const claims = decodeJwtClaims(token);
+			if (current(token) && claims?.jti && halted(claims.jti) && io.serverNow() >= (claims.exp ?? Infinity)) {
+				return recheck(token);
+			}
+		});
+	};
 	return {
 		activity: () => { activity = io.now(); },
-		recheck,
-		check(visit: boolean): Promise<void> | null {
+		recheck, check,
+		startup(waitForVisit: () => Promise<void> | null): Promise<void> | null {
 			const token = stored();
-			if (!token || !current(token) || !eligible(token, visit)) return null;
-			if (visit) visited = token;
-			return rotate(token).then(() => {
-				const claims = decodeJwtClaims(token);
-				if (current(token) && claims?.jti && halted(claims.jti) && io.serverNow() >= (claims.exp ?? Infinity)) {
-					return recheck(token);
-				}
-			});
+			if (!token || !current(token) || !eligible(token, true)) return null;
+			const waiting = waitForVisit();
+			return waiting ? waiting.then(() => current(token) ? check(true) ?? undefined : undefined) : check(true);
 		}
 	};
 }

@@ -144,6 +144,19 @@ describe('browser recovery coordination', () => {
 		await Promise.all([createSessionRecovery(io).check(true), createSessionRecovery(io).check(true)]);
 		expect(io.refresh).toHaveBeenCalledTimes(1);
 	});
+	it('only gates cold prefetch for a due token, then reads the final identity on becoming visible', async () => {
+		const { state, io, entries, recovery } = browser();
+		let visible!: () => void;
+		const wait = vi.fn(() => new Promise<void>((resolve) => { visible = resolve; }));
+		state.now = 10;
+		expect(recovery.startup(wait)).toBeNull();
+		expect(wait).not.toHaveBeenCalled();
+		state.now = 259200;
+		const beforeIdentity = recovery.startup(wait)!.then(() => entries.get('token'));
+		expect(io.refresh).not.toHaveBeenCalled();
+		visible();
+		expect(await beforeIdentity).toBe(next);
+	});
 	it('without locks, a conflict waits for the shared token, not a sign-out or a resend', async () => {
 		const { io, recovery, entries } = browser();
 		io.refresh.mockResolvedValueOnce({ status: 409, data: { refreshed: false, token: '' }, retryAfter: null });
