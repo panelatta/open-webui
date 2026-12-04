@@ -46,6 +46,7 @@ from starsessions.stores.redis import RedisStore
 
 from open_webui.utils.machines import machine_id_of, normalize_machine_id
 from open_webui.config import (
+    ENABLE_NATIVE_SESSIONS,
     BYPASS_ADMIN_ACCESS_CONTROL,
     CACHE_DIR,
     CORS_ALLOW_ORIGIN,
@@ -2728,8 +2729,11 @@ async def get_app_config(request: Request):
         },
         'features': {
             'slim': USE_SLIM,
-            'auth_sessions': True,
-            'tether': ENABLE_WEBSOCKET_SUPPORT and (UVICORN_WORKERS == 1 or bool(REDIS_URL)),
+            'auth_sessions': ENABLE_NATIVE_SESSIONS,
+            # Tether authenticates with a native session, so it needs them enabled.
+            'tether': ENABLE_NATIVE_SESSIONS
+            and ENABLE_WEBSOCKET_SUPPORT
+            and (UVICORN_WORKERS == 1 or bool(REDIS_URL)),
             # Public: required by login/signup page pre-auth
             'auth': WEBUI_AUTH,
             'auth_trusted_header': bool(WEBUI_AUTH_TRUSTED_EMAIL_HEADER),

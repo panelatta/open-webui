@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request
+from open_webui.config import ENABLE_NATIVE_SESSIONS
 from open_webui.models.auth_sessions import AuthSession, AuthSessions
 from open_webui.models.config import Config
 from open_webui.models.users import Users
@@ -26,7 +27,15 @@ from open_webui.utils.misc import parse_duration
 from open_webui.utils.rate_limit import RateLimiter
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-router = APIRouter(route_class=MfaRoute)
+
+async def native_sessions_enabled():
+    # A router dependency rather than leaving the router unmounted: every path below answers
+    # an explicit 404 instead of falling through to other /auths routes.
+    if not ENABLE_NATIVE_SESSIONS:
+        raise HTTPException(404, 'Native sessions are disabled.')
+
+
+router = APIRouter(route_class=MfaRoute, dependencies=[Depends(native_sessions_enabled)])
 limiter = RateLimiter(limit=30, window=60)
 PROOF_KEYS = ('auth_time', 'auth_method', 'session_stamp', 'mfa_verified')
 

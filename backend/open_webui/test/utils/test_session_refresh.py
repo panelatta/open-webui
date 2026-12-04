@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Response
-from sqlalchemy import event, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.requests import Request
 
@@ -657,6 +657,60 @@ async def test_refresh_endpoint_headers(env, client):
     assert ok.headers['cache-control'] == 'no-store'
     cookies = ok.headers.get_list('set-cookie')
     assert any(c.startswith('token=') for c in cookies) and any(c.startswith(sr.REFRESH_COOKIE_PREFIX) for c in cookies)
+
+
+@pytest.mark.anyio
+async def test_native_sessions_follow_the_deployment_switch(env, client, monkeypatch):
+    from open_webui.routers import sessions as native
+
+    monkeypatch.setattr(native, 'Config', FakeConfig)
+    monkeypatch.setitem(FakeConfig.values, 'auth.session_expiry', '90d')
+    token, _ = await open_login()
+    bearer = {'Authorization': f'Bearer {token}', 'Origin': ORIGIN}
+
+    async def native_rows():
+        async with env.makers[0]() as session:
+            return (await session.execute(select(func.count()).select_from(AuthSession))).scalar_one()
+
+    # Upstream default: the browser access token alone opens a renewable long-lived native session.
+    monkeypatch.setattr(native, 'ENABLE_NATIVE_SESSIONS', True)
+    opened = await client.post('/api/v1/auths/sessions', headers=bearer, json={'name': 'device'})
+    assert opened.status_code == 200, opened.text
+    issued = opened.json()
+    assert issued['refresh_expires_at'] - time.time() > 89 * DAY
+    renewed = await client.post('/api/v1/auths/sessions/refresh', json={'refresh_token': issued['refresh_token']})
+    assert renewed.status_code == 200, renewed.text
+    assert await native_rows() == 1
+
+    # Closed: nothing is issued, exchanged or renewed, and earlier native refresh tokens stop working.
+    monkeypatch.setattr(native, 'ENABLE_NATIVE_SESSIONS', False)
+    sid = issued['session_id']
+    callback = 'http://127.0.0.1:8765/callback'
+    calls = [
+        ('post', '/api/v1/auths/sessions', {'headers': bearer, 'json': {'name': 'device'}}),
+        (
+            'post',
+            '/api/v1/auths/sessions/requests',
+            {'json': {'name': 'device', 'redirect_uri': callback, 'state': 's' * 32, 'code_challenge': 'c' * 43}},
+        ),
+        (
+            'post',
+            '/api/v1/auths/sessions/exchange',
+            {'json': {'session_id': sid, 'code': 'x', 'code_verifier': 'v' * 43, 'redirect_uri': callback}},
+        ),
+        ('post', '/api/v1/auths/sessions/refresh', {'json': {'refresh_token': renewed.json()['refresh_token']}}),
+        ('get', '/api/v1/auths/sessions', {'headers': bearer}),
+        ('get', f'/api/v1/auths/sessions/{sid}/request', {'headers': bearer}),
+        ('post', f'/api/v1/auths/sessions/{sid}/authorize', {'headers': bearer}),
+        ('delete', f'/api/v1/auths/sessions/{sid}', {'headers': bearer}),
+    ]
+    for method, path, kwargs in calls:
+        response = await getattr(client, method)(path, **kwargs)
+        assert response.status_code == 404, (method, path, response.status_code, response.text)
+        assert response.json()['detail'] == 'Native sessions are disabled.', (method, path)
+    assert await native_rows() == 1
+    # The browser session itself is unaffected.
+    assert (await client.get('/api/v1/auths/', headers=bearer)).status_code == 200
 
 
 @pytest.mark.anyio

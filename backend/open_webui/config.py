@@ -2604,6 +2604,11 @@ ENABLE_SESSION_REFRESH = os.getenv('ENABLE_SESSION_REFRESH', 'false').lower() ==
 SESSION_MAX_LIFETIME = os.getenv('SESSION_MAX_LIFETIME', '30d')
 SESSION_REFRESH_IDLE_LIFETIME = os.getenv('SESSION_REFRESH_IDLE_LIFETIME')
 
+# Native client sessions (/api/v1/auths/sessions, used by Tether) turn any valid browser
+# access token into a renewable auth.session_expiry session. On by default as upstream;
+# a deployment without native clients can close issuance, exchange and renewal.
+ENABLE_NATIVE_SESSIONS = os.getenv('ENABLE_NATIVE_SESSIONS', 'true').lower() == 'true'
+
 ####################################
 # OAuth config
 
