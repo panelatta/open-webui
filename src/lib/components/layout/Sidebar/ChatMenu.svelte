@@ -20,6 +20,8 @@
 	import { saveChatPdf, saveTextPdf } from '$lib/utils/pdf';
 	import { getOutputText } from '$lib/components/chat/Messages/structuredOutput';
 	import ArchiveBoxIcon from '$lib/components/icons/ArchiveBox.svelte';
+	import BrainSlashIcon from '$lib/components/icons/BrainSlash.svelte';
+	import CheckIcon from '$lib/components/icons/Check.svelte';
 	import CopyIcon from './icons/Copy.svelte';
 	import DownloadIcon from './icons/Download.svelte';
 	import EditPencilIcon from './icons/EditPencil.svelte';
@@ -48,6 +50,9 @@
 	export let chatId = '';
 	export let archived = false;
 	export let readonly = false;
+	/** Fork: whether the chat is kept out of the memory system; no handler hides the item. */
+	export let memoryExcluded = false;
+	export let memoryExcludedHandler: ((value: boolean) => void) | null = null;
 
 	let show = false;
 	let pinned = false;
@@ -320,6 +325,22 @@
 							</button>
 						{/each}
 					</DropdownSub>
+				{/if}
+
+				{#if memoryExcludedHandler}
+					<button
+						role="menuitemcheckbox"
+						aria-checked={memoryExcluded}
+						draggable="false"
+						class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 w-full"
+						on:click={() => {
+							memoryExcludedHandler?.(!memoryExcluded);
+						}}
+					>
+						<BrainSlashIcon className="size-3.5" strokeWidth="1.5" />
+						<div class="flex flex-1 items-center">{$i18n.t('chat.memoryExcluded.label')}</div>
+						{#if memoryExcluded}<CheckIcon className="size-3.5 shrink-0" strokeWidth="2" />{/if}
+					</button>
 				{/if}
 
 				{#if $visibleControls['chat.archive']}

@@ -126,6 +126,7 @@
 	import CommandSuggestionList from './MessageInput/CommandSuggestionList.svelte';
 	import Knobs from '../icons/Knobs.svelte';
 	import CodeBrackets from '../icons/CodeBrackets.svelte';
+	import BrainSlash from '../icons/BrainSlash.svelte';
 	import ValvesModal from '../workspace/common/ValvesModal.svelte';
 	import Note from '../icons/Note.svelte';
 	import AskUserCard from './AskUserCard.svelte';
@@ -269,6 +270,12 @@
 	export let selectedVideoModelId = '';
 	export let webSearchEnabled = false;
 	export let codeInterpreterEnabled = false;
+	// Fork: "keep out of memory". 'draft' offers the switch for a chat that has no id yet;
+	// 'saved' only shows the state of a saved chat that is kept out (its menu turns it on).
+	export let memoryExcluded = false;
+	export let memoryExcludedControl: 'draft' | 'saved' | null = null;
+	export let memoryExcludedBusy = false;
+	export let onMemoryExcludedChange: ((value: boolean) => void) | null = null;
 	export let toolApprovalMode = 'full';
 	export let onToolApprovalModeChange: Function = () => {};
 
@@ -372,7 +379,9 @@
 		videoGenerationEnabled,
 		selectedVideoModelId,
 		webSearchEnabled,
-		codeInterpreterEnabled
+		codeInterpreterEnabled,
+		// Fork: an unsent chat's "keep out of memory" choice is saved with its draft.
+		memoryExcluded: memoryExcludedControl === 'draft' && memoryExcluded
 	};
 
 	$: onChange(chatInputDraft);
@@ -2753,6 +2762,37 @@
 												}}
 											>
 												<CodeBrackets className="size-4.5" strokeWidth="1.5" />
+											</button>
+										</Tooltip>
+									{/if}
+
+									<!-- Fork: a new chat can be kept out of the memory system before its first message;
+										a saved chat that is kept out shows it here, where every message is written. -->
+									{#if onMemoryExcludedChange && (memoryExcludedControl === 'draft' || (memoryExcludedControl === 'saved' && memoryExcluded))}
+										<Tooltip
+											content={memoryExcludedControl === 'saved'
+												? $i18n.t('chat.memoryExcluded.tooltipSaved')
+												: memoryExcluded
+													? $i18n.t('chat.memoryExcluded.tooltipDraftOn')
+													: $i18n.t('chat.memoryExcluded.tooltipDraftOff')}
+											placement="top"
+										>
+											<button
+												type="button"
+												aria-label={$i18n.t('chat.memoryExcluded.label')}
+												aria-pressed={memoryExcluded}
+												disabled={memoryExcludedBusy}
+												class="flex h-[1.875rem] shrink-0 items-center gap-1 rounded-full outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-base-300 dark:focus-visible:ring-base-600 disabled:opacity-60 {memoryExcluded
+													? `bg-base-100 text-base-800 hover:bg-base-200/70 dark:bg-base-800 dark:text-base-100 dark:hover:bg-base-700/70 ${$mobile ? 'w-[1.875rem] justify-center' : 'pl-2 pr-2.5'}`
+													: 'w-[1.875rem] justify-center bg-transparent text-base-500 hover:bg-base-100 hover:text-base-700 dark:text-base-400 dark:hover:bg-base-800 dark:hover:text-base-200'}"
+												on:click={() => onMemoryExcludedChange?.(!memoryExcluded)}
+											>
+												<BrainSlash className="size-4 shrink-0" strokeWidth="1.5" />
+												{#if memoryExcluded && !$mobile}
+													<span class="whitespace-nowrap text-xs"
+														>{$i18n.t('chat.memoryExcluded.label')}</span
+													>
+												{/if}
 											</button>
 										</Tooltip>
 									{/if}

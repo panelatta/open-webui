@@ -29,7 +29,7 @@ export const refreshRecentChats = async (token: string = '') => {
 		status: 'active',
 		limit: RECENT_CHATS_LIMIT
 	}).catch(() => [])) as ChatListItem[];
-	recentChatsStore.set((list ?? []).slice(0, RECENT_CHATS_LIMIT));
+	recentChatsStore.set(withMemoryExclusion((list ?? []).slice(0, RECENT_CHATS_LIMIT)));
 };
 
 // Folders with something running, waiting or left open, for the same landing.
@@ -106,12 +106,12 @@ export const refreshChatList = async (
 
 	currentPage = 1;
 	allLoaded = nextChats.length === 0;
-	chatsStore.set(nextChats);
+	chatsStore.set(withMemoryExclusion(nextChats));
 
 	if (options.clearPinned) {
 		pinnedChatsStore.set([]);
 	} else if (options.refreshPinned) {
-		pinnedChatsStore.set(nextPinnedChats ?? []);
+		pinnedChatsStore.set(withMemoryExclusion(nextPinnedChats ?? []));
 	}
 
 	paginationReady = true;
@@ -181,7 +181,7 @@ export const loadNextChatListPage = async (token: string = ''): Promise<ChatList
 
 		const existingIds = new Set((get(chatsStore) ?? []).map((chat) => chat.id));
 		const uniqueChats = nextChats.filter((chat) => !existingIds.has(chat.id));
-		chatsStore.set([...(get(chatsStore) ?? []), ...uniqueChats]);
+		chatsStore.set([...(get(chatsStore) ?? []), ...withMemoryExclusion(uniqueChats)]);
 
 		return { accepted: true, allLoaded };
 	} finally {
@@ -223,6 +223,28 @@ export const setChatReadAt = (chatId: string, lastReadAt: number): boolean => {
 	return found;
 };
 
+// Fork: whether a saved chat is kept out of the memory system, as the server confirmed it on this
+// page. Every open Chat instance and list shows that value without reloading, moving or reordering
+// rows, and a list that was already on its way when it changed cannot put the old value back.
+const memoryExclusionStore = writable<Map<string, boolean>>(new Map());
+export const memoryExclusion = readonly(memoryExclusionStore);
+
+const withMemoryExclusion = <T extends ChatListItem>(items: T[]): T[] => {
+	const confirmed = get(memoryExclusionStore);
+	if (confirmed.size === 0) return items;
+	return items.map((chat) =>
+		confirmed.has(chat.id) ? { ...chat, memory_excluded: confirmed.get(chat.id) } : chat
+	);
+};
+
+export const setChatMemoryExcludedLocally = (chatId: string, excluded: boolean) => {
+	memoryExclusionStore.update((confirmed) => new Map(confirmed).set(chatId, excluded));
+	chatsStore.update((items) => (items ? withMemoryExclusion(items) : items));
+	pinnedChatsStore.update((items) => withMemoryExclusion(items));
+	recentChatsStore.update((items) => (items ? withMemoryExclusion(items) : items));
+	updateFolderChatLists({ id: chatId, memory_excluded: excluded });
+};
+
 export const setAllChatsRead = () => {
 	const updateChat = (chat: ChatListItem) => ({ ...chat, last_read_at: chat.updated_at });
 
@@ -238,4 +260,5 @@ export const resetChatListState = () => {
 	loadingNextPage = false;
 	chatsStore.set(null);
 	pinnedChatsStore.set([]);
+	memoryExclusionStore.set(new Map());
 };

@@ -17,7 +17,9 @@
 		draft,
 		files,
 		context,
-		temporary: chatView?.isTemporary() ?? false
+		temporary: chatView?.isTemporary() ?? false,
+		// Fork: an unsent tab keeps its "keep out of memory" choice when the view is rebuilt.
+		memoryExcluded: chatView?.isMemoryExcludedDraft() ?? false
 	});
 	export let chatId = '';
 	export let streaming = false;
@@ -97,6 +99,7 @@
 		history: convertMessagesToHistory(context),
 		chatFiles: contextFiles(),
 		temporary: initialView?.temporary ?? false,
+		memoryExcluded: initialView?.memoryExcluded ?? false,
 		prompt: draft,
 		files
 	};

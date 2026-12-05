@@ -59,6 +59,9 @@
 
 	import ChatMenu from './ChatMenu.svelte';
 	import DeleteConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
+	import MemoryRestoreConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
+	import BrainSlashIcon from '$lib/components/icons/BrainSlash.svelte';
+	import { saveChatMemoryExcluded } from '$lib/utils/memoryExclusion';
 	import ShareChatModal from '$lib/components/chat/ShareChatModal.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import DragGhost from '$lib/components/common/DragGhost.svelte';
@@ -102,6 +105,8 @@
 	export let updatedAt: number | null = null;
 	export let lastReadAt: number | null = null;
 	export let archived = false;
+	/** Fork: the chat is kept out of the memory system (from the list's `memory_excluded`). */
+	export let memoryExcluded = false;
 	export let active = false;
 	export let pendingApproval = false;
 
@@ -506,6 +511,18 @@
 	});
 
 	let showDeleteConfirm = false;
+	let showMemoryRestoreConfirm = false;
+	// The link's name replaces its content for screen readers, so it carries the mark too.
+	$: linkLabel = memoryExcluded
+		? `${chatTitle || title} (${$i18n.t('chat.memoryExcluded.label')})`
+		: chatTitle || title;
+
+	// Fork: only the chat's owner sees the item. Keeping a chat out applies at once; letting it
+	// back in makes what was said meanwhile usable again, so it asks first.
+	const memoryExcludedHandler = (value: boolean) => {
+		if (value) void saveChatMemoryExcluded(id, true, (key) => $i18n.t(key));
+		else showMemoryRestoreConfirm = true;
+	};
 
 	const chatTitleInputKeydownHandler = async (e: KeyboardEvent) => {
 		// Let Enter and Escape finish IME composition without saving or cancelling the rename.
@@ -648,7 +665,11 @@
 				? 'pr-12'
 				: ''}"
 		>
-			{title}
+			{#if memoryExcluded}<span
+					class="mr-1 inline-block align-[-0.125rem] text-base-400 dark:text-base-500"
+					title={$i18n.t('chat.memoryExcluded.label')}
+					><BrainSlashIcon className="size-3.5" strokeWidth="1.75" /></span
+				>{/if}{title}
 		</div>
 	</div>
 
@@ -672,6 +693,17 @@
 {/snippet}
 
 <ShareChatModal bind:show={showShareChatModal} chatId={id} />
+
+<MemoryRestoreConfirmDialog
+	bind:show={showMemoryRestoreConfirm}
+	title={$i18n.t('chat.memoryExcluded.confirmTitle')}
+	message={$i18n.t('chat.memoryExcluded.confirmBody')}
+	confirmLabel={$i18n.t('chat.memoryExcluded.confirmAction')}
+	cancelLabel={$i18n.t('Cancel')}
+	on:confirm={() => {
+		void saveChatMemoryExcluded(id, false, (key) => $i18n.t(key));
+	}}
+/>
 
 <DeleteConfirmDialog
 	bind:show={showDeleteConfirm}
@@ -793,7 +825,7 @@
 				<a
 					class="flex min-w-0 flex-1 items-center"
 					href="/c/{id}"
-					aria-label={chatTitle || title}
+					aria-label={linkLabel}
 					aria-current={id === $chatId ? 'page' : undefined}
 					on:click={selectChatHandler}
 					draggable="false"
@@ -822,7 +854,7 @@
 					<LinkPreview.Trigger
 						class="flex min-w-0 flex-1 -my-1.5 py-1.5 items-center"
 						href="/c/{id}"
-						aria-label={chatTitle || title}
+						aria-label={linkLabel}
 						aria-current={id === $chatId ? 'page' : undefined}
 						onpointerdown={pressChatHandler}
 						onclick={selectChatHandler}
@@ -916,6 +948,8 @@
 						{readonly}
 						{archived}
 						chatId={id}
+						{memoryExcluded}
+						memoryExcludedHandler={readonly ? null : memoryExcludedHandler}
 						cloneChatHandler={() => {
 							cloneChatHandler(id);
 						}}

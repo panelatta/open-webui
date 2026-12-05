@@ -62,7 +62,13 @@
 		chatRequestQueues,
 		desktopEvent
 	} from '$lib/stores';
-	import { refreshChatList, refreshFolderChatLists, setChatTitle } from '$lib/stores/chatList';
+	import {
+		memoryExclusion,
+		refreshChatList,
+		refreshFolderChatLists,
+		setChatTitle
+	} from '$lib/stores/chatList';
+	import { saveChatMemoryExcluded } from '$lib/utils/memoryExclusion';
 	import { updateFolderById } from '$lib/apis/folders';
 	import {
 		loadFolderDetails,
@@ -175,6 +181,7 @@
 	import EventConfirmDialog from '../common/ConfirmDialog.svelte';
 	import ElicitationDialog from './ElicitationDialog.svelte';
 	import DeleteConfirmDialog from '../common/ConfirmDialog.svelte';
+	import MemoryRestoreConfirmDialog from '../common/ConfirmDialog.svelte';
 	import WebSearchConfirmDialog from '../common/ConfirmDialog.svelte';
 	import Placeholder from './Placeholder.svelte';
 	import Suggestions from './Suggestions.svelte';
@@ -214,6 +221,8 @@
 	const audioQueue = embedded ? writable<AudioQueue | null>(null) : _audioQueue;
 	const temporaryChat = embedded ? writable(false) : _temporaryChat;
 	export const isTemporary = () => get(temporaryChat);
+	/** Fork: the "keep out of memory" choice of a chat that has no id yet. */
+	export const isMemoryExcludedDraft = () => memoryExcludedDraft && !get(chatId);
 	const isTemporaryEnforced = () =>
 		$user?.role !== 'admin' &&
 		!!$user?.permissions?.chat?.temporary &&
@@ -1185,6 +1194,9 @@
 		videoGenerationEnabled = input.videoGenerationEnabled ?? false;
 		selectedVideoModelId = input.selectedVideoModelId ?? '';
 		codeInterpreterEnabled = input.codeInterpreterEnabled ?? false;
+		// Fork: an unsent draft keeps its "keep out of memory" choice with its text. Resetting the
+		// other controls to the model's defaults (no key) leaves the choice alone.
+		if ('memoryExcluded' in input) memoryExcludedDraft = input.memoryExcluded === true;
 	};
 
 	const restoreChatInput = async (storageChatInput: string | null) => {
@@ -1314,6 +1326,7 @@
 		selectedImageModelId = '';
 		videoGenerationEnabled = false;
 		selectedVideoModelId = '';
+		memoryExcludedDraft = false;
 
 		if (chatIdProp) {
 			await loadChat(signal);
@@ -1349,6 +1362,7 @@
 		chatVariables = {};
 		chatFiles = [];
 		files = [];
+		memoryExcludedDraft = false;
 		selectedToolIds = [];
 		selectedSkillIds = [];
 		selectedFilterIds = [];
@@ -1364,6 +1378,7 @@
 		await chatTitle.set('');
 		if (embeddedDraft) {
 			({ selectedModels, params, history, chatFiles, prompt, files } = embeddedDraft);
+			memoryExcludedDraft = embeddedDraft.memoryExcluded === true;
 			branchPointMessageId = history.currentId;
 			await temporaryChat.set(isTemporaryEnforced() || embeddedDraft.temporary);
 		}
@@ -3438,6 +3453,8 @@
 		// resetInput() must stay last: the selected model's defaults override the draft's selection.
 		prompt = '';
 		files = [];
+		// Fork: a new chat starts as an ordinary one unless its own saved draft says otherwise.
+		memoryExcludedDraft = false;
 		const chatInputPrompt = (await restoreChatInput(sessionStorage.getItem(getChatInputKey())))
 			? prompt
 			: null;
@@ -3474,7 +3491,12 @@
 		// No defaults are applied yet, so setDefaults() adds the model's to what was picked.
 		modelDefaults = getChatInputControls();
 		defaultsModelIds = [];
-		if (input) applyChatInputControls(input.controls);
+		// Fork: the snapshot predates the saved draft, so it must not switch a restored choice off.
+		if (input)
+			applyChatInputControls({
+				...input.controls,
+				memoryExcluded: input.controls.memoryExcluded || memoryExcludedDraft
+			});
 		if (selectedModelIds.some((id) => id)) await setDefaults(true);
 		if (signal.aborted) return;
 		// An agent's defaults wait for the machine to list it.
@@ -4488,6 +4510,8 @@
 		if ($selectedFolder && !$chatId && !bridgeRequest) {
 			if (tabs?.openFeatureTab('chat', false, inputContent, inputFiles)) {
 				atSelectedModel = undefined;
+				// Fork: the new tab took the choice with the message; the next chat starts ordinary.
+				memoryExcludedDraft = false;
 				return { status: 'submitted' as const };
 			}
 			prompt = inputContent;
@@ -4909,12 +4933,15 @@
 				_chatId = createTemporaryChatId($socket?.id);
 				await chatId.set(_chatId);
 			}
+			// Fork: a chat kept out of memory must exist with that mark before its first completion,
+			// which would otherwise create an ordinary chat on the server.
 			if (
 				!_chatId &&
 				(tabbed ||
 					context?.currentDirectory ||
 					tabs?.hasTerminalTabs() ||
-					isPerChatMachine(machineId))
+					isPerChatMachine(machineId) ||
+					memoryExcludedDraft)
 			) {
 				_chatId = await initChatHandler(_history);
 			}
@@ -5385,6 +5412,16 @@
 	) => {
 		const responseMessage = _history.messages[responseMessageId];
 		const userMessage = _history.messages[responseMessage.parentId];
+		// Fork: a chat kept out of memory is answered only once the server holds it with that mark.
+		// Without an id the completion would create an ordinary chat, whichever button sent it.
+		if (!_chatId && memoryExcludedDraft && !$temporaryChat) {
+			const message = $i18n.t('chat.memoryExcluded.createFailed');
+			toast.error(message);
+			responseMessage.error = { content: message };
+			responseMessage.done = true;
+			history.messages[responseMessageId] = responseMessage;
+			return null;
+		}
 		const filesystemAttachment = userMessage?.files?.find(
 			(file: any) => file.type === 'filesystem'
 		);
@@ -5946,6 +5983,7 @@
 		let _chatId = $chatId;
 		const selectedFolderId = $selectedFolder?.id ?? draftFolderId;
 		const context = machineContext;
+		const requestMemoryExcluded = memoryExcludedDraft && !$temporaryChat;
 
 		if (!$temporaryChat) {
 			const createdChat = await createNewChat(
@@ -5967,10 +6005,16 @@
 					timestamp: Date.now()
 				},
 				selectedFolderId,
-				chatVariables
+				chatVariables,
+				{ memoryExcluded: requestMemoryExcluded }
 			);
 
 			if (!createdChat?.id) throw new Error($i18n.t('Failed to create chat'));
+			// Fork: never send the first message of a chat the server did not mark as asked.
+			if (requestMemoryExcluded && createdChat.meta?.memory_excluded !== true) {
+				await deleteChatById(localStorage.token, createdChat.id).catch(() => null);
+				throw new Error($i18n.t('chat.memoryExcluded.createFailed'));
+			}
 			if (!Object.values(_history.messages).some((message) => message.role === 'assistant')) {
 				// A refused first message leaves no chat behind.
 				await initializeMachineDirectory(createdChat.id, context).catch(async (error) => {
@@ -6088,7 +6132,9 @@
 		videoGenerationEnabled,
 		selectedVideoModelId,
 		webSearchEnabled,
-		codeInterpreterEnabled
+		codeInterpreterEnabled,
+		// Fork: only a chat that has no id yet carries the choice; a saved chat keeps it on the server.
+		memoryExcluded: memoryExcludedDraft && !$chatId && !$temporaryChat
 	});
 
 	const getChatInputDraft = () => ({
@@ -6195,6 +6241,66 @@
 
 	let showDeleteConfirm = false;
 
+	// Fork: "keep out of memory". A chat without an id carries the choice as a draft; a saved chat
+	// keeps it on the server, and only its owner can change it. Note chats are internal already.
+	let memoryExcludedDraft = false;
+	let memoryExcludedBusy = false;
+	let showMemoryRestoreConfirm = false;
+	let memoryRestoreChatId: string | null = null;
+
+	// The draft switch exists only before the first message: once one is on its way the choice is
+	// fixed. A side chat starts with its parent's messages and the server gives it the parent's mark.
+	$: memoryExcludedControl = (
+		isShared || (embedded && !tabbed) || $temporaryChat || isTemporaryChatId($chatId ?? '')
+			? null
+			: !$chatId
+				? Object.keys(history?.messages ?? {}).length === 0
+					? 'draft'
+					: null
+				: chat?.id === $chatId && (!chat?.user_id || chat.user_id === $user?.id)
+					? 'saved'
+					: null
+	) as 'draft' | 'saved' | null;
+	$: memoryExcluded =
+		memoryExcludedControl === 'draft' ? memoryExcludedDraft : chat?.meta?.memory_excluded === true;
+
+	const commitMemoryExcluded = async (id: string, excluded: boolean) => {
+		memoryExcludedBusy = true;
+		try {
+			await saveChatMemoryExcluded(id, excluded, (key) => $i18n.t(key));
+		} finally {
+			memoryExcludedBusy = false;
+		}
+	};
+
+	const changeMemoryExcluded = async (id: string, excluded: boolean) => {
+		if (!id) return;
+		if (!excluded) {
+			// Letting a chat back in makes what was said while it was kept out usable; ask first.
+			memoryRestoreChatId = id;
+			showMemoryRestoreConfirm = true;
+			return;
+		}
+		await commitMemoryExcluded(id, true);
+	};
+
+	const onMemoryExcludedChange = (value: boolean) => {
+		if (memoryExcludedControl === 'draft') memoryExcludedDraft = value;
+		else if (memoryExcludedControl === 'saved') changeMemoryExcluded($chatId, value);
+	};
+
+	// A value confirmed on this page (here, in the sidebar or in another open chat) wins over a copy
+	// of the chat fetched or cached before it. Only that mark is patched, so a reply that is still
+	// streaming is left alone. Runs again whenever `chat` is replaced.
+	const applyMemoryExclusion = (confirmed: Map<string, boolean>, current: any) => {
+		if (!current?.id || !confirmed.has(current.id)) return;
+		const excluded = confirmed.get(current.id) === true;
+		if ((current.meta?.memory_excluded === true) === excluded) return;
+		const { memory_excluded: _, ...meta } = current.meta ?? {};
+		chat = { ...current, meta: excluded ? { ...meta, memory_excluded: true } : meta };
+	};
+	$: applyMemoryExclusion($memoryExclusion, chat);
+
 	const confirmWebSearch = async () => {
 		const userPrompt = pendingWebSearchPrompt;
 		pendingWebSearchPrompt = null;
@@ -6261,6 +6367,10 @@
 		archiveChatHandler={() => archiveChatHandler($chatId)}
 		deleteChatHandler={() => deleteChatHandler($chatId)}
 		{moveChatHandler}
+		{memoryExcluded}
+		memoryExcludedHandler={memoryExcludedControl === 'saved' && !memoryExcludedBusy
+			? (value: boolean) => changeMemoryExcluded($chatId, value)
+			: null}
 	>
 		<button
 			type="button"
@@ -6417,6 +6527,22 @@
 			webSearchEnabled = false;
 		}
 		pendingWebSearchPrompt = null;
+	}}
+/>
+
+<MemoryRestoreConfirmDialog
+	bind:show={showMemoryRestoreConfirm}
+	title={$i18n.t('chat.memoryExcluded.confirmTitle')}
+	message={$i18n.t('chat.memoryExcluded.confirmBody')}
+	confirmLabel={$i18n.t('chat.memoryExcluded.confirmAction')}
+	cancelLabel={$i18n.t('Cancel')}
+	on:confirm={() => {
+		const id = memoryRestoreChatId;
+		memoryRestoreChatId = null;
+		if (id) void commitMemoryExcluded(id, false);
+	}}
+	on:cancel={() => {
+		memoryRestoreChatId = null;
 	}}
 />
 
@@ -6812,6 +6938,10 @@
 											}
 										}}
 										onWebSearchToggle={handleWebSearchToggle}
+										{memoryExcluded}
+										{memoryExcludedControl}
+										{memoryExcludedBusy}
+										{onMemoryExcludedChange}
 										on:chatVariables={() => {
 											showChatVariablesModal = true;
 										}}
@@ -7025,6 +7155,10 @@
 											}
 										}}
 										onWebSearchToggle={handleWebSearchToggle}
+										{memoryExcluded}
+										{memoryExcludedControl}
+										{memoryExcludedBusy}
+										{onMemoryExcludedChange}
 										on:chatVariables={() => {
 											showChatVariablesModal = true;
 										}}
@@ -7097,6 +7231,10 @@
 									onQueueEdit={editQueuedMessage}
 									onQueueDelete={deleteQueuedMessage}
 									onWebSearchToggle={handleWebSearchToggle}
+									{memoryExcluded}
+									{memoryExcludedControl}
+									{memoryExcludedBusy}
+									{onMemoryExcludedChange}
 									on:chatVariables={() => {
 										showChatVariablesModal = true;
 									}}

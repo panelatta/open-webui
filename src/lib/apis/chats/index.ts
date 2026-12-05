@@ -70,7 +70,8 @@ export const createNewChat = async (
 	token: string,
 	chat: object,
 	folderId: string | null,
-	variables: object | null = null
+	variables: object | null = null,
+	options: { memoryExcluded?: boolean } = {}
 ) => {
 	let error = null;
 
@@ -84,7 +85,8 @@ export const createNewChat = async (
 		body: JSON.stringify({
 			chat: chat,
 			...(variables !== null ? { variables } : {}),
-			folder_id: folderId ?? null
+			folder_id: folderId ?? null,
+			...(options.memoryExcluded ? { memory_excluded: true } : {})
 		})
 	})
 		.then(async (res) => {
@@ -1204,6 +1206,36 @@ export const archiveChatById = async (token: string, id: string) => {
 		.catch((err) => {
 			error = getErrorDetail(err);
 
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
+/** Keeps a saved chat out of the memory system, or lets it back in. Sets the value; it does not toggle. */
+export const setChatMemoryExcluded = async (token: string, id: string, excluded: boolean) => {
+	let error = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/memory-excluded`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		},
+		body: JSON.stringify({ excluded })
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.catch((err) => {
+			error = getErrorDetail(err);
 			console.error(err);
 			return null;
 		});

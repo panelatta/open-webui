@@ -32,6 +32,8 @@
 	import Folder from '$lib/components/icons/Folder.svelte';
 	import Share from '$lib/components/icons/Share.svelte';
 	import ArchiveBox from '$lib/components/icons/ArchiveBox.svelte';
+	import BrainSlash from '$lib/components/icons/BrainSlash.svelte';
+	import Check from '$lib/components/icons/Check.svelte';
 	import GarbageBin from '$lib/components/icons/GarbageBin.svelte';
 	import Messages from '$lib/components/chat/Messages.svelte';
 	import Download from '$lib/components/icons/Download.svelte';
@@ -58,6 +60,9 @@
 	/** Overrides the global temporary chat state for chats with their own (side chats). */
 	export let temporary: boolean | null = null;
 	$: isTemporary = temporary ?? $temporaryChat;
+	/** Fork: whether the chat is kept out of the memory system; no handler hides the item. */
+	export let memoryExcluded = false;
+	export let memoryExcludedHandler: ((value: boolean) => void) | null = null;
 
 	let showFullMessages = false;
 	let show = false;
@@ -338,6 +343,22 @@
 							{/if}
 						{/each}
 					</DropdownSub>
+				{/if}
+
+				{#if memoryExcludedHandler}
+					<button
+						draggable="false"
+						role="menuitemcheckbox"
+						aria-checked={memoryExcluded}
+						class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
+						on:click={() => {
+							memoryExcludedHandler?.(!memoryExcluded);
+						}}
+					>
+						<BrainSlash className="size-3.5" strokeWidth="1.5" />
+						<div class="flex flex-1 items-center">{$i18n.t('chat.memoryExcluded.label')}</div>
+						{#if memoryExcluded}<Check className="size-3.5 shrink-0" strokeWidth="2" />{/if}
+					</button>
 				{/if}
 
 				{#if $visibleControls['chat.archive']}

@@ -1058,6 +1058,7 @@
 										lastReadAt={chat.last_read_at}
 										active={chat.active ?? false}
 										pendingApproval={chat.pending_approval ?? false}
+										memoryExcluded={chat.memory_excluded === true}
 										ownerName={chat.owner_name ?? null}
 										participants={chat.participants ?? []}
 										ownerUserId={folders[folderId]?.showOwnerInfo ||

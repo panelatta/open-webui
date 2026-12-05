@@ -78,6 +78,10 @@
 	export let selectedVideoModelId = '';
 	export let codeInterpreterEnabled = false;
 	export let webSearchEnabled = false;
+	export let memoryExcluded = false;
+	export let memoryExcludedControl: 'draft' | 'saved' | null = null;
+	export let memoryExcludedBusy = false;
+	export let onMemoryExcludedChange: ((value: boolean) => void) | null = null;
 	export let toolApprovalMode = 'full';
 	export let onToolApprovalModeChange: Function = () => {};
 	export let oauthRedirectHandler: Function = () => {};
@@ -203,6 +207,10 @@
 		{onQueueDelete}
 		{askUser}
 		{onWebSearchToggle}
+		{memoryExcluded}
+		{memoryExcludedControl}
+		{memoryExcludedBusy}
+		{onMemoryExcludedChange}
 		on:chatVariables
 		on:submit={(e) => {
 			dispatch('submit', e.detail);
