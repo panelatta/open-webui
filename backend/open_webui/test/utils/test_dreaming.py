@@ -107,7 +107,7 @@ class DreamingJobsTests(IsolatedAsyncioTestCase):
                     insert into user values ('admin', 'admin', 'UTC', '{}', 1);
                     create table model(id, meta);
                     create table memory(id, user_id, type, path, content, meta, created_at, updated_at);
-                    create table chat(id, user_id, title, created_at, updated_at, meta, current_message_id);
+                    create table chat(id, user_id, title, created_at, updated_at, meta, current_message_id, archived);
                     create table api_key(key, user_id, updated_at);
                 ''')
             connection.close()

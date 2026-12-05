@@ -17,7 +17,8 @@ run otherwise ends in a proposal file for review.
 profile       Distils the profile of a scope from its conversations. Each conversation is
               digested once into dated facts (cached in the state database); the facts are
               then folded into the profile oldest first, so newer information wins. The
-              result is stored as ``profile/<NN-title>`` memory rows of that scope.
+              result is stored as ``profile/<NN-title>`` memory rows of that scope. Archived
+              conversations are left out, as they are from history search.
 consolidate   Merges duplicate and overlapping memories of a scope and dates what is time-bound:
               context memories (what the post-chat extractor wrote) by default, saved memories
               (what `bio` wrote) with ``--type user``. A merged memory keeps the id and creation
@@ -274,10 +275,16 @@ class Source:
         return scopes
 
     def chats(self, scope: str) -> list[dict]:
+        """The conversations of a scope that the profile may draw on.
+
+        Archived ones stay out, as they do in history search: once a conversation is archived its
+        digest is no longer folded, and unarchiving it brings it back.
+        """
         chat_scopes = self.chat_scopes()
         chats = []
         for row in self.db.execute(
-            'select id, title, created_at, updated_at, meta, current_message_id from chat where user_id = ?',
+            'select id, title, created_at, updated_at, meta, current_message_id from chat '
+            'where user_id = ? and archived = 0',
             (self.user_id,),
         ):
             if chat_scopes.get(row['id'], GLOBAL_SCOPE) != scope:
@@ -463,7 +470,7 @@ class State:
         """Digests of this user in this scope, limited to ``chat_ids`` when given.
 
         Passing the conversations that are in the scope right now drops digests of conversations
-        that were deleted or have moved to another scope since they were digested.
+        that were deleted, archived or have moved to another scope since they were digested.
         """
         rows = self.db.execute('select * from digest where scope = ? and user_id = ?', (scope, self.user_id))
         return {row['chat_id']: row for row in rows if chat_ids is None or row['chat_id'] in chat_ids}

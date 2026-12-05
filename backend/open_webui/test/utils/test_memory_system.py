@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from datetime import timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -685,3 +686,26 @@ def test_dream_consolidation_selects_saved_or_context_memories():
     assert [row['id'] for row in dream.scope_context_rows(source, 'global')] == ['c1']
     assert [row['id'] for row in dream.scope_context_rows(source, 'global', 'user')] == ['u1']
     assert [row['id'] for row in dream.scope_context_rows(source, 'pastor', 'user')] == ['p1']
+
+
+def test_dream_profile_leaves_archived_conversations_out(tmp_path):
+    db = tmp_path / 'webui.db'
+    with sqlite3.connect(db) as connection:
+        connection.executescript("""
+            create table user(id, role, timezone, settings);
+            insert into user values ('u', 'admin', 'UTC', '{}');
+            create table model(id, meta);
+            create table chat(id, user_id, title, created_at, updated_at, meta, current_message_id, archived);
+            insert into chat values ('open', 'u', 'a', 1, 5, '{}', null, 0);
+            insert into chat values ('archived', 'u', 'b', 1, 5, '{}', null, 1);
+            insert into chat values ('archived-later', 'u', 'c', 1, 5, '{}', null, 1);
+        """)
+    connection.close()
+    source = dream.Source(str(db))
+    assert [chat['id'] for chat in source.chats('global')] == ['open']
+
+    state = dream.State(str(tmp_path / 'state'), 'u')
+    # Digested while it was still open: its facts must not be folded once it is archived.
+    state.save_digest({'id': 'archived-later', 'updated_at': 5}, 'global', '2026-12-01', 'm', [{'text': 'x'}])
+    assert [chat['id'] for chat in dream.pending_chats(source, state, 'global', None)] == ['open']
+    assert state.digests('global', {chat['id'] for chat in source.chats('global')}) == {}
