@@ -10,6 +10,7 @@ from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.memory_system.history import current_memory_exclusion
 from open_webui.utils.misc import get_content_from_message, get_last_user_message_item
 
 log = logging.getLogger(__name__)
@@ -577,6 +578,9 @@ async def review_memory_after_turn(
     if user.role != 'admin' and not await has_permission(user.id, 'features.memories', config.get('user.permissions')):
         return
 
+    # Fork: a queued review must also recheck before writing.
+    if await current_memory_exclusion(metadata.get('chat_id')) is not False:
+        return
     task = asyncio.create_task(
         _review_memory(
             request=request,
@@ -646,7 +650,7 @@ async def _review_memory(
         existing_text='\n'.join(existing_lines) if existing_lines else '(none)',
         transcript='\n\n'.join(transcript_lines),
     )
-    if operations:
+    if operations and await current_memory_exclusion(metadata.get('chat_id')) is False:
         from open_webui.routers.memories import UpdateMemoriesForm, update_memories
 
         await update_memories(request, UpdateMemoriesForm(operations=operations, source='background_review'), user)

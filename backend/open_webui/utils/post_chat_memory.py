@@ -17,6 +17,7 @@ from open_webui.routers.memories import (
 )
 from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.chat_id import is_saved_chat_id
+from open_webui.utils.memory_system.history import current_memory_exclusion
 from open_webui.utils.memory_system.scope import (
     is_profile_memory,
     memory_scope,
@@ -334,6 +335,17 @@ async def run_post_chat_memory_extractor(
 
     explicit_memory = _explicit_memory_request(messages)
 
+    async def explicit_only(excluded):
+        added = 0
+        if excluded and explicit_memory:
+            added = int(await _add_memory_content(request, user, explicit_memory, scope=scope))
+        return {'added': added, 'updated': 0}
+
+    # Fork: never send excluded turns through retrieval or extraction.
+    excluded = await current_memory_exclusion(chat_id)
+    if excluded is not False:
+        return await explicit_only(excluded)
+
     models = request.app.state.MODELS or {}
     extractor_model_id = _select_extractor_model_id(model, models, config)
     if not extractor_model_id:
@@ -386,6 +398,9 @@ async def run_post_chat_memory_extractor(
                 log.debug(f'Post-chat explicit memory fallback failed: {fallback_error}')
         return {'added': 0, 'updated': 0}
 
+    excluded = await current_memory_exclusion(chat_id)
+    if excluded is not False:
+        return await explicit_only(excluded)
     parsed = _extract_json_object(_response_content(response))
 
     if not parsed:

@@ -137,7 +137,7 @@ def test_keep_newest_lines_drops_the_oldest_first():
     assert context.keep_newest_lines(lines, 1000) == lines
 
 
-def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conversations=(), config=None):
+def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conversations=(), config=None, excluded=False):
     values = dict(context.DEFAULTS)
     values['memories.user_char_limit'] = 20000
     values.update(config or {})
@@ -155,6 +155,7 @@ def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conve
     monkeypatch.setattr(context, 'private_model_scopes', AsyncMock(return_value={}))
     monkeypatch.setattr(context, 'private_chat_scopes', AsyncMock(return_value={}))
     monkeypatch.setattr(context, 'mark_chat_scope', calls.mark)
+    monkeypatch.setattr(context, 'current_memory_exclusion', AsyncMock(return_value=excluded))
     monkeypatch.setattr(context, 'recent_conversations', calls.recent)
     import open_webui.routers.memories as memories_router
 
@@ -675,6 +676,26 @@ def test_memory_guidance_is_given_only_to_a_model_that_can_save(monkeypatch):
     assert context.GUIDANCE_HEADING not in text
 
 
+@pytest.mark.parametrize('guidance', ['', 'Save book preferences.'])
+def test_exclusion_guidance_and_repeated_switches(monkeypatch, guidance):
+    config = {'memories.personal_context.bio.guidance': guidance}
+    def render(excluded, sent='', model=PLAIN):
+        return _build(monkeypatch, model, excluded=excluded, sent=sent, config=config,
+                      recalled=['gc'], conversations=RECENT)[0]
+
+    first = render(True)
+    assert context.EXCLUDED_GUIDANCE in first and context.GUIDANCE_INTRO not in first
+    assert not guidance or guidance not in first
+    assert all(section in first for section in (
+        context.SAVED_HEADING, context.PROFILE_HEADING, context.RELEVANT_HEADING, context.RECENT_HEADING))
+    assert render(True, first) == ''
+    restored = render(False, first)
+    assert (guidance or context.RESTORED_GUIDANCE) in restored and context.PROFILE_HEADING not in restored
+    assert render(False, first + restored) == ''
+    assert context.EXCLUDED_GUIDANCE in render(True, first + restored)
+    assert context.GUIDANCE_HEADING not in render(True, model=PASTOR)
+
+
 def test_dream_consolidation_selects_saved_or_context_memories():
     rows = [
         {'id': 'u1', 'type': 'user', 'path': None, 'content': 'a', 'created_at': 2},
@@ -699,6 +720,7 @@ def test_dream_profile_leaves_archived_conversations_out(tmp_path):
             insert into chat values ('open', 'u', 'a', 1, 5, '{}', null, 0);
             insert into chat values ('archived', 'u', 'b', 1, 5, '{}', null, 1);
             insert into chat values ('archived-later', 'u', 'c', 1, 5, '{}', null, 1);
+            insert into chat values ('excluded', 'u', 'd', 1, 5, '{"memory_excluded":1}', null, 0);
         """)
     connection.close()
     source = dream.Source(str(db))
@@ -709,3 +731,7 @@ def test_dream_profile_leaves_archived_conversations_out(tmp_path):
     state.save_digest({'id': 'archived-later', 'updated_at': 5}, 'global', '2026-12-01', 'm', [{'text': 'x'}])
     assert [chat['id'] for chat in dream.pending_chats(source, state, 'global', None)] == ['open']
     assert state.digests('global', {chat['id'] for chat in source.chats('global')}) == {}
+    for force in (False, True):
+        with pytest.raises(SystemExit, match='source conversation'):
+            dream.apply_profile(source, None, state, {'scope': 'global', 'chat_ids': ['open', 'excluded']},
+                                SimpleNamespace(force=force))

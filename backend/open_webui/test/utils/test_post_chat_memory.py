@@ -37,6 +37,7 @@ def _run(
     user_message='I like tea.',
     env_model_ids=None,
     features=None,
+    excluded=False,
 ):
     reply = reply or {'updates': [], 'adds': [{'content': 'User likes tea.'}]}
 
@@ -56,6 +57,8 @@ def _run(
     if env_model_ids is not None:
         monkeypatch.setenv('POST_CHAT_MEMORY_EXTRACTOR_MODEL_IDS', env_model_ids)
     monkeypatch.setattr(post_chat_memory.Config, 'get', calls.config)
+    policy = AsyncMock(side_effect=excluded) if isinstance(excluded, list) else AsyncMock(return_value=excluded)
+    monkeypatch.setattr(post_chat_memory, 'current_memory_exclusion', policy)
     monkeypatch.setattr(post_chat_memory, 'generate_chat_completion', calls.completion)
     monkeypatch.setattr(post_chat_memory, 'update_memories', calls.update)
     monkeypatch.setattr(post_chat_memory, 'query_memory', calls.query)
@@ -83,6 +86,23 @@ def _run(
 
 def _operations(calls):
     return [call.args[1].operations[0] for call in calls.update.await_args_list]
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_excluded_turn_never_calls_extractor_or_retrieval(monkeypatch, explicit):
+    result, calls = _run(monkeypatch, excluded=True, user_message='记住 X' if explicit else 'I like tea.')
+    calls.completion.assert_not_awaited()
+    calls.query.assert_not_awaited()
+    assert result == {'added': int(explicit), 'updated': 0}
+    assert [(op.content, op.path) for op in _operations(calls)] == (
+        [('User 明确要求记住：X', '@pastor')] if explicit else [])
+
+
+def test_extractor_discards_automatic_results_if_excluded_while_waiting(monkeypatch):
+    result, calls = _run(monkeypatch, excluded=[False, True])
+    calls.completion.assert_awaited_once()
+    calls.update.assert_not_awaited()
+    assert result == {'added': 0, 'updated': 0}
 
 
 def test_extractor_writes_into_the_model_scope(monkeypatch):

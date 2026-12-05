@@ -1776,6 +1776,7 @@ async def search_chats(
         chats = await Chats.get_chats_by_user_id_and_search_text(
             user_id=user_id,
             search_text=query,
+            for_memory=True,
             include_archived=False,
             skip=0,
             limit=count * 3,  # Fetch more for filtering
@@ -1843,7 +1844,7 @@ async def view_chat(
     try:
         user_id = __user__.get('id')
 
-        chat = await Chats.get_chat_by_id_and_user_id(chat_id, user_id)
+        chat = await Chats.get_chat_by_id_and_user_id(chat_id, user_id, for_memory=True)
 
         if not chat:
             return JSONCodec.dumps({'error': 'Chat not found or access denied'})

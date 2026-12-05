@@ -18,6 +18,7 @@ from open_webui.models.users import UserModel, Users
 from open_webui.tasks import create_task, has_active_tasks, list_task_ids_by_item_id
 from open_webui.utils.auth import VERIFIED_USER_ROLES, create_token
 from open_webui.utils.chat_id import is_saved_chat_id
+from open_webui.utils.memory_system.history import current_memory_exclusion
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import (
     add_or_update_system_message,
@@ -721,6 +722,8 @@ async def delegate(
             chat_id,
             user.id,
             ChatForm(
+                # Fork: delegated context retains its parent's write policy.
+                memory_excluded=await current_memory_exclusion(parent_chat_id) is not False,
                 chat={
                     'id': chat_id,
                     'title': title,

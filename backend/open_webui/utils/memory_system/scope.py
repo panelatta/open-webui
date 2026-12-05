@@ -28,6 +28,11 @@ INVALID_SCOPE = '_invalid'
 _SCOPE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 
 
+def is_memory_excluded(meta) -> bool:
+    # Fork: JSON true and numeric 1 both exclude a source.
+    return isinstance(meta, dict) and meta.get('memory_excluded') == 1
+
+
 def normalize_scope(value) -> str:
     """Scope name from model configuration. Anything unusable falls back to global."""
     text = str(value or '').strip().lower().lstrip(SCOPE_MARKER)

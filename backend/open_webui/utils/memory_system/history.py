@@ -188,6 +188,18 @@ async def private_chat_scopes(user_id: str, model_scopes: dict[str, str]) -> dic
     return scopes
 
 
+async def current_memory_exclusion(chat_id: str | None) -> bool | None:
+    # Fork: None means a saved source disappeared; never authorize a write from it.
+    from open_webui.models.chats import Chats
+    from open_webui.utils.chat_id import is_saved_chat_id
+
+    return await Chats.get_memory_excluded(chat_id) if is_saved_chat_id(chat_id) else False
+
+
+def invalidate_corpus(user_id: str) -> None:
+    _corpus_cache.pop(user_id, None)
+
+
 async def mark_chat_scope(chat_id: str | None, user_id: str, scope: str) -> bool:
     """Record on a saved conversation that it belongs to a private scope. Returns True when it changed."""
     from open_webui.utils.chat_id import is_saved_chat_id
@@ -195,11 +207,9 @@ async def mark_chat_scope(chat_id: str | None, user_id: str, scope: str) -> bool
     if scope == GLOBAL_SCOPE or not is_saved_chat_id(chat_id):
         return False
 
-    from open_webui.internal.db import get_async_db_context
-    from open_webui.models.chats import Chat
+    from open_webui.models.chats import Chats
 
-    async with get_async_db_context() as db:
-        chat = await db.get(Chat, chat_id)
+    async with Chats._chat_transaction(chat_id) as (_, chat):
         if chat is None or chat.user_id != user_id:
             return False
         meta = chat.meta if isinstance(chat.meta, dict) else {}
@@ -207,7 +217,6 @@ async def mark_chat_scope(chat_id: str | None, user_id: str, scope: str) -> bool
             # The first private scope to answer in a conversation keeps it.
             return False
         chat.meta = {**meta, CHAT_SCOPE_META_KEY: scope}
-        await db.commit()
         return True
 
 
@@ -233,7 +242,7 @@ async def recent_conversations(
     """Most recently active conversations in this scope with the user's own messages."""
     from open_webui.internal.db import get_async_db_context
     from open_webui.models.chat_messages import ChatMessage
-    from open_webui.models.chats import Chat
+    from open_webui.models.chats import Chat, memory_source_visible
     from sqlalchemy import select
 
     cutoff = int((now or time.time()) - days * 86400)
@@ -243,26 +252,22 @@ async def recent_conversations(
         in_scope = Chat.id.notin_(list(chat_scopes)) if chat_scopes else None
     else:
         in_scope = Chat.id.in_([chat_id for chat_id, value in chat_scopes.items() if value == scope])
-    conditions = [Chat.user_id == user_id, Chat.archived == False, Chat.updated_at >= cutoff]  # noqa: E712
+    conditions = [Chat.user_id == user_id, memory_source_visible(), Chat.updated_at >= cutoff]
+    if exclude_chat_id:
+        conditions.append(Chat.id != exclude_chat_id)
     if in_scope is not None:
         conditions.append(in_scope)
 
     async with get_async_db_context() as db:
         result = await db.execute(
-            select(Chat.id, Chat.title, Chat.updated_at, Chat.meta)
+            select(Chat.id, Chat.title, Chat.updated_at)
             .where(*conditions)
             .order_by(Chat.updated_at.desc())
-            .limit(max_chats + 20)
+            .limit(max_chats)
         )
         chats = []
-        for chat_id, title, updated_at, meta in result.all():
-            if chat_id == exclude_chat_id or not chat_in_scope(chat_id, scope, chat_scopes):
-                continue
-            if isinstance(meta, dict) and meta.get('internal'):
-                continue
+        for chat_id, title, updated_at in result.all():
             chats.append({'id': chat_id, 'title': title or '', 'timestamp': to_seconds(updated_at), 'messages': []})
-            if len(chats) >= max_chats:
-                break
 
         if not chats:
             return []
@@ -458,8 +463,7 @@ def rank_conversations(
 def _build_corpus(chat_rows: list, message_rows: list) -> tuple[list[tuple], dict[str, dict]]:
     chats = {
         chat_id: {'title': title or '', 'updated_at': to_seconds(updated_at)}
-        for chat_id, title, updated_at, meta in chat_rows
-        if not (isinstance(meta, dict) and meta.get('internal'))
+        for chat_id, title, updated_at in chat_rows
     }
     messages = []
     for message_id, chat_id, created_at, content in message_rows:
@@ -481,7 +485,7 @@ async def load_corpus(user_id: str) -> tuple[list[tuple], dict[str, dict]]:
     """
     from open_webui.internal.db import get_async_db_context
     from open_webui.models.chat_messages import ChatMessage
-    from open_webui.models.chats import Chat
+    from open_webui.models.chats import Chat, memory_excluded_column, memory_source_visible
     from sqlalchemy import func, select
 
     async with get_async_db_context() as db:
@@ -495,7 +499,8 @@ async def load_corpus(user_id: str) -> tuple[list[tuple], dict[str, dict]]:
                 )
             )
         ).first()
-        fingerprint = (tuple(chat_stats), tuple(message_stats))
+        excluded = await db.scalars(select(Chat.id).where(Chat.user_id == user_id, memory_excluded_column()))
+        fingerprint = (tuple(chat_stats), tuple(message_stats), frozenset(excluded))
 
         cached = _corpus_cache.get(user_id)
         if cached and cached[0] == fingerprint and time.time() - cached[1] < CORPUS_TTL_SECONDS:
@@ -503,16 +508,17 @@ async def load_corpus(user_id: str) -> tuple[list[tuple], dict[str, dict]]:
 
         chat_rows = (
             await db.execute(
-                select(Chat.id, Chat.title, Chat.updated_at, Chat.meta).where(
-                    Chat.user_id == user_id,
-                    Chat.archived == False,  # noqa: E712
-                )
+                select(Chat.id, Chat.title, Chat.updated_at).where(Chat.user_id == user_id, memory_source_visible())
             )
         ).all()
         message_rows = (
             await db.execute(
                 select(ChatMessage.id, ChatMessage.chat_id, ChatMessage.created_at, ChatMessage.content)
-                .where(ChatMessage.user_id == user_id, ChatMessage.role == 'user')
+                .join(Chat, Chat.id == ChatMessage.chat_id)
+                .where(
+                    Chat.user_id == user_id, memory_source_visible(),
+                    ChatMessage.user_id == user_id, ChatMessage.role == 'user',
+                )
                 .order_by(ChatMessage.created_at)
             )
         ).all()
@@ -600,13 +606,13 @@ async def read_conversation(
     """
     from open_webui.internal.db import get_async_db_context
     from open_webui.models.chat_messages import ChatMessage
-    from open_webui.models.chats import Chat
+    from open_webui.models.chats import Chat, memory_source_visible
     from sqlalchemy import select
 
     async with get_async_db_context() as db:
         result = await db.execute(
             select(Chat.id, Chat.title, Chat.created_at, Chat.updated_at, Chat.current_message_id).where(
-                Chat.id == chat_id, Chat.user_id == user_id
+                Chat.id == chat_id, Chat.user_id == user_id, memory_source_visible()
             )
         )
         chat = result.first()

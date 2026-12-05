@@ -48,6 +48,8 @@ from open_webui.models.chats import (
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
+from open_webui.utils.memory_system.history import invalidate_corpus
+from open_webui.utils.memory_system.scope import is_memory_excluded
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
 from open_webui.socket.main import get_event_emitter
@@ -178,6 +180,8 @@ async def chat_responses(chats, db=None) -> list[ChatResponse]:
     responses = []
     for chat in chats:
         response = ChatResponse.model_validate(chat, from_attributes=True)
+        if is_memory_excluded(response.meta):
+            response.meta = {**response.meta, 'memory_excluded': True}
         if chat.id in tags:
             response.meta = {**response.meta, 'tags': [tag['id'] for tag in tags[chat.id]]}
         responses.append(response)
@@ -991,6 +995,10 @@ async def create_new_chat(
 
     try:
         set_message_authors(form_data.chat, user)
+        # Fork: a side chat inherits only from the caller's own source.
+        original = form_data.chat.get('originalChatId')
+        if isinstance(original, str) and original and await Chats.get_memory_excluded(original, user.id, db=db):
+            form_data.memory_excluded = True
         chat = await Chats.insert_new_chat(str(uuid4()), user.id, form_data, db=db)
         await publish_event(
             request,
@@ -1005,6 +1013,24 @@ async def create_new_chat(
     except Exception as e:
         log.exception(e)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.DEFAULT())
+
+
+class MemoryExcludedForm(BaseModel):
+    excluded: bool = Field(strict=True)
+
+
+@router.post('/{id}/memory-excluded', response_model=ChatResponse)
+async def set_chat_memory_excluded(
+    id: str,
+    form_data: MemoryExcludedForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    chat = await Chats.set_memory_excluded(id, user.id, form_data.excluded)
+    if chat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    invalidate_corpus(user.id)
+    return await chat_response(chat, db=db)
 
 
 # Import Chats
@@ -2032,6 +2058,14 @@ class ForkForm(BaseModel):
     message_id: str | None = None
 
 
+async def shared_source_exclusion(shared, db) -> bool:
+    # Fork: keep the authorized snapshot body, but use the live source policy.
+    excluded = await Chats.get_memory_excluded(shared.chat_id, db=db) if shared else None
+    if excluded is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    return excluded
+
+
 @router.post('/{id}/fork', response_model=ChatResponse | None)
 async def fork_chat_by_id(
     request: Request,
@@ -2128,10 +2162,14 @@ async def fork_chat_by_id(
     if folder_id is not None and not await has_folder_write_access(user.id, folder_id, db=db):
         folder_id = None
 
+    excluded = (
+        await shared_source_exclusion(await SharedChats.get_by_id(id, db=db), db)
+        if is_snapshot else is_memory_excluded(chat.meta)
+    )
     fork = await Chats.insert_new_chat(
         str(uuid4()),
         user.id,
-        ChatForm(chat=updated_chat, folder_id=folder_id),
+        ChatForm(chat=updated_chat, folder_id=folder_id, memory_excluded=excluded),
         db=db,
         internal_meta=meta,
     )
@@ -2258,6 +2296,11 @@ async def clone_shared_chat_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
+    meta = dict((await chat_response(chat, db=db)).meta or {})
+    if shared:
+        meta.pop('memory_excluded', None)
+        if await shared_source_exclusion(shared, db):
+            meta['memory_excluded'] = True
     updated_chat = {
         **(await shared_chat_response(chat, user, db=db))['chat'],
         'originalChatId': chat.id,
@@ -2278,7 +2321,7 @@ async def clone_shared_chat_by_id(
             ChatImportForm(
                 **{
                     'chat': updated_chat,
-                    'meta': (await chat_response(chat, db=db)).meta,
+                    'meta': meta,
                     'variables': {},
                     'pinned': chat.pinned,
                     'folder_id': None,

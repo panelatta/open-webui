@@ -73,6 +73,11 @@ _SCOPE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 _ORDER_RE = re.compile(r'^\d+[-_. ]+')
 
 
+def is_memory_excluded(meta) -> bool:
+    # Fork: mirror scope.py without importing the app into this CLI.
+    return isinstance(meta, dict) and meta.get('memory_excluded') == 1
+
+
 def log(message: str) -> None:
     print(f'[{datetime.now().strftime("%H:%M:%S")}] {message}', file=sys.stderr, flush=True)
 
@@ -290,7 +295,8 @@ class Source:
             if chat_scopes.get(row['id'], GLOBAL_SCOPE) != scope:
                 continue
             try:
-                if (json.loads(row['meta'] or '{}') or {}).get('internal'):
+                meta = json.loads(row['meta'] or '{}') or {}
+                if is_memory_excluded(meta) or (isinstance(meta, dict) and meta.get('internal')):
                     continue
             except ValueError:
                 pass
@@ -843,6 +849,9 @@ def profile_stale(existing, proposal):
 
 def apply_profile(source, api, state, proposal, args) -> None:
     scope = proposal['scope']
+    # Fork: force may replace a stale profile, not use a withdrawn source.
+    if set(proposal.get('chat_ids') or []) - {chat['id'] for chat in source.chats(scope)}:
+        raise SystemExit('A source conversation is no longer available. Build a new proposal.')
     existing = profile_rows(source, scope)
     if profile_stale(existing, proposal) and not args.force:
         raise SystemExit(

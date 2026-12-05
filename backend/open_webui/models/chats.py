@@ -23,6 +23,7 @@ from open_webui.models.folders import Folders
 from open_webui.models.tags import Tags, delete_resource_tags, get_tag_id, resource_tag_filter
 from open_webui.tasks import has_active_tasks
 from open_webui.utils.generation_status import merge_generation_status
+from open_webui.utils.memory_system.scope import is_memory_excluded
 from open_webui.utils.misc import get_output_text, sanitize_data_for_db, sanitize_text_for_db
 from open_webui.utils.session_records import has_pending_tool_approval
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -252,6 +253,15 @@ class Chat(Base):  # database table mapping for chat entity
     )
 
 
+def memory_excluded_column():
+    # Fork: a non-null boolean for both visibility checks and list projections.
+    return Chat.meta['memory_excluded'].as_boolean().is_(True).label('memory_excluded')
+
+
+def memory_source_visible():
+    return and_(Chat.archived.is_(False), Chat.meta['internal'].as_boolean().is_not(True), ~memory_excluded_column())
+
+
 class ChatModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)  # allows ORM model binding
     id: str
@@ -318,6 +328,7 @@ class ChatFileModel(BaseModel):
 
 class ChatForm(BaseModel):
     chat: dict
+    memory_excluded: bool = False
     variables: dict | None = None
     folder_id: str | None = None
 
@@ -371,6 +382,7 @@ class ChatAccessResponse(ChatResponse):
 
 class ChatTitleIdResponse(BaseModel):
     id: str
+    memory_excluded: bool = False
     title: str
     updated_at: int
     created_at: int
@@ -726,6 +738,28 @@ class ChatTable:
         if chat_permissions.get('temporary') and chat_permissions.get('temporary_enforced'):
             raise HTTPException(status_code=403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
+    async def get_memory_excluded(
+        self, id: str, user_id: str | None = None, db: AsyncSession | None = None
+    ) -> bool | None:
+        stmt = select(memory_excluded_column()).where(Chat.id == id)
+        if user_id is not None:
+            stmt = stmt.where(Chat.user_id == user_id)
+        async with get_async_db_context(db) as session:
+            return await session.scalar(stmt)
+
+    async def set_memory_excluded(self, id: str, user_id: str, excluded: bool) -> ChatModel | None:
+        # Fork: change only this key, without marking the conversation active or read.
+        async with self._chat_transaction(id) as (session, chat):
+            if chat is None or chat.user_id != user_id:
+                return None
+            meta = dict(chat.meta or {})
+            if excluded and meta.get('memory_excluded') is not True:
+                chat.meta = {**meta, 'memory_excluded': True}
+            elif not excluded and 'memory_excluded' in meta:
+                del meta['memory_excluded']
+                chat.meta = meta
+            return await self._with_history(chat, db=session)
+
     async def insert_new_chat(
         self,
         id: str,
@@ -738,6 +772,9 @@ class ChatTable:
     ) -> ChatModel | None:
         await self.require_chat_creation_permission(user_id, db=db)
         async with get_async_db_context(db) as session:
+            meta = internal_meta or {}
+            if form_data.memory_excluded:
+                meta = {**meta, 'memory_excluded': True}
             chat = ChatModel(
                 **{
                     'id': id,
@@ -747,7 +784,7 @@ class ChatTable:
                     ),
                     'chat': self._clean_null_bytes(form_data.chat),
                     'folder_id': form_data.folder_id,
-                    'meta': internal_meta or {},
+                    'meta': meta,
                     'timer_at': timer_at,
                     'variables': form_data.variables or {},
                     'current_message_id': self.get_current_message_id(form_data.chat),
@@ -1043,7 +1080,8 @@ class ChatTable:
             async with get_async_db_context(db) as session:
                 row = (
                     await session.execute(
-                        select(Chat.title, Chat.updated_at, Chat.created_at).filter_by(id=id, user_id=user_id)
+                        select(Chat.title, Chat.updated_at, Chat.created_at, memory_excluded_column())
+                        .filter_by(id=id, user_id=user_id)
                     )
                 ).one_or_none()
                 if row is None:
@@ -1057,6 +1095,7 @@ class ChatTable:
                     updated_at=row.updated_at,
                     created_at=row.created_at,
                     last_read_at=0,
+                    memory_excluded=row.memory_excluded,
                 )
         except Exception:
             return None
@@ -1612,7 +1651,7 @@ class ChatTable:
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at).filter_by(
+            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, memory_excluded_column()).filter_by(
                 user_id=user_id, archived=True
             )
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
@@ -1649,6 +1688,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
+                        'memory_excluded': chat.memory_excluded,
                         'title': chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
@@ -1690,9 +1730,9 @@ class ChatTable:
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
-                user_id=user_id
-            )
+            stmt = select(
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, memory_excluded_column()
+            ).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
             if not include_archived:
                 stmt = stmt.filter_by(archived=False)
@@ -1726,6 +1766,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
+                        'memory_excluded': chat.memory_excluded,
                         'title': chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
@@ -1761,7 +1802,7 @@ class ChatTable:
             rows = await session.execute(
                 select(
                     Chat.id, Chat.title, Chat.updated_at, Chat.created_at,
-                    Chat.archived, Chat.folder_id, Chat.pinned,
+                    Chat.archived, Chat.folder_id, Chat.pinned, memory_excluded_column(),
                 )
                 .where(*conditions)
                 .order_by(Chat.updated_at.desc(), Chat.id)
@@ -1789,7 +1830,8 @@ class ChatTable:
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
             stmt = select(
-                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived,
+                memory_excluded_column(),
             ).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
 
@@ -1818,6 +1860,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
+                        'memory_excluded': chat.memory_excluded,
                         'title': chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
@@ -1991,11 +2034,14 @@ class ChatTable:
             return None
 
     async def get_chat_by_id_and_user_id(
-        self, id: str, user_id: str, db: AsyncSession | None = None
+        self, id: str, user_id: str, db: AsyncSession | None = None, *, for_memory: bool = False
     ) -> ChatModel | None:
         try:
             async with get_async_db_context(db) as session:
-                result = await session.execute(select(Chat).filter_by(id=id, user_id=user_id))
+                stmt = select(Chat).filter_by(id=id, user_id=user_id)
+                if for_memory:
+                    stmt = stmt.where(memory_source_visible())
+                result = await session.execute(stmt)
                 chat = result.scalars().first()
                 if not chat:
                     return None
@@ -2280,9 +2326,9 @@ class ChatTable:
         self, user_id: str, db: AsyncSession | None = None
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
-                user_id=user_id, pinned=True, archived=False
-            )
+            stmt = select(
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, memory_excluded_column()
+            ).filter_by(user_id=user_id, pinned=True, archived=False)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
             result = await session.execute(stmt.order_by(Chat.updated_at.desc()))
             all_chats = result.all()
@@ -2290,6 +2336,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
+                        'memory_excluded': chat.memory_excluded,
                         'title': chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
@@ -2315,13 +2362,15 @@ class ChatTable:
         skip: int = 0,
         limit: int = 60,
         db: AsyncSession | None = None,
+        *,
+        for_memory: bool = False,
     ) -> list[ChatTitleIdResponse]:
         """
         Search chats without loading their bodies, with pagination applied in SQL.
         """
         search_text = sanitize_text_for_db(search_text).lower().strip()
 
-        if not search_text:
+        if not search_text and not for_memory:
             return await self.get_chat_list_by_user_id(
                 user_id, include_archived, filter={}, skip=skip, limit=limit, db=db
             )
@@ -2364,13 +2413,14 @@ class ChatTable:
 
         async with get_async_db_context(db) as session:
             stmt = select(
-                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, Chat.archived,
+                memory_excluded_column(),
             ).filter(Chat.user_id == user_id)
-            stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
+            stmt = stmt.where(memory_source_visible() if for_memory else Chat.meta['internal'].as_boolean().is_not(True))
 
             if is_archived is not None:
                 stmt = stmt.filter(Chat.archived == is_archived)
-            elif not include_archived:
+            elif not include_archived and not for_memory:
                 stmt = stmt.filter(Chat.archived == False)
 
             if is_pinned is not None:
@@ -2484,7 +2534,9 @@ class ChatTable:
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
             stmt = (
-                select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at)
+                select(
+                    Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, memory_excluded_column()
+                )
                 .filter_by(folder_id=folder_id, user_id=user_id)
                 .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
@@ -2503,6 +2555,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
+                        'memory_excluded': chat.memory_excluded,
                         'title': chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
@@ -2525,7 +2578,10 @@ class ChatTable:
         """Get chats in a folder across ALL users. Returns dicts with user_id."""
         async with get_async_db_context(db) as session:
             stmt = (
-                select(Chat.id, Chat.title, Chat.user_id, Chat.updated_at, Chat.created_at, Chat.last_read_at)
+                select(
+                    Chat.id, Chat.title, Chat.user_id, Chat.updated_at, Chat.created_at, Chat.last_read_at,
+                    memory_excluded_column(),
+                )
                 .filter_by(folder_id=folder_id)
                 .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
@@ -2543,6 +2599,7 @@ class ChatTable:
             return [
                 {
                     'id': chat[0],
+                    'memory_excluded': chat.memory_excluded,
                     'title': chat[1],
                     'user_id': chat[2],
                     'updated_at': chat[3],
@@ -2755,6 +2812,7 @@ class ChatTable:
         for row in rows:
             chat = dict(row)
             meta = chat.pop('meta') or {}
+            chat['memory_excluded'] = is_memory_excluded(meta)
             chat['tags'] = tags.get(chat['id'], [])
             status = meta.get('folder_status')
             chat['status'] = status if status in valid_status_ids else None
@@ -2935,9 +2993,9 @@ class ChatTable:
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
-                user_id=user_id
-            )
+            stmt = select(
+                Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, memory_excluded_column()
+            ).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
             stmt = stmt.filter(resource_tag_filter('chat', Chat.id, [get_tag_id(tag_name)]))
             stmt = stmt.order_by(Chat.updated_at.desc(), Chat.id)
@@ -2953,6 +3011,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
+                        'memory_excluded': chat.memory_excluded,
                         'title': chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],

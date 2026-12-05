@@ -30,6 +30,7 @@ import re
 from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.utils.memory_system.history import (
+    current_memory_exclusion,
     format_ts,
     mark_chat_scope,
     private_chat_scopes,
@@ -77,6 +78,8 @@ DEFAULTS = {
 }
 
 GUIDANCE_HEADING = '# Memory Guidance'
+EXCLUDED_GUIDANCE = '本对话不计入记忆。只有用户明确要求记住时，才调用 `bio`。'
+RESTORED_GUIDANCE = '本对话已恢复计入记忆，按普通对话的规则使用 `bio`。'
 SAVED_HEADING = '# Model Set Context'
 PROFILE_HEADING = '# User Knowledge Memories'
 RELEVANT_HEADING = '# Relevant Context'
@@ -298,8 +301,23 @@ async def build_personal_context(
         )
         relevant_lines = keep_newest_lines(relevant_lines[::-1], config['memories.context_char_limit'])[::-1]
 
+    parts = []
+    chat_id = _current_chat_id(request)
+    if model_layer_enabled(model, 'bio', model_extractor_config(model) is None):
+        excluded = await current_memory_exclusion(chat_id) is not False
+        # Fork: only the last delivered policy matters after repeated switches.
+        _, heading, last_policy = sent.rpartition(f'\n{GUIDANCE_HEADING}\n')
+        was_excluded = bool(heading) and last_policy.startswith(EXCLUDED_GUIDANCE)
+        if first_delivery or excluded != was_excluded:
+            guidance = config['memories.personal_context.bio.guidance']
+            if excluded:
+                parts.append(f'{GUIDANCE_HEADING}\n{EXCLUDED_GUIDANCE}')
+            elif guidance:
+                parts.append(f'{GUIDANCE_HEADING}\n{GUIDANCE_INTRO}\n{guidance}')
+            elif was_excluded:
+                parts.append(f'{GUIDANCE_HEADING}\n{RESTORED_GUIDANCE}')
+
     if not first_delivery:
-        parts = []
         new_saved = unsent(saved_lines, sent)
         if new_saved:
             parts.append(f'{SAVED_HEADING} (new or changed)\n' + '\n'.join(new_saved))
@@ -310,16 +328,10 @@ async def build_personal_context(
             return ''
         return f'{open_tag}\n' + '\n\n'.join(parts) + f'\n{MEMORY_CONTEXT_CLOSE}'
 
-    chat_id = _current_chat_id(request)
     if scope != GLOBAL_SCOPE:
         # Remember that this conversation belongs to the scope, independently of the model's later fate.
         await mark_chat_scope(chat_id, user.id, scope)
 
-    parts = []
-    guidance = config['memories.personal_context.bio.guidance']
-    # Only for a model that can act on it: the same rule that decides whether it gets the `bio` tool.
-    if guidance and model_layer_enabled(model, 'bio', model_extractor_config(model) is None):
-        parts.append(f'{GUIDANCE_HEADING}\n{GUIDANCE_INTRO}\n{guidance}')
     if saved_lines:
         parts.append(f'{SAVED_HEADING}\n{SAVED_INTRO}\n' + '\n'.join(saved_lines))
 
