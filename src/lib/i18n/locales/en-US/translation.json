@@ -4401,6 +4401,8 @@
 	"settings.personal.interface.chatDirection.label": "Chat Direction",
 	"settings.personal.interface.chatHoverPreviews.description": "Show a floating preview of recent messages when hovering a chat in the sidebar.",
 	"settings.personal.interface.chatHoverPreviews.label": "Chat Hover Previews",
+	"settings.personal.interface.chatImageThumbnails.description": "Show images in messages as small thumbnails; click one to open the full image.",
+	"settings.personal.interface.chatImageThumbnails.label": "Show Chat Images as Thumbnails",
 	"settings.personal.interface.chatTagsAutoGeneration.description": "Generate tags for chats automatically.",
 	"settings.personal.interface.chatTagsAutoGeneration.label": "Chat Tags Auto-Generation",
 	"settings.personal.interface.compressImagesInChannels.description": "Apply image compression to channel uploads too.",

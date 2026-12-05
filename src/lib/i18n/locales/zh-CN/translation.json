@@ -4389,6 +4389,8 @@
 	"settings.personal.interface.chatDirection.label": "对话显示方向",
 	"settings.personal.interface.chatHoverPreviews.description": "在侧边栏悬停对话时显示近期消息的浮动预览。",
 	"settings.personal.interface.chatHoverPreviews.label": "对话悬停预览",
+	"settings.personal.interface.chatImageThumbnails.description": "消息中的图片先显示为小缩略图，点击后再查看大图。",
+	"settings.personal.interface.chatImageThumbnails.label": "聊天图片显示为缩略图",
 	"settings.personal.interface.chatTagsAutoGeneration.description": "自动为对话生成标签。",
 	"settings.personal.interface.chatTagsAutoGeneration.label": "自动生成对话标签",
 	"settings.personal.interface.compressImagesInChannels.description": "同时对频道上传的图片进行压缩。",

@@ -139,7 +139,7 @@
 						class="text-xs text-base-400">Image unavailable: {token.text}</span
 					>{/if}
 			{/await}
-		{:else}<Image src={token.href} alt={token.text} allowExternal={true} />{/if}
+		{:else}<Image src={token.href} alt={token.text} allowExternal={true} thumbnail />{/if}
 	{:else if token.type === 'strong'}
 		<strong
 			><svelte:self id={`${id}-strong`} tokens={token.tokens} {sourceIds} {onSourceClick} /></strong

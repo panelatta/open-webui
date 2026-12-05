@@ -148,7 +148,7 @@
 				resolveToolCall(displayItem.call.call_id ?? displayItem.call.id ?? '', approved)}
 		/>
 	{:else if displayItem.type === 'image'}
-		<Image src={displayItem.src} alt={$i18n.t('Generated Image')} />
+		<Image src={displayItem.src} alt={$i18n.t('Generated Image')} thumbnail />
 	{:else if displayItem.type === 'detail_group'}
 		<ConsecutiveDetailsGroup
 			id={`${id}-${displayItem.id}`}

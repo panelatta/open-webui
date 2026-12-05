@@ -16,6 +16,11 @@
 
 	export let imageClassName = 'rounded-lg';
 
+	/** Set on images inside chat messages: when the user turned on
+	 * "Show Chat Images as Thumbnails", draw a small thumbnail and open the
+	 * full image only on click (the preview below). */
+	export let thumbnail = false;
+
 	export let dismissible = false;
 	export let onDismiss = () => {};
 
@@ -31,7 +36,11 @@
 
 	let failed = false;
 	let attemptedSrc = '';
-	$: compactUnavailable = /(?:^|\s)(?:size-|w-|h-)/.test(imageClassName);
+	$: showThumbnail = thumbnail && ($settings?.chatImageThumbnails ?? false);
+	$: displayClassName = showThumbnail
+		? 'size-24 rounded-lg object-cover cursor-zoom-in border border-base-100 dark:border-base-800'
+		: imageClassName;
+	$: compactUnavailable = /(?:^|\s)(?:size-|w-|h-)/.test(displayClassName);
 	$: if (_src !== attemptedSrc) {
 		attemptedSrc = _src;
 		failed = false;
@@ -51,7 +60,7 @@
 <div class=" relative group w-fit flex items-center">
 	{#if failed}
 		<div
-			class="{imageClassName} inline-flex {compactUnavailable
+			class="{displayClassName} inline-flex {compactUnavailable
 				? ''
 				: 'h-[1.6875rem] min-w-8 gap-1.5 px-2'} items-center justify-center overflow-hidden border border-base-100/50 bg-base-50/40 text-base-500 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-400"
 			data-cy="image-unavailable"
@@ -73,7 +82,7 @@
 			<img
 				src={_src}
 				{alt}
-				class={imageClassName}
+				class={displayClassName}
 				draggable="false"
 				data-cy="image"
 				on:error={handleError}

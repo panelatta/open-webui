@@ -4234,6 +4234,8 @@
 	"settings.personal.interface.chatDirection.label": "對話方向",
 	"settings.personal.interface.chatHoverPreviews.description": "在側邊欄游標懸停對話時顯示近期訊息的浮動預覽。",
 	"settings.personal.interface.chatHoverPreviews.label": "對話懸停預覽",
+	"settings.personal.interface.chatImageThumbnails.description": "訊息中的圖片先顯示為小縮圖，點擊後再檢視大圖。",
+	"settings.personal.interface.chatImageThumbnails.label": "聊天圖片顯示為縮圖",
 	"settings.personal.interface.chatTagsAutoGeneration.description": "自動為對話生成標籤。",
 	"settings.personal.interface.chatTagsAutoGeneration.label": "自動產生對話標籤",
 	"settings.personal.interface.compressImagesInChannels.description": "同時對頻道上傳的圖片套用圖片壓縮。",

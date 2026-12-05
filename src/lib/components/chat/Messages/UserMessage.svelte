@@ -212,7 +212,11 @@
 			{#if edit !== true}
 				{#if message.files}
 					<div
-						class="mb-1 w-full flex flex-col justify-end overflow-x-auto gap-1 flex-wrap"
+						class="mb-1 w-full flex {($settings?.chatImageThumbnails ?? false)
+							? chatBubble && isOwn
+								? 'flex-row justify-end'
+								: 'flex-row justify-start'
+							: 'flex-col justify-end'} overflow-x-auto gap-1 flex-wrap"
 						dir={$settings?.chatDirection ?? 'auto'}
 					>
 						{#each message.files as file}
@@ -222,7 +226,7 @@
 									: `${WEBUI_API_BASE_URL}/files/${file.url}${file?.content_type ? '/content' : ''}`}
 							<div class={chatBubble ? (isOwn ? 'self-end' : 'self-start') : ''}>
 								{#if file.type === 'image' || isRasterImageContentType(file?.content_type)}
-									<Image src={fileUrl} imageClassName=" max-h-96 rounded-lg" />
+									<Image src={fileUrl} imageClassName=" max-h-96 rounded-lg" thumbnail />
 								{:else if isPlayableVideo(file, unplayableVideos)}
 									<!-- #t=0.001 makes iOS Safari show the first frame instead of a black box -->
 									<!-- svelte-ignore a11y-media-has-caption -->

@@ -87,6 +87,7 @@
 	let renderMarkdownInUserMessages = true;
 	let renderMarkdownInAssistantMessages = true;
 	let expandDetails = false;
+	let chatImageThumbnails = false;
 	let chatHoverPreview = true;
 	let renderMarkdownInPreviews = true;
 	let showChatTitleInTab = true;
@@ -366,6 +367,7 @@
 		renderMarkdownInUserMessages = currentSettings?.renderMarkdownInUserMessages ?? true;
 		renderMarkdownInAssistantMessages = currentSettings?.renderMarkdownInAssistantMessages ?? true;
 		expandDetails = currentSettings?.expandDetails ?? false;
+		chatImageThumbnails = currentSettings?.chatImageThumbnails ?? false;
 		chatHoverPreview = currentSettings?.chatHoverPreview ?? true;
 		renderMarkdownInPreviews = currentSettings?.renderMarkdownInPreviews ?? true;
 
@@ -1455,6 +1457,33 @@
 		</div>
 		<p class={settingDescriptionClass}>
 			{$i18n.t('settings.personal.interface.alwaysExpandDetails.description')}
+		</p>
+	</div>
+
+	<div>
+		<div class={settingRowClass}>
+			<label
+				id="chat-image-thumbnails-label"
+				class={settingLabelClass}
+				for="chat-image-thumbnails-label-control"
+			>
+				{$i18n.t('settings.personal.interface.chatImageThumbnails.label')}
+			</label>
+
+			<div class={settingControlClass}>
+				<Switch
+					ariaLabelledbyId="chat-image-thumbnails-label"
+					tooltip={true}
+					bind:state={chatImageThumbnails}
+					inherited={isDefaultSetting('chatImageThumbnails')}
+					on:change={() => {
+						saveSettings({ chatImageThumbnails });
+					}}
+				/>
+			</div>
+		</div>
+		<p class={settingDescriptionClass}>
+			{$i18n.t('settings.personal.interface.chatImageThumbnails.description')}
 		</p>
 	</div>
 
