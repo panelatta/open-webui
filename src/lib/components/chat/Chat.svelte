@@ -864,12 +864,10 @@
 		}
 		const last = history.currentId ? history.messages[history.currentId] : null;
 		if (last?.role === 'assistant' && !last.done) {
+			const key = queueKey();
 			chatRequestQueues.update((queues) => ({
 				...queues,
-				[$chatId]: [
-					...(queues[$chatId] ?? []),
-					{ id: uuidv4(), prompt: instruction, files: attachments }
-				]
+				[key]: [...(queues[key] ?? []), { id: uuidv4(), prompt: instruction, files: attachments }]
 			}));
 		} else {
 			await submitPrompt(instruction, attachments);
@@ -1374,6 +1372,7 @@
 		selectedVideoModelId = '';
 		prompt = '';
 		messageInput?.setText('');
+		startDraftQueue();
 		await chatId.set('');
 		await chatTitle.set('');
 		if (embeddedDraft) {
@@ -2050,6 +2049,7 @@
 		if (event.shared && event.user_id === $user?.id && event.data?.type !== 'chat:messages') return;
 		// The first event can identify a new chat before the HTTP response arrives.
 		if (!tabbed && !$chatId && event.chat_id && history.messages[event.message_id]) {
+			adoptDraftQueue(draftQueueKey, event.chat_id);
 			chatId.set(event.chat_id);
 		}
 		const interactionType = event?.data?.type;
@@ -2192,7 +2192,7 @@
 							history.messages[messageId].done = true;
 						}
 						message.done = true;
-						await processNextInQueue($chatId);
+						await processNextInQueue(queueKey());
 					} else {
 						message.done = true;
 					}
@@ -2834,20 +2834,25 @@
 
 	const onUpdate = async ({ file }: { file?: any } = {}) => {
 		if (file?.itemId) {
-			chatRequestQueues.update((q) => ({
-				...q,
-				[$chatId]: (q[$chatId] ?? []).map((message) =>
-					(message.files ?? []).some((item) => item.itemId === file.itemId)
-						? {
-								...message,
-								files: message.files.map((item) => (item.itemId === file.itemId ? file : item))
-							}
-						: message
+			// The queued message may have stayed in its own chat while this view moved on.
+			chatRequestQueues.update((q) =>
+				Object.fromEntries(
+					Object.entries(q).map(([key, queue]) => [
+						key,
+						queue.map((message) =>
+							(message.files ?? []).some((item) => item.itemId === file.itemId)
+								? {
+										...message,
+										files: message.files.map((item) => (item.itemId === file.itemId ? file : item))
+									}
+								: message
+						)
+					])
 				)
-			}));
+			);
 		}
 
-		await processNextInQueue($chatId);
+		await processNextInQueue(queueKey());
 	};
 
 	const onUpload = async (event) => {
@@ -3461,6 +3466,7 @@
 		if (input) files = [...input.files, ...files];
 		if (signal.aborted) return;
 		// Clear the previous chat first, so its id and history don't affect the new chat's defaults.
+		startDraftQueue();
 		await chatId.set('');
 		if (!machineIdOf(destinationFolder?.data)) {
 			selectedMachineId.set(
@@ -3935,8 +3941,55 @@
 
 	let processingQueueChats = new Set<string>();
 
+	// Fork: queued messages belong to one chat. A view whose chat has no id yet queues under a key of its
+	// own, so no other draft (a tab, the next new chat) can take them; when the chat gets its id, the
+	// queue moves to it. Each new draft gets a fresh key.
+	let draftQueueKey = `draft:${uuidv4()}`;
+	const adoptedQueueKeys = new Map<string, string>();
+	const queueKey = (id: string = get(chatId)) => id || draftQueueKey;
+	const resolveQueueKey = (key: string) => adoptedQueueKeys.get(key) ?? key;
+	const startDraftQueue = () => {
+		draftQueueKey = `draft:${uuidv4()}`;
+	};
+	// Moves a queue to the id its chat got. Machine files queued without a session take that chat's.
+	const adoptDraftQueue = (key: string, id: string) => {
+		if (!id || key === id) return;
+		if (key.startsWith('draft:')) {
+			// A draft gets one id; later moves would only find its queue already gone.
+			if (adoptedQueueKeys.has(key)) return;
+			adoptedQueueKeys.set(key, id);
+		}
+		chatRequestQueues.update((q) => {
+			if (!(key in q)) return q;
+			const { [key]: pending, ...rest } = q;
+			if (!pending.length) return rest;
+			const moved = pending.map((entry) => ({
+				...entry,
+				files: (entry.files ?? []).map((file) =>
+					file.type === 'filesystem' && file.session_id == null ? { ...file, session_id: id } : file
+				)
+			}));
+			return { ...rest, [id]: [...moved, ...(rest[id] ?? [])] };
+		});
+	};
+	// Puts messages taken from a queue back at its front, in whatever chat that queue now belongs to.
+	const requeue = (key: string, entries: any[], error: string | null = null) => {
+		const target = resolveQueueKey(key);
+		chatRequestQueues.update((q) => ({
+			...q,
+			[target]: [
+				...entries.map((entry) => (error === null ? entry : { ...entry, error })),
+				...(q[target] ?? [])
+			]
+		}));
+	};
+
+	// A queue is busy while a message taken from it is being sent, also after its draft got an id.
+	const isQueueBusy = (key: string) =>
+		[...processingQueueChats].some((locked) => resolveQueueKey(locked) === resolveQueueKey(key));
+
 	const processNextInQueue = async (targetChatId: string) => {
-		if (processingQueueChats.has(targetChatId) || targetChatId !== $chatId) return;
+		if (isQueueBusy(targetChatId) || targetChatId !== queueKey()) return;
 
 		const queue = $chatRequestQueues[targetChatId];
 		if (!queue || queue.length === 0 || queue[0].error) return;
@@ -3963,6 +4016,7 @@
 					? [...queue]
 					: queue.slice(0, boundary);
 		const queuedMessageIds = new Set(queuedMessages.map((m) => m.id));
+		const view = history;
 		try {
 			const combinedPrompt = queuedMessages.map((m) => m.prompt).join('\n\n');
 			const combinedFiles = queuedMessages.flatMap((m) => m.files);
@@ -3972,16 +4026,12 @@
 				[targetChatId]: (q[targetChatId] ?? []).filter((m) => !queuedMessageIds.has(m.id))
 			}));
 
-			await submitPrompt(combinedPrompt, combinedFiles);
+			const result = await submitPrompt(combinedPrompt, combinedFiles);
+			// Fork: the view changed before the chat took the message, so it was not sent; it waits again.
+			if (result?.status === 'rejected' && history !== view) requeue(targetChatId, queuedMessages);
 		} catch (error) {
 			console.error(error);
-			chatRequestQueues.update((q) => ({
-				...q,
-				[targetChatId]: [
-					...queuedMessages.map((entry) => ({ ...entry, error: String(error) })),
-					...(q[targetChatId] ?? [])
-				]
-			}));
+			requeue(targetChatId, queuedMessages, String(error));
 		} finally {
 			processingQueueChats.delete(targetChatId);
 		}
@@ -4014,7 +4064,7 @@
 			prompt: message.content,
 			files: message.files ?? []
 		})),
-		...($chatRequestQueues[$chatId] ?? [])
+		...($chatRequestQueues[$chatId || draftQueueKey] ?? [])
 	];
 
 	const removeFromBackendQueue = async (id: string) => {
@@ -4033,35 +4083,40 @@
 			await stopResponse(false);
 			return;
 		}
-		if (processingQueueChats.has($chatId)) return;
+		const key = queueKey();
+		if (isQueueBusy(key)) return;
 
-		const queue = $chatRequestQueues[$chatId] ?? [];
+		const queue = $chatRequestQueues[key] ?? [];
 		const item = queue.find((m) => m.id === id);
 		if (!item || (item.files ?? []).some((file) => ['uploading', 'error'].includes(file.status))) {
 			return;
 		}
 
-		const targetChatId = $chatId;
-		processingQueueChats.add(targetChatId);
+		processingQueueChats.add(key);
 		try {
 			chatRequestQueues.update((q) => ({
 				...q,
-				[targetChatId]: queue.filter((m) => m.id !== id)
+				[key]: (q[key] ?? []).filter((m) => m.id !== id)
 			}));
 			await stopResponse(false);
 			await tick();
-			await submitPrompt(item.prompt, item.files);
+			// Fork: stopping the reply takes a round trip. If another chat opened meanwhile, or this one is
+			// still loading, the message stays queued in its own chat instead of going to the one on screen.
+			if (loading || queueKey() !== resolveQueueKey(key)) {
+				requeue(key, [item]);
+				return;
+			}
+			const view = history;
+			const result = await submitPrompt(item.prompt, item.files);
+			if (result?.status === 'rejected' && history !== view) requeue(key, [item]);
 		} catch (error) {
 			toast.error(String(error));
-			chatRequestQueues.update((q) => ({
-				...q,
-				[targetChatId]: [{ ...item, error: String(error) }, ...(q[targetChatId] ?? [])]
-			}));
+			requeue(key, [item], String(error));
 		} finally {
-			processingQueueChats.delete(targetChatId);
+			processingQueueChats.delete(key);
 			// Completion can arrive before submitPrompt returns, while the queue is locked.
-			if ($chatId === targetChatId) {
-				await processNextInQueue(targetChatId);
+			if (!loading && queueKey() === resolveQueueKey(key)) {
+				await processNextInQueue(queueKey());
 			}
 		}
 	};
@@ -4077,18 +4132,19 @@
 			messageInput?.setText(message.content);
 			return;
 		}
-		const queue = $chatRequestQueues[$chatId] ?? [];
+		const key = queueKey();
+		const queue = $chatRequestQueues[key] ?? [];
 		const item = queue.find((m) => m.id === id);
 		if (!item) return;
 
 		chatRequestQueues.update((q) => ({
 			...q,
-			[$chatId]: queue.filter((m) => m.id !== id)
+			[key]: queue.filter((m) => m.id !== id)
 		}));
 		files = item.files;
 		messageInput?.setText(item.prompt);
 
-		await processNextInQueue($chatId);
+		await processNextInQueue(key);
 	};
 
 	const deleteQueuedMessage = async (id) => {
@@ -4096,13 +4152,14 @@
 			await removeFromBackendQueue(id).catch((error) => toast.error(`${error}`));
 			return;
 		}
-		const queue = $chatRequestQueues[$chatId] ?? [];
+		const key = queueKey();
+		const queue = $chatRequestQueues[key] ?? [];
 		chatRequestQueues.update((q) => ({
 			...q,
-			[$chatId]: queue.filter((m) => m.id !== id)
+			[key]: queue.filter((m) => m.id !== id)
 		}));
 
-		await processNextInQueue($chatId);
+		await processNextInQueue(key);
 	};
 
 	// Takes back a message whose chat could not be set up; it returns to the input after any draft.
@@ -4922,6 +4979,7 @@
 				chat = createdChat;
 				_chatId = createdChat.id;
 				loadedChatIdProp = _chatId;
+				adoptDraftQueue(draftQueueKey, _chatId);
 				await chatId.set(_chatId);
 				await chatTitle.set(createdChat?.chat?.title ?? createdChat?.title ?? $i18n.t('Chat'));
 
@@ -4931,6 +4989,7 @@
 				await onSelectEmbeddedChat?.(_chatId);
 			} else if ($temporaryChat) {
 				_chatId = createTemporaryChatId($socket?.id);
+				adoptDraftQueue(draftQueueKey, _chatId);
 				await chatId.set(_chatId);
 			}
 			// Fork: a chat kept out of memory must exist with that mark before its first completion,
@@ -5107,15 +5166,16 @@
 		}
 
 		if (
-			($chatRequestQueues[$chatId] ?? []).some((m) =>
+			($chatRequestQueues[queueKey()] ?? []).some((m) =>
 				(m.files ?? []).some((file) => ['uploading', 'error'].includes(file.status))
 			) ||
 			(files.length > 0 && files.some((file) => ['uploading', 'error'].includes(file.status)))
 		) {
 			if (bridgeRequest) return { status: 'deferred' };
+			const key = queueKey();
 			chatRequestQueues.update((q) => ({
 				...q,
-				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files }]
+				[key]: [...(q[key] ?? []), { id: uuidv4(), prompt: userPrompt, files }]
 			}));
 			messageInput?.setText('');
 			prompt = '';
@@ -5137,9 +5197,10 @@
 			if ($settings?.enableMessageQueue ?? true) {
 				// Enqueue the request
 				const _files = structuredClone(files);
+				const key = queueKey();
 				chatRequestQueues.update((q) => ({
 					...q,
-					[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files: _files }]
+					[key]: [...(q[key] ?? []), { id: uuidv4(), prompt: userPrompt, files: _files }]
 				}));
 				// Clear input
 				messageInput?.setText('');
@@ -5412,6 +5473,8 @@
 	) => {
 		const responseMessage = _history.messages[responseMessageId];
 		const userMessage = _history.messages[responseMessage.parentId];
+		// Fork: the queue of the chat this request is for, even if the view moves on before it returns.
+		const requestQueueKey = queueKey(_chatId);
 		// Fork: a chat kept out of memory is answered only once the server holds it with that mark.
 		// Without an id the completion would create an ordinary chat, whichever button sent it.
 		if (!_chatId && memoryExcludedDraft && !$temporaryChat) {
@@ -5699,31 +5762,21 @@
 				}
 
 				// Finish new-chat setup only if navigation has not changed the active chat during the request.
-				if (
+				const viewed =
 					res.chat_id &&
 					history.messages[responseMessageId] &&
 					res.chat_id !== _chatId &&
-					($chatId === _chatId || $chatId === res.chat_id)
+					($chatId === _chatId || $chatId === res.chat_id);
+				// Fork: what was queued before the chat had an id moves to it, even after the view moved on;
+				// opening that chat later sends it there.
+				if (
+					res.chat_id &&
+					res.chat_id !== _chatId &&
+					(viewed || requestQueueKey.startsWith('draft:'))
 				) {
-					chatRequestQueues.update((q) => {
-						if (!q[_chatId]?.length) return q;
-
-						const { [_chatId]: pendingQueue, ...rest } = q;
-						return {
-							...rest,
-							[res.chat_id]: [
-								...pendingQueue.map((entry) => ({
-									...entry,
-									files: entry.files.map((file) =>
-										file.type === 'filesystem' && file.session_id == null
-											? { ...file, session_id: res.chat_id }
-											: file
-									)
-								})),
-								...(rest[res.chat_id] ?? [])
-							]
-						};
-					});
+					adoptDraftQueue(requestQueueKey, res.chat_id);
+				}
+				if (viewed) {
 					for (const file of userMessage?.files ?? [])
 						if (file.type === 'filesystem' && file.session_id == null)
 							file.session_id = res.chat_id;
@@ -5817,7 +5870,7 @@
 		}
 
 		if (processQueue) {
-			await processNextInQueue($chatId);
+			await processNextInQueue(queueKey());
 		}
 	};
 
@@ -6026,6 +6079,7 @@
 			chat = createdChat;
 			if (selectedFolderId) updateFolderChatLists(createdChat, selectedFolderId);
 			_chatId = chat.id;
+			adoptDraftQueue(draftQueueKey, _chatId);
 			await chatId.set(_chatId);
 			if (tabbed) {
 				loadedChatIdProp = _chatId;
@@ -6047,6 +6101,7 @@
 			if ($chatId === _chatId && $selectedFolder?.id === selectedFolderId) selectedFolder.set(null);
 		} else {
 			_chatId = isTemporaryChatId(_chatId) ? _chatId : createTemporaryChatId($socket?.id);
+			adoptDraftQueue(draftQueueKey, _chatId);
 			await chatId.set(_chatId);
 		}
 		await initializeMachineDirectory(_chatId, context);
