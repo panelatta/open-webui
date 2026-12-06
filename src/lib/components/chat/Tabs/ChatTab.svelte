@@ -5,6 +5,8 @@
 	import { user } from '$lib/stores';
 	import { convertMessagesToHistory, isRasterImageContentType } from '$lib/utils';
 	import Chat from '../Chat.svelte';
+	import { createQueueDraft } from '$lib/utils/chatQueue';
+	import { isSavedChatId } from '$lib/utils/chatId';
 	let chatView: Chat | undefined;
 	export const startRename = () => chatView?.startRename();
 	export const getOverview = () => chatView?.getOverview();
@@ -14,6 +16,7 @@
 	export let initialPrompt = '';
 	export let initialView: any = null;
 	export const captureView = () => ({
+		queueDraft: chatView?.captureQueueDraft() ?? queueDraft,
 		draft,
 		files,
 		context,
@@ -34,6 +37,11 @@
 	const i18n = getContext<any>('i18n');
 	const draftKey = uuidv4();
 	const restored = !!initialView;
+	const queueDraft = initialView?.queueDraft ?? createQueueDraft();
+	const recoveredId: Writable<string> = queueDraft.id;
+	// Fork: a backing chat may have been created after this tab was captured.
+	$: if (initialView?.queueDraft && !chatId && isSavedChatId($recoveredId))
+		onChatUpdate({ id: $recoveredId });
 	let draft = initialView?.draft ?? initialPrompt;
 	let files: any[] = initialView?.files ?? [];
 	$: chatAllowed =
@@ -118,7 +126,7 @@
 		{parentChatId}
 		chatIdProp={chatId}
 		embeddedDraftKey={chatId ? '' : draftKey}
-		embeddedDraft={restored || !chatId ? embeddedDraft : null}
+		embeddedDraft={restored || !chatId ? { ...embeddedDraft, queueDraft } : null}
 		initialPrompt={restored ? '' : initialPrompt}
 		bind:prompt={draft}
 		bind:streaming

@@ -876,21 +876,24 @@ ${content}
 	const createNoteChatOnFirstMessage = async () => {
 		if (!note?.id || noteChatCreating) return null;
 
+		// Fork: return the created chat for queue migration, but don't refresh a different note.
+		const noteId = note.id;
 		noteChatCreating = true;
 		try {
-			const chat = await createNoteChatById(localStorage.token, note.id).catch((error) => {
-				console.error('[note-chat] create failed', { noteId: note?.id, error });
+			const chat = await createNoteChatById(localStorage.token, noteId).catch((error) => {
+				console.error('[note-chat] create failed', { noteId, error });
 				toast.error(`${error}`);
 				return null;
 			});
+			if (note?.id !== noteId) return chat;
 			const chats = chat
-				? await getNoteChatsById(localStorage.token, note.id).catch((error) => {
-						console.error('[note-chat] history failed', { noteId: note?.id, error });
+				? await getNoteChatsById(localStorage.token, noteId).catch((error) => {
+						console.error('[note-chat] history failed', { noteId, error });
 						return null;
 					})
 				: null;
 
-			if (chat?.id) {
+			if (chat?.id && note?.id === noteId) {
 				noteChats = chats ?? [chat, ...noteChats.filter((item) => item.id !== chat.id)];
 			}
 

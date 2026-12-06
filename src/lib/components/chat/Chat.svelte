@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { mergeStatus } from '$lib/utils/status';
+	import { createQueueDraft, queueLocks } from '$lib/utils/chatQueue';
 	import { getMachines } from '$lib/apis/machines';
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
@@ -247,6 +248,8 @@
 	export let embeddedChats = [];
 	export let embeddedDraftKey = '';
 	export let embeddedDraft: {
+		queueDraft?: ReturnType<typeof createQueueDraft>;
+		memoryExcluded?: boolean;
 		controls?: ReturnType<typeof getChatInputControls>;
 		machineId?: string | null;
 		machineContext?: MachineContext | null;
@@ -330,6 +333,14 @@
 
 	let autoScroll = true;
 	let processing = '';
+	let processingOwner: symbol;
+	const beginUploadProcessing = () => {
+		const owner = (processingOwner = Symbol());
+		processing = 'uploading';
+		return () => {
+			if (processingOwner === owner) processing = '';
+		};
+	};
 	let messagesContainerElement: HTMLDivElement;
 	$: lastScrollTop = messagesContainerElement?.scrollTop ?? 0;
 	$: isNearTop = lastScrollTop <= 100;
@@ -857,20 +868,27 @@
 	const askFile = async (instruction: string, file: FilesystemFile) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
 		const attachments = [structuredClone(file)];
+		const key = queueKey();
+		const stillViewed = captureQueueView();
 		if (fullWidthTabs) {
 			tabs?.focusMainChat();
 			await tick();
+			if (!stillViewed()) {
+				requeue(key, [{ id: uuidv4(), prompt: instruction, files: attachments }]);
+				return;
+			}
 			if (!$voiceCall) messageInput?.focus({ preventScroll: true });
 		}
 		const last = history.currentId ? history.messages[history.currentId] : null;
 		if (last?.role === 'assistant' && !last.done) {
-			const key = queueKey();
 			chatRequestQueues.update((queues) => ({
 				...queues,
 				[key]: [...(queues[key] ?? []), { id: uuidv4(), prompt: instruction, files: attachments }]
 			}));
 		} else {
-			await submitPrompt(instruction, attachments);
+			const result = await submitPrompt(instruction, attachments);
+			if (result.status === 'view-changed')
+				requeue(key, [{ id: uuidv4(), prompt: instruction, files: attachments }]);
 		}
 	};
 
@@ -1263,7 +1281,13 @@
 		chatLoadController = new AbortController();
 		return chatLoadController.signal;
 	};
-	onDestroy(() => chatLoadController.abort());
+	let alive = true;
+	// Fork: a reload replaces history, not the conversation that owns an in-flight action.
+	let queueViewGeneration = 0;
+	onDestroy(() => {
+		alive = false;
+		chatLoadController.abort();
+	});
 	const cacheOpenChat = () => {
 		if (loading || generating || taskIds?.length || $temporaryChat || chat?.id !== $chatId) return;
 		cacheChat({
@@ -1289,6 +1313,7 @@
 	};
 
 	const navigateHandler = async () => {
+		if (chatIdProp !== $chatId) queueViewGeneration++;
 		cacheOpenChat();
 		loading = true;
 		selectedFolder.set(null);
@@ -1336,17 +1361,20 @@
 	};
 
 	const initEmbeddedDraft = async () => {
+		queueViewGeneration++;
 		const signal = startChatLoad();
+		// Fork: a restored queue waits until its context and model defaults are back.
+		loading = true;
 		modelDefaults = null;
 		machineContext = embeddedDraft?.machineContext ?? null;
 		clearTimeout(saveControlsTimer);
 		await saveControls();
+		if (signal.aborted) return;
 
 		if ($chatId && !$temporaryChat) {
 			updateLastReadAt($chatId);
 		}
 
-		loading = true;
 		loadedChatIdProp = '';
 		chat = null;
 		taskIds = null;
@@ -1372,14 +1400,14 @@
 		selectedVideoModelId = '';
 		prompt = '';
 		messageInput?.setText('');
-		startDraftQueue();
-		await chatId.set('');
-		await chatTitle.set('');
+		startDraftQueue(embeddedDraft?.queueDraft);
+		chatId.set('');
+		chatTitle.set('');
 		if (embeddedDraft) {
 			({ selectedModels, params, history, chatFiles, prompt, files } = embeddedDraft);
 			memoryExcludedDraft = embeddedDraft.memoryExcluded === true;
 			branchPointMessageId = history.currentId;
-			await temporaryChat.set(isTemporaryEnforced() || embeddedDraft.temporary);
+			temporaryChat.set(isTemporaryEnforced() || embeddedDraft.temporary);
 		}
 
 		if (embeddedDraft?.controls) {
@@ -1388,8 +1416,10 @@
 			applyChatInputControls(embeddedDraft.controls);
 		}
 		await setDefaults(!!embeddedDraft?.controls);
+		if (signal.aborted) return;
 		loading = false;
 		await tick();
+		if (signal.aborted) return;
 		if (embeddedDraft) {
 			({ prompt, files } = embeddedDraft);
 			messageInput?.setText(prompt);
@@ -1399,7 +1429,7 @@
 			await tick();
 			if (!signal.aborted)
 				submitHandler(embeddedDraft?.submit ? embeddedDraft.prompt : initialPrompt);
-		}
+		} else await processNextInQueue(queueKey());
 	};
 
 	const onSelect = async (e) => {
@@ -2024,6 +2054,7 @@
 	}
 
 	const chatEventHandler = async (event, cb) => {
+		if (!alive) return;
 		if (isTemporaryChatId(event.chat_id) && event.chat_id !== $chatId) return;
 		if (event?.data?.type === 'chat:presence') {
 			if (!$socket?.connected || event.chat_id !== $chatId || event.chat_id !== joinedChatId)
@@ -2049,7 +2080,7 @@
 		if (event.shared && event.user_id === $user?.id && event.data?.type !== 'chat:messages') return;
 		// The first event can identify a new chat before the HTTP response arrives.
 		if (!tabbed && !$chatId && event.chat_id && history.messages[event.message_id]) {
-			adoptDraftQueue(draftQueueKey, event.chat_id);
+			adoptDraftQueue(queueDraft.key, event.chat_id);
 			chatId.set(event.chat_id);
 		}
 		const interactionType = event?.data?.type;
@@ -2548,7 +2579,7 @@
 		);
 
 		const init = async () => {
-			if (!chatIdProp) {
+			if (!chatIdProp && !embeddedDraftKey) {
 				loading = false;
 				await tick();
 			}
@@ -3299,6 +3330,7 @@
 		temporary,
 		url = initialPage || preserveTabs ? undefined : $page.url
 	} = {}) => {
+		queueViewGeneration++;
 		if (!loading && !$temporaryChat) void saveDraft(getChatInputDraft(), getDraftChatId(), false);
 		const destinationFolder = $selectedFolder
 			? (structuredClone($selectedFolder) as FolderDetails)
@@ -3622,11 +3654,14 @@
 		);
 
 		await tick();
+		if (signal.aborted) return;
 		if (!$mobile) messageInput?.focus({ preventScroll: true });
+		await processNextInQueue(queueKey());
 	};
 
 	// The history of a chat shown from the cache, until the server's copy replaces it.
 	let cachedHistory: typeof history | null = null;
+	const submittingTurns = new Map<string, () => boolean>();
 	const loadChat = async (signal = startChatLoad(), fresh: any = null) => {
 		const switching = chatIdProp && chatIdProp !== $chatId;
 		const activeTaskIds = taskIds;
@@ -3742,12 +3777,31 @@
 				}
 
 				chatContent.history ??= convertMessagesToHistory(chatContent.messages);
+				// Fork: a server snapshot can predate a local turn even if the reload began after Send.
+				const optimisticIds = new Set<string>();
+				for (const [turnId, stillViewed] of submittingTurns) {
+					if (!stillViewed()) continue;
+					const turn = history.messages[turnId];
+					if (!turn) continue;
+					for (const id of [turnId, ...(turn.childrenIds ?? [])]) {
+						const message = history.messages[id];
+						if (!message || chatContent.history.messages[id]) continue;
+						optimisticIds.add(id);
+						chatContent.history.messages[id] = message;
+						const parent = chatContent.history.messages[message.parentId];
+						if (parent && !parent.childrenIds?.includes(id))
+							parent.childrenIds = [...(parent.childrenIds ?? []), id];
+					}
+				}
 				// Keep live updates received while the chat was loading.
 				for (const [id, message] of Object.entries(history.messages)) {
 					if (initialHistory.messages[id] !== message)
 						chatContent.history.messages[id] = { ...chatContent.history.messages[id], ...message };
 				}
-				if (history.currentId !== initialHistory.currentId)
+				if (
+					history.currentId !== initialHistory.currentId ||
+					(history.currentId && optimisticIds.has(history.currentId))
+				)
 					chat.current_message_id = history.currentId;
 				history = chatContent.history;
 				if (chat?.current_message_id && history?.messages?.[chat.current_message_id]) {
@@ -3811,7 +3865,7 @@
 						// No active tasks and message incomplete → generation was interrupted
 						if (pendingTaskIds.length === 0) {
 							for (const message of Object.values(history.messages)) {
-								if (canFinish(message)) {
+								if (!optimisticIds.has(message.id) && canFinish(message)) {
 									message.done = true;
 									history = history;
 								}
@@ -3826,11 +3880,6 @@
 				if (loading) {
 					if (chatIdProp && !$temporaryChat) updateLastReadAt(chatIdProp);
 
-					const lastMessage = history.currentId ? history.messages[history.currentId] : null;
-					if (!lastMessage || lastMessage.role !== 'assistant' || lastMessage.done) {
-						await processNextInQueue(chatIdProp);
-					}
-					if (signal.aborted) return;
 					const restored = await restoreChatInput(
 						sessionStorage.getItem(getChatInputKey(chatIdProp))
 					);
@@ -3858,6 +3907,7 @@
 						messageInput?.setText(prompt);
 					}
 					if (!$mobile) messageInput?.focus({ preventScroll: true });
+					await processNextInQueue(id);
 				}
 				return true;
 			} else {
@@ -3939,25 +3989,44 @@
 		}
 	};
 
-	let processingQueueChats = new Set<string>();
-
-	// Fork: queued messages belong to one chat. A view whose chat has no id yet queues under a key of its
-	// own, so no other draft (a tab, the next new chat) can take them; when the chat gets its id, the
-	// queue moves to it. Each new draft gets a fresh key.
-	let draftQueueKey = `draft:${uuidv4()}`;
+	let queueDraft = embeddedDraft?.queueDraft ?? createQueueDraft();
+	export const captureQueueDraft = () => queueDraft;
 	const adoptedQueueKeys = new Map<string, string>();
-	const queueKey = (id: string = get(chatId)) => id || draftQueueKey;
+	const queueKey = (id: string = get(chatId)) => id || queueDraft.key;
 	const resolveQueueKey = (key: string) => adoptedQueueKeys.get(key) ?? key;
-	const startDraftQueue = () => {
-		draftQueueKey = `draft:${uuidv4()}`;
+	const startDraftQueue = (restored?: typeof queueDraft) => {
+		// Fork: resetting an untouched composer must not strand its first, still-uploading message.
+		if (restored) queueDraft = restored;
+		else if (queueDraft.started || get(queueDraft.id)) queueDraft = createQueueDraft();
 	};
+	const captureQueueView = () => {
+		const key = queueKey();
+		const generation = queueViewGeneration;
+		return () =>
+			alive &&
+			generation === queueViewGeneration &&
+			(queueKey() === key || queueKey() === resolveQueueKey(key));
+	};
+	// Fork: inherited side-chat context isn't a first send, but a new user turn needs its id first.
+	const waitingForChatId = () =>
+		!$chatId &&
+		(queueDraft.creating ||
+			!!get(queueDraft.id) ||
+			(Object.keys(history.messages).length > 0 &&
+				!(branchPointMessageId && history.currentId === branchPointMessageId)));
 	// Moves a queue to the id its chat got. Machine files queued without a session take that chat's.
-	const adoptDraftQueue = (key: string, id: string) => {
+	const adoptDraftQueue = (key: string, id: string, draft = queueDraft) => {
 		if (!id || key === id) return;
 		if (key.startsWith('draft:')) {
 			// A draft gets one id; later moves would only find its queue already gone.
 			if (adoptedQueueKeys.has(key)) return;
 			adoptedQueueKeys.set(key, id);
+			if (draft.key === key) draft.id.set(id);
+		}
+		const waiters = queueLocks.get(key);
+		if (waiters) {
+			queueLocks.delete(key);
+			queueLocks.set(id, waiters);
 		}
 		chatRequestQueues.update((q) => {
 			if (!(key in q)) return q;
@@ -3984,12 +4053,25 @@
 		}));
 	};
 
-	// A queue is busy while a message taken from it is being sent, also after its draft got an id.
-	const isQueueBusy = (key: string) =>
-		[...processingQueueChats].some((locked) => resolveQueueKey(locked) === resolveQueueKey(key));
+	// Fork: replay only a wakeup that actually hit the lock, against its own current view.
+	const wakeCurrentQueue = (id: string) => {
+		if (alive && !loading && queueKey() === id) void processNextInQueue(id);
+	};
+	const unlockQueue = (key: string) => {
+		const target = resolveQueueKey(key);
+		const waiters = queueLocks.get(target);
+		queueLocks.delete(target);
+		for (const wake of waiters ?? []) wake(target);
+	};
 
 	const processNextInQueue = async (targetChatId: string) => {
-		if (isQueueBusy(targetChatId) || targetChatId !== queueKey()) return;
+		if (!alive || loading || targetChatId !== queueKey()) return;
+		const waiters = queueLocks.get(targetChatId);
+		if (waiters) {
+			waiters.add(wakeCurrentQueue);
+			return;
+		}
+		if (waitingForChatId()) return;
 
 		const queue = $chatRequestQueues[targetChatId];
 		if (!queue || queue.length === 0 || queue[0].error) return;
@@ -4005,7 +4087,7 @@
 			return;
 		}
 
-		processingQueueChats.add(targetChatId);
+		queueLocks.set(targetChatId, new Set());
 		const boundary = queue.findIndex((entry) =>
 			entry.files.some((file: any) => file.type === 'filesystem')
 		);
@@ -4016,7 +4098,6 @@
 					? [...queue]
 					: queue.slice(0, boundary);
 		const queuedMessageIds = new Set(queuedMessages.map((m) => m.id));
-		const view = history;
 		try {
 			const combinedPrompt = queuedMessages.map((m) => m.prompt).join('\n\n');
 			const combinedFiles = queuedMessages.flatMap((m) => m.files);
@@ -4028,12 +4109,12 @@
 
 			const result = await submitPrompt(combinedPrompt, combinedFiles);
 			// Fork: the view changed before the chat took the message, so it was not sent; it waits again.
-			if (result?.status === 'rejected' && history !== view) requeue(targetChatId, queuedMessages);
+			if (result.status === 'view-changed') requeue(targetChatId, queuedMessages);
 		} catch (error) {
 			console.error(error);
 			requeue(targetChatId, queuedMessages, String(error));
 		} finally {
-			processingQueueChats.delete(targetChatId);
+			unlockQueue(targetChatId);
 		}
 	};
 
@@ -4064,12 +4145,26 @@
 			prompt: message.content,
 			files: message.files ?? []
 		})),
-		...($chatRequestQueues[$chatId || draftQueueKey] ?? [])
+		...($chatRequestQueues[$chatId || queueDraft.key] ?? [])
 	];
+	// Fork: the view owning an upload may have been rebuilt before its last file was ready.
+	$: browserQueue = $chatRequestQueues[$chatId || queueDraft.key];
+	let uploadingQueue = '';
+	const watchQueueUploads = (key: string, uploading: boolean) => {
+		const becameReady = uploadingQueue === key && !uploading;
+		uploadingQueue = uploading ? key : '';
+		if (becameReady) wakeCurrentQueue(key);
+	};
+	$: watchQueueUploads(
+		$chatId || queueDraft.key,
+		!!browserQueue?.some((item) => item.files.some((file) => file.status === 'uploading'))
+	);
 
 	const removeFromBackendQueue = async (id: string) => {
+		const stillViewed = captureQueueView();
 		const message = history.messages[id];
 		await deleteChatMessageById(localStorage.token, $chatId, id);
+		if (!stillViewed()) return message;
 		const parent = history.messages[message?.parentId];
 		if (parent) parent.childrenIds = parent.childrenIds.filter((childId: string) => childId !== id);
 		delete history.messages[id];
@@ -4084,7 +4179,7 @@
 			return;
 		}
 		const key = queueKey();
-		if (isQueueBusy(key)) return;
+		if (!alive || loading || queueLocks.has(key) || waitingForChatId()) return;
 
 		const queue = $chatRequestQueues[key] ?? [];
 		const item = queue.find((m) => m.id === id);
@@ -4092,7 +4187,7 @@
 			return;
 		}
 
-		processingQueueChats.add(key);
+		queueLocks.set(key, new Set());
 		try {
 			chatRequestQueues.update((q) => ({
 				...q,
@@ -4102,32 +4197,34 @@
 			await tick();
 			// Fork: stopping the reply takes a round trip. If another chat opened meanwhile, or this one is
 			// still loading, the message stays queued in its own chat instead of going to the one on screen.
-			if (loading || queueKey() !== resolveQueueKey(key)) {
+			if (!alive || loading || queueKey() !== resolveQueueKey(key) || waitingForChatId()) {
 				requeue(key, [item]);
 				return;
 			}
-			const view = history;
 			const result = await submitPrompt(item.prompt, item.files);
-			if (result?.status === 'rejected' && history !== view) requeue(key, [item]);
+			if (result.status === 'view-changed') requeue(key, [item]);
 		} catch (error) {
 			toast.error(String(error));
 			requeue(key, [item], String(error));
 		} finally {
-			processingQueueChats.delete(key);
-			// Completion can arrive before submitPrompt returns, while the queue is locked.
-			if (!loading && queueKey() === resolveQueueKey(key)) {
-				await processNextInQueue(queueKey());
-			}
+			unlockQueue(key);
 		}
 	};
 
 	const editQueuedMessage = async (id) => {
 		if (history.messages[id]?.meta?.status === 'pending') {
+			const key = queueKey();
+			const stillViewed = captureQueueView();
 			const message = await removeFromBackendQueue(id).catch((error) => {
 				toast.error(`${error}`);
 				return null;
 			});
 			if (!message) return;
+			// Fork: DELETE took the pending turn out of A; never put it in B's composer.
+			if (!stillViewed()) {
+				requeue(key, [{ id, prompt: message.content, files: message.files ?? [] }]);
+				return;
+			}
 			files = message.files ?? [];
 			messageInput?.setText(message.content);
 			return;
@@ -4163,17 +4260,22 @@
 	};
 
 	// Takes back a message whose chat could not be set up; it returns to the input after any draft.
-	const unsendMessage = async (id: string) => {
+	const unsendMessage = async (id: string, stillViewed: () => boolean) => {
 		const message = history.messages[id];
 		const parent = history.messages[message?.parentId];
 		if (parent) parent.childrenIds = parent.childrenIds.filter((childId: string) => childId !== id);
 		delete history.messages[id];
 		if (history.currentId === id) history.currentId = message.parentId;
 		history = history;
-		files = [...files, ...(message.files ?? [])];
 		// An emptied chat shows the placeholder's input again.
+		if (fullWidthTabs) tabs?.focusMainChat();
 		await tick();
-		await draftPrompt(message.content);
+		if (!stillViewed()) return false;
+		files = [...files, ...(message.files ?? [])];
+		prompt = prompt.trim() ? `${prompt.trimEnd()}\n\n${message.content}` : message.content;
+		messageInput?.setText(prompt);
+		messageInput?.focus({ preventScroll: true });
+		return true;
 	};
 
 	const chatCompletedHandler = async (_chatId, modelId, responseMessageId, messages) => {
@@ -4574,7 +4676,7 @@
 			prompt = inputContent;
 			files = inputFiles;
 			messageInput?.setText(prompt);
-			return { status: 'deferred' as const };
+			return { status: 'restored' as const };
 		}
 		const _files = structuredClone(inputFiles);
 
@@ -4635,25 +4737,49 @@
 		saveSessionSelectedModels();
 
 		const currentHistory = history;
+		const stillViewed = captureQueueView();
+		// Fork: ordinary precreation stores this turn; note precreation only makes an empty chat.
+		let persisted = false;
+		const interrupted = () =>
+			persisted ? { status: 'persisted' as const } : { status: 'view-changed' as const };
 		let _chatId: string | null = null;
-		processing = 'uploading';
+		submittingTurns.set(userMessageId, stillViewed);
 		try {
-			await tick();
-			if (history !== currentHistory) return { status: 'rejected' as const };
-			_chatId = await getChatId(currentHistory, _files);
-		} catch (error) {
-			toast.error(`${error}`);
-		} finally {
-			processing = '';
-		}
-		if (_chatId === null) {
-			if (!existingUserMessage && history === currentHistory) await unsendMessage(userMessageId);
-			return { status: 'rejected' as const };
-		}
+			const endProcessing = beginUploadProcessing();
+			try {
+				await tick();
+				if (!stillViewed()) return interrupted();
+				_chatId = await getChatId(currentHistory, _files, () => {
+					persisted = true;
+				});
+			} catch (error) {
+				toast.error(`${error}`);
+			} finally {
+				endProcessing();
+			}
+			if (!stillViewed()) return interrupted();
+			if (_chatId === null) {
+				if (persisted) return { status: 'persisted' as const };
+				if (!existingUserMessage)
+					return (await unsendMessage(userMessageId, stillViewed))
+						? { status: 'restored' as const }
+						: interrupted();
+				return { status: 'rejected' as const };
+			}
 
-		return await sendMessage(history, userMessageId, {
-			modelId: bridgeRequest?.modelId ?? null
-		});
+			try {
+				const result = await sendMessage(currentHistory, userMessageId, {
+					modelId: bridgeRequest?.modelId ?? null
+				});
+				return result.status === 'view-changed' ? interrupted() : result;
+			} catch (error) {
+				if (!persisted) throw error;
+				toast.error(String(error));
+				return { status: 'persisted' as const };
+			}
+		} finally {
+			submittingTurns.delete(userMessageId);
+		}
 	};
 
 	let compacting = false;
@@ -4951,7 +5077,13 @@
 		initializedMachineChatId = id;
 	};
 
-	const getChatId = async (_history: typeof history, inputFiles = files) => {
+	const getChatId = async (
+		_history: typeof history,
+		inputFiles = files,
+		onPersisted?: () => void
+	) => {
+		const draft = queueDraft;
+		const stillViewed = captureQueueView();
 		let _chatId = $chatId;
 		const machineId =
 			machineIdOf(inputFiles.find((file) => file.type === 'filesystem')) ?? $selectedMachineId;
@@ -4965,23 +5097,29 @@
 		// Empty embedded drafts create their backing chat only when the first message is sent.
 		if (!_chatId) {
 			if (embedded && onCreateEmbeddedChat && !$temporaryChat) {
-				const createdChat = await onCreateEmbeddedChat({
-					models: selectedModels,
-					params,
-					variables: chatVariables
-				});
+				draft.started = draft.creating = true;
+				let createdChat;
+				try {
+					createdChat = await onCreateEmbeddedChat({
+						models: selectedModels,
+						params,
+						variables: chatVariables
+					});
+				} finally {
+					draft.creating = false;
+				}
 				if (!createdChat?.id) {
 					toast.error($i18n.t('Failed to create chat'));
 					return null;
 				}
-				if (history !== _history) return null;
+				adoptDraftQueue(draft.key, createdChat.id, draft);
+				if (!stillViewed()) return null;
 
 				chat = createdChat;
 				_chatId = createdChat.id;
 				loadedChatIdProp = _chatId;
-				adoptDraftQueue(draftQueueKey, _chatId);
-				await chatId.set(_chatId);
-				await chatTitle.set(createdChat?.chat?.title ?? createdChat?.title ?? $i18n.t('Chat'));
+				chatId.set(_chatId);
+				chatTitle.set(createdChat?.chat?.title ?? createdChat?.title ?? $i18n.t('Chat'));
 
 				params = structuredClone(createdChat?.chat?.params ?? {});
 				delete params.note_id;
@@ -4989,7 +5127,7 @@
 				await onSelectEmbeddedChat?.(_chatId);
 			} else if ($temporaryChat) {
 				_chatId = createTemporaryChatId($socket?.id);
-				adoptDraftQueue(draftQueueKey, _chatId);
+				adoptDraftQueue(draft.key, _chatId, draft);
 				await chatId.set(_chatId);
 			}
 			// Fork: a chat kept out of memory must exist with that mark before its first completion,
@@ -5002,17 +5140,17 @@
 					isPerChatMachine(machineId) ||
 					memoryExcludedDraft)
 			) {
-				_chatId = await initChatHandler(_history);
+				_chatId = await initChatHandler(_history, onPersisted);
 			}
 			await tick();
-			if (isPerChatMachine($selectedMachineId)) void refreshAgentModels();
+			if (stillViewed() && isPerChatMachine($selectedMachineId)) void refreshAgentModels();
 		}
-		if (history !== _history) return null;
+		if (!stillViewed()) return null;
 		if (_chatId) await tabs?.attachChatViewTo(_chatId);
-		if (history !== _history || $chatId !== _chatId) return null;
+		if (!stillViewed() || $chatId !== _chatId) return null;
 		// Also covers temporary/embedded chats and retries after a failed initialization.
 		if (_chatId) await initializeMachineDirectory(_chatId, context);
-		if (history !== _history || $chatId !== _chatId) return null;
+		if (!stillViewed() || $chatId !== _chatId) return null;
 		return _chatId;
 	};
 
@@ -5023,9 +5161,11 @@
 			bridge: bridgeRequest = null
 		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null } = {}
 	): Promise<BridgeSubmission> => {
+		const stillViewed = captureQueueView();
 		if (embedded && onBeforeNoteSubmit) {
 			try {
 				await onBeforeNoteSubmit();
+				if (!stillViewed()) return { status: 'rejected' };
 			} catch (error) {
 				toast.error(String(error));
 				return { status: 'rejected' };
@@ -5150,18 +5290,19 @@
 			files.some((file) => file.status === 'pending' && file.file instanceof File)
 		) {
 			const currentHistory = history;
-			processing = 'uploading';
+			const endProcessing = beginUploadProcessing();
 			try {
-				const _chatId = await getChatId(currentHistory);
-				if (_chatId === null || history !== currentHistory) return { status: 'rejected' };
-				if (!(await messageInput?.uploadPendingFiles(_chatId || (await initChatHandler(history)))))
+				let id = await getChatId(currentHistory);
+				if (id === null || !stillViewed()) return { status: 'rejected' };
+				if (!id) id = await initChatHandler(currentHistory);
+				if (!id || !stillViewed() || !(await messageInput?.uploadPendingFiles(id)))
 					return { status: 'rejected' };
-				if (history !== currentHistory) return { status: 'rejected' };
+				if (!stillViewed()) return { status: 'rejected' };
 			} catch (error) {
 				toast.error(`${error}`);
 				return { status: 'rejected' };
 			} finally {
-				processing = '';
+				endProcessing();
 			}
 		}
 
@@ -5211,6 +5352,7 @@
 				// Interrupt: stop current generation and proceed
 				await stopResponse();
 				await tick();
+				if (!stillViewed()) return { status: 'rejected' };
 			}
 		}
 
@@ -5221,11 +5363,15 @@
 		files = [];
 		messageInput?.setText('');
 
-		return (
-			(await submitPrompt(userPrompt, _files, bridgeRequest)) ?? {
-				status: 'rejected'
-			}
-		);
+		const result = await submitPrompt(userPrompt, _files, bridgeRequest);
+		// Fork: Bridge only tracks a submitted completion, not a saved unanswered turn.
+		if (
+			result.status === 'restored' ||
+			result.status === 'persisted' ||
+			result.status === 'view-changed'
+		)
+			return { status: 'rejected' };
+		return result;
 	};
 
 	// Agent ids are checked by the backend, so an unlisted one can still be sent.
@@ -5251,6 +5397,7 @@
 		} = {}
 	) => {
 		const parent = _history.messages[parentId];
+		const stillViewed = captureQueueView();
 		if (parent?.files?.some((file: any) => file.type === 'filesystem')) {
 			const attached = parent.files.filter((file: any) => file.type === 'filesystem');
 			const machine = machineIdOf(attached.find((file: any) => machineIdOf(file)));
@@ -5364,11 +5511,13 @@
 		const primaryModel = getModel(primaryModelId);
 		const primaryResponseMessageId = messageIdsList[0]?.message_id;
 		let submittedTaskIds: string[] = [];
+		let submittedChatId = _chatId;
 
 		if (primaryModel && primaryResponseMessageId) {
 			const chatEventEmitter = await getChatEventEmitter(primaryModel.id, _chatId);
 
 			try {
+				if (!stillViewed()) return { status: 'view-changed' as const };
 				scrollToBottom();
 				const completion = await sendMessageSocket(
 					primaryModel,
@@ -5385,6 +5534,8 @@
 						regenerationMessageId
 					}
 				);
+				if (completion?.viewChanged) return { status: 'view-changed' as const };
+				submittedChatId = completion?.chat_id || _chatId;
 				submittedTaskIds =
 					completion?.task_ids ?? (completion?.task_id ? [completion.task_id] : []);
 			} finally {
@@ -5393,7 +5544,7 @@
 		}
 		return {
 			status: 'submitted' as const,
-			chatId: $chatId,
+			chatId: submittedChatId,
 			userMessageId: parentId,
 			assistantMessageId: primaryResponseMessageId,
 			taskIds: submittedTaskIds
@@ -5475,6 +5626,9 @@
 		const userMessage = _history.messages[responseMessage.parentId];
 		// Fork: the queue of the chat this request is for, even if the view moves on before it returns.
 		const requestQueueKey = queueKey(_chatId);
+		const draft = queueDraft;
+		const stillViewed = captureQueueView();
+		if (!alive || _chatId !== $chatId) return { viewChanged: true };
 		// Fork: a chat kept out of memory is answered only once the server holds it with that mark.
 		// Without an id the completion would create an ordinary chat, whichever button sent it.
 		if (!_chatId && memoryExcludedDraft && !$temporaryChat) {
@@ -5532,6 +5686,7 @@
 				return undefined;
 			});
 		}
+		if (!stillViewed()) return { viewChanged: true };
 
 		const stream =
 			model?.info?.params?.stream_response ??
@@ -5618,6 +5773,7 @@
 			$config?.features?.enable_tool_servers && (model.info?.meta?.capabilities?.terminal ?? true);
 		const useChatVariablesFallback = !_chatId || $temporaryChat || isTemporaryChatId(_chatId);
 
+		if (!_chatId) draft.started = draft.creating = true;
 		const res = await generateOpenAIChatCompletion(
 			localStorage.token,
 			{
@@ -5693,117 +5849,139 @@
 				}
 			},
 			`${WEBUI_BASE_URL}/api`
-		).catch(async (error) => {
-			console.log(error);
+		)
+			.catch(async (error) => {
+				console.log(error);
+				if (!stillViewed()) return null;
 
-			let errorMessage = error;
-			if (error?.error?.message) {
-				errorMessage = error.error.message;
-			} else if (error?.message) {
-				errorMessage = error.message;
-			}
+				let errorMessage = error;
+				if (error?.error?.message) {
+					errorMessage = error.error.message;
+				} else if (error?.message) {
+					errorMessage = error.message;
+				}
 
-			if (typeof errorMessage === 'object') {
-				errorMessage = $i18n.t(`Uh-oh! There was an issue with the response.`);
-			}
+				if (typeof errorMessage === 'object') {
+					errorMessage = $i18n.t(`Uh-oh! There was an issue with the response.`);
+				}
 
-			toast.error(`${errorMessage}`);
-			responseMessage.error = {
-				content: error
-			};
+				toast.error(`${errorMessage}`);
+				responseMessage.error = {
+					content: error
+				};
 
-			responseMessage.done = true;
+				responseMessage.done = true;
 
-			history.messages[responseMessageId] = responseMessage;
-			history.currentId = responseMessageId;
+				history.messages[responseMessageId] = responseMessage;
+				history.currentId = responseMessageId;
 
-			return null;
-		});
+				return null;
+			})
+			.finally(() => {
+				if (!_chatId) draft.creating = false;
+			});
+
+		// Fork: late HTTP results may identify the original queue but cannot take over a new view.
+		if (res?.chat_id && !res.error && !_chatId)
+			adoptDraftQueue(requestQueueKey, res.chat_id, draft);
+		// Fork: without an id, these entries cannot be sent with a saved parent. Leave them editable.
+		else if (!_chatId && !get(draft.id)) {
+			const error = $i18n.t('Failed to create chat');
+			chatRequestQueues.update((queues) => {
+				const pending = queues[requestQueueKey];
+				return pending?.length
+					? { ...queues, [requestQueueKey]: pending.map((entry) => ({ ...entry, error })) }
+					: queues;
+			});
+		}
+		if (!stillViewed()) {
+			if (!res || res.error)
+				throw new Error(getErrorMessage(res?.error, $i18n.t('Server connection failed')));
+			return res;
+		}
 
 		if (filesystemAttachment && (!res || res.error))
 			throw new Error('File request failed. Retry from the message or queue.');
-		const placeholderIds = (messageIdsList ?? [{ message_id: responseMessageId }]).map(
-			({ message_id }) => message_id
-		);
-		const sentMessage = history.messages[userMessage.id];
-		if (res?.queued && sentMessage) {
-			// Queued for the running reply, which ends at its next step; the answer arrives with a chat reload.
-			for (const id of placeholderIds) delete history.messages[id];
-			sentMessage.childrenIds = sentMessage.childrenIds.filter(
-				(id: string) => !placeholderIds.includes(id)
+		try {
+			const placeholderIds = (messageIdsList ?? [{ message_id: responseMessageId }]).map(
+				({ message_id }) => message_id
 			);
-			sentMessage.meta = { ...(sentMessage.meta ?? {}), status: 'pending' };
-			if (placeholderIds.includes(history.currentId)) history.currentId = sentMessage.parentId;
-			history = history;
-			return res;
-		}
-		if (res && !res.error && sentMessage?.meta?.status === 'pending') {
-			// The reply had already finished, so the backend answered it as a normal turn.
-			sentMessage.meta = { ...sentMessage.meta, status: undefined };
-			for (const id of placeholderIds) {
-				if (!_history.messages[id]) continue;
-				history.messages[id] = _history.messages[id];
-				if (!sentMessage.childrenIds.includes(id)) sentMessage.childrenIds.push(id);
+			const sentMessage = history.messages[userMessage.id];
+			if (res?.queued && sentMessage) {
+				// Queued for the running reply, which ends at its next step; the answer arrives with a chat reload.
+				for (const id of placeholderIds) delete history.messages[id];
+				sentMessage.childrenIds = sentMessage.childrenIds.filter(
+					(id: string) => !placeholderIds.includes(id)
+				);
+				sentMessage.meta = { ...(sentMessage.meta ?? {}), status: 'pending' };
+				if (placeholderIds.includes(history.currentId)) history.currentId = sentMessage.parentId;
+				history = history;
+				return res;
 			}
-			history.currentId = responseMessageId;
-			history = history;
-		}
-		if (res) {
-			if (res.error) {
-				await handleOpenAIError(res.error, responseMessage);
-			} else {
-				// An early completion event may have already finished these replies.
-				if (
-					(messageIdsList ?? [{ message_id: responseMessageId }]).some(
-						({ message_id }) => history.messages[message_id]?.done === false
-					)
-				) {
-					onToolCallResolved(res);
+			if (res && !res.error && sentMessage?.meta?.status === 'pending') {
+				// The reply had already finished, so the backend answered it as a normal turn.
+				sentMessage.meta = { ...sentMessage.meta, status: undefined };
+				for (const id of placeholderIds) {
+					if (!_history.messages[id]) continue;
+					history.messages[id] = _history.messages[id];
+					if (!sentMessage.childrenIds.includes(id)) sentMessage.childrenIds.push(id);
 				}
-
-				// Finish new-chat setup only if navigation has not changed the active chat during the request.
-				const viewed =
-					res.chat_id &&
-					history.messages[responseMessageId] &&
-					res.chat_id !== _chatId &&
-					($chatId === _chatId || $chatId === res.chat_id);
-				// Fork: what was queued before the chat had an id moves to it, even after the view moved on;
-				// opening that chat later sends it there.
-				if (
-					res.chat_id &&
-					res.chat_id !== _chatId &&
-					(viewed || requestQueueKey.startsWith('draft:'))
-				) {
-					adoptDraftQueue(requestQueueKey, res.chat_id);
-				}
-				if (viewed) {
-					for (const file of userMessage?.files ?? [])
-						if (file.type === 'filesystem' && file.session_id == null)
-							file.session_id = res.chat_id;
-					for (const file of history.messages[userMessage.id]?.files ?? [])
-						if (file.type === 'filesystem' && file.session_id == null)
-							file.session_id = res.chat_id;
-					await chatId.set(res.chat_id);
-					if (!$temporaryChat && !embedded) {
-						// Carry the picks made on the new-chat page over to this chat
-						saveDraft(getChatInputDraft(), res.chat_id, false);
-						if (!initialPage)
-							window.history.replaceState(window.history.state, '', `/c/${res.chat_id}`);
-						await refreshChatList(localStorage.token);
-
-						// Save chat params omitted from the completion request; the backend already saves files.
-						if (Object.keys(params).length > 0) {
-							await updateChatParams(localStorage.token, res.chat_id, params);
-						}
+				history.currentId = responseMessageId;
+				history = history;
+			}
+			if (res) {
+				if (res.error) {
+					await handleOpenAIError(res.error, responseMessage);
+				} else {
+					// An early completion event may have already finished these replies.
+					if (
+						(messageIdsList ?? [{ message_id: responseMessageId }]).some(
+							({ message_id }) => history.messages[message_id]?.done === false
+						)
+					) {
+						onToolCallResolved(res);
 					}
-					await processNextInQueue(res.chat_id);
+
+					// Finish new-chat setup only if navigation has not changed the active chat during the request.
+					const viewed =
+						res.chat_id &&
+						history.messages[responseMessageId] &&
+						res.chat_id !== _chatId &&
+						($chatId === _chatId || $chatId === res.chat_id);
+					if (viewed) {
+						for (const file of userMessage?.files ?? [])
+							if (file.type === 'filesystem' && file.session_id == null)
+								file.session_id = res.chat_id;
+						for (const file of history.messages[userMessage.id]?.files ?? [])
+							if (file.type === 'filesystem' && file.session_id == null)
+								file.session_id = res.chat_id;
+						chatId.set(res.chat_id);
+						if (!$temporaryChat && !embedded) {
+							// Carry the picks made on the new-chat page over to this chat
+							void saveDraft(getChatInputDraft(), res.chat_id, false).catch(console.error);
+							if (!initialPage)
+								window.history.replaceState(window.history.state, '', `/c/${res.chat_id}`);
+							// Fork: sidebar and settings failures cannot un-send an accepted completion.
+							void refreshChatList(localStorage.token).catch(console.error);
+
+							// Save chat params omitted from the completion request; the backend already saves files.
+							if (Object.keys(params).length > 0) {
+								void updateChatParams(localStorage.token, res.chat_id, params).catch(console.error);
+							}
+						}
+						await processNextInQueue(res.chat_id);
+					}
 				}
 			}
-		}
 
-		await tick();
-		if (shouldAutoScrollResponse()) {
-			scrollToBottom();
+			await tick();
+			if (stillViewed() && shouldAutoScrollResponse()) {
+				scrollToBottom();
+			}
+		} catch (error) {
+			// Fork: rendering or scheduling after acceptance is not a reason to retry this turn.
+			if (!res || res.error) throw error;
+			console.error('[chat] failed to apply accepted completion', error);
 		}
 		return res;
 	};
@@ -5823,6 +6001,7 @@
 	};
 
 	const stopResponse = async (processQueue = true, messageId = history.currentId) => {
+		const stillViewed = captureQueueView();
 		const responseMessage = messageId ? history.messages[messageId] : null;
 		if (responseMessage && (responseMessage.user_id ?? chat?.user_id ?? $user?.id) !== $user?.id)
 			return;
@@ -5849,6 +6028,8 @@
 				}
 			}
 
+			// Fork: the stop belongs to the request's chat, not the next receiver of this view.
+			if (!stillViewed()) return;
 			taskIds = null;
 
 			// Set all response messages to done
@@ -6032,60 +6213,71 @@
 		}
 	};
 
-	const initChatHandler = async (_history: typeof history) => {
+	const initChatHandler = async (_history: typeof history, onPersisted?: () => void) => {
 		let _chatId = $chatId;
+		const draft = queueDraft;
+		const stillViewed = captureQueueView();
 		const selectedFolderId = $selectedFolder?.id ?? draftFolderId;
 		const context = machineContext;
 		const requestMemoryExcluded = memoryExcludedDraft && !$temporaryChat;
 
 		if (!$temporaryChat) {
-			const createdChat = await createNewChat(
-				localStorage.token,
-				{
-					id: _chatId,
-					title: draftTitle || $i18n.t('New Chat'),
-					...(parentChatId && { originalChatId: parentChatId, branchPointMessageId }),
-					models: selectedModels,
-					machine_id: $selectedMachineId,
-					working_directory:
-						context?.machineId === $selectedMachineId ? context.currentDirectory : '',
-					system: $settings.system ?? undefined,
-					params: params,
-					history: _history,
-					files: chatFiles,
-					messages: createMessagesList(_history, _history.currentId),
-					tags: [],
-					timestamp: Date.now()
-				},
-				selectedFolderId,
-				chatVariables,
-				{ memoryExcluded: requestMemoryExcluded }
-			);
+			if (!_chatId) draft.started = draft.creating = true;
+			let createdChat: Awaited<ReturnType<typeof createNewChat>>;
+			try {
+				createdChat = await createNewChat(
+					localStorage.token,
+					{
+						id: _chatId,
+						title: draftTitle || $i18n.t('New Chat'),
+						...(parentChatId && { originalChatId: parentChatId, branchPointMessageId }),
+						models: selectedModels,
+						machine_id: $selectedMachineId,
+						working_directory:
+							context?.machineId === $selectedMachineId ? context.currentDirectory : '',
+						system: $settings.system ?? undefined,
+						params: params,
+						history: _history,
+						files: chatFiles,
+						messages: createMessagesList(_history, _history.currentId),
+						tags: [],
+						timestamp: Date.now()
+					},
+					selectedFolderId,
+					chatVariables,
+					{ memoryExcluded: requestMemoryExcluded }
+				);
 
-			if (!createdChat?.id) throw new Error($i18n.t('Failed to create chat'));
-			// Fork: never send the first message of a chat the server did not mark as asked.
-			if (requestMemoryExcluded && createdChat.meta?.memory_excluded !== true) {
-				await deleteChatById(localStorage.token, createdChat.id).catch(() => null);
-				throw new Error($i18n.t('chat.memoryExcluded.createFailed'));
+				if (!createdChat?.id) throw new Error($i18n.t('Failed to create chat'));
+				// Fork: never send the first message of a chat the server did not mark as asked.
+				if (requestMemoryExcluded && createdChat.meta?.memory_excluded !== true) {
+					await deleteChatById(localStorage.token, createdChat.id).catch(() => null);
+					throw new Error($i18n.t('chat.memoryExcluded.createFailed'));
+				}
+				if (!Object.values(_history.messages).some((message) => message.role === 'assistant')) {
+					// A refused first message leaves no chat behind.
+					await initializeMachineDirectory(createdChat.id, context).catch(async (error) => {
+						if (await deleteChatById(localStorage.token, createdChat.id).catch(() => null))
+							throw error;
+					});
+				}
+				// Fork: after validation this chat owns the history even if its creator left.
+				onPersisted?.();
+				if (!_chatId) adoptDraftQueue(draft.key, createdChat.id, draft);
+			} finally {
+				if (!_chatId) draft.creating = false;
 			}
-			if (!Object.values(_history.messages).some((message) => message.role === 'assistant')) {
-				// A refused first message leaves no chat behind.
-				await initializeMachineDirectory(createdChat.id, context).catch(async (error) => {
-					if (await deleteChatById(localStorage.token, createdChat.id).catch(() => null))
-						throw error;
-				});
-			}
-			if (history !== _history || $chatId !== _chatId) return '';
+			if (!stillViewed() || $chatId !== _chatId) return '';
 			chat = createdChat;
 			if (selectedFolderId) updateFolderChatLists(createdChat, selectedFolderId);
 			_chatId = chat.id;
-			adoptDraftQueue(draftQueueKey, _chatId);
-			await chatId.set(_chatId);
+			chatId.set(_chatId);
 			if (tabbed) {
 				loadedChatIdProp = _chatId;
 				chatTitle.set(createdChat.chat?.title ?? createdChat.title);
 				await onSelectEmbeddedChat?.(_chatId);
 			}
+			if (!stillViewed()) return '';
 
 			if (!embedded) {
 				saveDraft(getChatInputDraft(), _chatId, false);
@@ -6093,6 +6285,7 @@
 			}
 
 			await tick();
+			if (!stillViewed()) return '';
 
 			// The sidebar catches up on its own; the reply does not wait for it.
 			void refreshChatList(localStorage.token);
@@ -6101,7 +6294,7 @@
 			if ($chatId === _chatId && $selectedFolder?.id === selectedFolderId) selectedFolder.set(null);
 		} else {
 			_chatId = isTemporaryChatId(_chatId) ? _chatId : createTemporaryChatId($socket?.id);
-			adoptDraftQueue(draftQueueKey, _chatId);
+			adoptDraftQueue(draft.key, _chatId, draft);
 			await chatId.set(_chatId);
 		}
 		await initializeMachineDirectory(_chatId, context);
