@@ -9,6 +9,9 @@ from open_webui.utils.reasoning_levels import advertised_levels
 
 log = logging.getLogger(__name__)
 ACTION = "generation_config"
+STATUS_KEYS = (
+    '"response"', '"reasoning"', '"reasoning_effort"', '"output_config"', '"thinking"',
+)
 
 
 def merge_generation_status(history, status):
@@ -94,20 +97,21 @@ class GenerationStatus:
             elif has_no_reasoning(model):
                 self.effort, self.source = "none", "not_applicable"
         self.done = False
+        self.seen_response = False
         self.pending = ""
 
     async def publish(self, done):
-        value = (
-            self.effort
-            if self.effort is not None
-            else ("unconfirmed" if done else "confirming…")
-        )
+        value = self.effort
+        if value is None:
+            if self.source == "not_reported":
+                value = "provider default (level not reported)"
+            else:
+                value = "unconfirmed" if done else "confirming…"
         suffix = " (provider default)" if self.source == "provider_default" else ""
         data = {
             "id": self.id,
             "action": ACTION,
             "description": f"{self.base_model} · reasoning: {value}{suffix}",
-            "done": done,
             "hidden": False,
             "base_model": self.base_model,
             "requested_base_model": self.requested_base_model,
@@ -115,32 +119,80 @@ class GenerationStatus:
             "reasoning_effort_source": self.source
             or ("unavailable" if done else "pending"),
         }
+        if done is not None:
+            data["done"] = done
+        self.done = done is True
         try:
             await self.emitter({"type": "status", "data": data})
         except Exception:
             # A display failure must not break or retry an upstream generation.
             log.warning("Unable to publish generation status", exc_info=True)
-        self.done = done
 
-    async def observe(self, event):
+    async def observe(self, event, *, is_responses, final=False):
         if self.done or not isinstance(event, dict):
             return
-        response = (
-            event.get("response") if isinstance(event.get("response"), dict) else event
-        )
+        kind = event.get("type")
+        if kind in ("error", "response.failed") or event.get("error") is not None:
+            return
+        response = event
+        if is_responses:
+            if not final:
+                if not isinstance(kind, str) or not kind.startswith("response."):
+                    return
+                response = event.get("response", event)
+                final = kind == "response.completed"
+            if (
+                not isinstance(response, dict)
+                or response.get("status") == "failed"
+                or response.get("error") is not None
+            ):
+                return
+        elif event.get("object") != "chat.completion.chunk" and not isinstance(
+            event.get("choices"), list
+        ):
+            return
+
+        first = not self.seen_response
+        self.seen_response = True
         reported_model = response.get("model")
         if isinstance(reported_model, str) and reported_model:
             self.base_model = reported_model
         actual = explicit_effort(response)
         if actual is not None:
             self.effort, self.source = actual, "response"
+        elif self.effort is None:
+            self.source = "not_reported"
+        if actual is not None or final:
             await self.publish(True)
+        elif first:
+            await self.publish(None)
 
     async def finish(self):
         if not self.done:
             await self.publish(True)
 
-    async def wrap(self, stream):
+    async def _observe_part(self, part, is_responses):
+        candidate = (
+            not self.seen_response
+            or bool(self.pending)
+            or any(key in part for key in STATUS_KEYS)
+        )
+        if not candidate and part.startswith("{") and part.endswith("}"):
+            return
+        self.pending += part + "\n"
+        if candidate:
+            try:
+                event = json.loads(self.pending)
+            except ValueError:
+                pass
+            else:
+                self.pending = ""
+                await self.observe(event, is_responses=is_responses)
+        if len(self.pending) > 262144:
+            self.pending = ""
+
+    async def wrap(self, stream, *, is_responses):
+        error_frame = False
         try:
             async with aclosing(stream):
                 async for line in stream:
@@ -150,20 +202,15 @@ class GenerationStatus:
                             if isinstance(line, bytes)
                             else line
                         )
-                        if isinstance(text, str) and text.startswith("data:"):
+                        if isinstance(text, str) and text.startswith("event:"):
+                            error_frame = text[6:].strip() in ("error", "response.failed")
+                        elif isinstance(text, str) and text.startswith("data:"):
                             part = text[5:].strip()
-                            if part != "[DONE]":
-                                self.pending += part + "\n"
-                                try:
-                                    event = json.loads(self.pending)
-                                except (ValueError, TypeError):
-                                    if len(self.pending) > 262144:
-                                        self.pending = ""
-                                else:
-                                    self.pending = ""
-                                    await self.observe(event)
+                            if part != "[DONE]" and not error_frame:
+                                await self._observe_part(part, is_responses)
                         elif isinstance(text, str) and not text.strip():
                             self.pending = ""
+                            error_frame = False
                     yield line
         finally:
             await self.finish()

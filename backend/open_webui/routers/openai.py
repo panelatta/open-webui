@@ -2389,7 +2389,7 @@ async def generate_chat_completion(
                         response_stream, artifact_scope, user, form_data.get('model'), (metadata or {}).get('chat_id')
                     )
                 return StreamingResponse(
-                    generation_status.wrap(response_stream) if generation_status else response_stream,
+                    generation_status.wrap(response_stream, is_responses=is_responses) if generation_status else response_stream,
                     status_code=r.status,
                     headers=response_headers,
                 )
@@ -2445,7 +2445,7 @@ async def generate_chat_completion(
                     return PlainTextResponse(status_code=r.status, content=response, headers=retry_headers)
 
             if generation_status:
-                await generation_status.observe(response)
+                await generation_status.observe(response, is_responses=is_responses, final=True)
 
             # Persist ownership before exposing identifiers to a client or a retry.
             if is_responses and isinstance(response, dict):

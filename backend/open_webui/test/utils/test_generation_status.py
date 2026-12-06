@@ -1,7 +1,7 @@
 import json
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -18,6 +18,235 @@ from open_webui.utils.middleware import (
     process_messages_with_output,
 )
 from open_webui.utils.post_chat_memory import _compact_messages
+
+
+UNKNOWN = ("confirming…", None, "pending")
+UNREPORTED = ("provider default (level not reported)", None, "not_reported")
+REQUEST = ("high", "high", "request")
+CATALOG = ("high (provider default)", "high", "provider_default")
+NO_REASONING = ("none", "none", "not_applicable")
+REPORTED = ("xhigh", "xhigh", "response")
+UNAVAILABLE = ("unconfirmed", None, "unavailable")
+CLAUDE = {"thinking": {"levels": ["low", "medium", "high", "xhigh", "max"]}}
+
+
+def assert_updates(emitter, model, *expected):
+    assert emitter.await_count == len(expected)
+    for call, (state, done) in zip(emitter.await_args_list, expected):
+        label, effort, source = state
+        data = call.args[0]["data"]
+        assert data["id"] == "generation-config:m1"
+        assert data["description"] == f"{model} · reasoning: {label}"
+        assert data["reasoning_effort"] == effort
+        assert data["reasoning_effort_source"] == source
+        if done is None:
+            assert "done" not in data
+        else:
+            assert data["done"] is done
+
+
+async def stream_lines(lines):
+    for line in lines:
+        yield line
+
+
+def frame(event):
+    return [f"data: {json.dumps(event)}\n", "\n"]
+
+
+async def forwarded_lines(status, lines, *, is_responses):
+    stream = status.wrap(stream_lines(lines), is_responses=is_responses)
+    for index, line in enumerate(lines):
+        assert await anext(stream) == line
+        yield index
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report", ["created", "completed", None])
+@pytest.mark.parametrize(
+    "params,catalog,initial,middle",
+    [
+        ({}, CLAUDE, UNKNOWN, UNREPORTED),
+        ({"reasoning": {"effort": "high"}}, CLAUDE, REQUEST, REQUEST),
+        ({}, {"thinking": {"levels": ["high"], "default_level": "high"}}, CATALOG, CATALOG),
+        ({}, {"supported_parameters": []}, NO_REASONING, NO_REASONING),
+    ],
+    ids=["unspecified", "requested", "catalog-default", "no-reasoning"],
+)
+async def test_responses_wire_sequence(report, params, catalog, initial, middle):
+    model = "gpt-6.2-sol" if report == "created" else "claude-opus-5-5"
+    emitter = AsyncMock()
+    status = GenerationStatus(emitter, "m1", {"model": model, **params}, catalog)
+    await status.publish(False)
+    expected = [(initial, False)]
+    lines = []
+    for kind in ("created", "in_progress", "output_text.delta", "completed"):
+        event = {"type": f"response.{kind}"}
+        if kind == "output_text.delta":
+            event["delta"] = "hi"
+        else:
+            event["response"] = {"model": model}
+            if kind == report:
+                event["response"]["reasoning"] = {"effort": "xhigh"}
+        lines.extend(frame(event))
+
+    assert_updates(emitter, model, *expected)
+    async for index in forwarded_lines(status, lines, is_responses=True):
+        if index == 0:
+            expected.append((REPORTED, True) if report == "created" else (middle, None))
+        elif index == 6 and report != "created":
+            expected.append((REPORTED if report else middle, True))
+        assert_updates(emitter, model, *expected)
+    await status.finish()
+    assert_updates(emitter, model, *expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report", ["first", "last", None])
+async def test_chat_wire_sequence(report):
+    model = "chat-model"
+    emitter = AsyncMock()
+    status = GenerationStatus(emitter, "m1", {"model": model}, {})
+    await status.publish(False)
+    first = {"object": "chat.completion.chunk", "choices": [{"delta": {"role": "assistant"}}]}
+    text_delta = {"content": '{"effort":"high"}', "reasoning_effort": "high"}
+    text = {"choices": [{"delta": text_delta}]}
+    usage = {"choices": [], "usage": {"total_tokens": 19}}
+    if report == "first":
+        first["reasoning_effort"] = "xhigh"
+    elif report == "last":
+        usage["output_config"] = {"effort": "xhigh"}
+    lines = [line for event in (first, text, usage) for line in frame({"model": model, **event})]
+    expected = [(UNKNOWN, False)]
+    async for index in forwarded_lines(status, lines, is_responses=False):
+        if index == 0:
+            expected.append((REPORTED, True) if report == "first" else (UNREPORTED, None))
+        elif index == 4 and report == "last":
+            expected.append((REPORTED, True))
+        assert_updates(emitter, model, *expected)
+    if report is None:
+        expected.append((UNREPORTED, True))
+    await status.finish()
+    assert_updates(emitter, model, *expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_responses", [True, False])
+@pytest.mark.parametrize("requested", [True, False])
+@pytest.mark.parametrize("reported", [True, False])
+async def test_nonstreaming_skips_intermediate_status(is_responses, requested, reported):
+    model = "model"
+    emitter = AsyncMock()
+    params = {"reasoning_effort": "high"} if requested else {}
+    status = GenerationStatus(emitter, "m1", {"model": model, **params}, {})
+    await status.publish(False)
+    result = {"object": "response", "output": []} if is_responses else {"choices": []}
+    if reported:
+        result["reasoning"] = {"effort": "xhigh"}
+    await status.observe(result, is_responses=is_responses, final=True)
+    fallback = REQUEST if requested else UNREPORTED
+    expected = [(REQUEST if requested else UNKNOWN, False), (REPORTED if reported else fallback, True)]
+    assert_updates(emitter, model, *expected)
+    await status.finish()
+    assert_updates(emitter, model, *expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binary", [True, False])
+@pytest.mark.parametrize("report", [True, False])
+async def test_first_valid_event_is_multiline_completed(binary, report):
+    emitter = AsyncMock()
+    status = GenerationStatus(emitter, "m1", {"model": "model"}, {})
+    await status.publish(False)
+    lines = [
+        "data: bad\n", "\n",
+        'data: {"type":"response.completed",\n', 'data: "response":\n',
+        'data: {"reasoning_effort":"xhigh"}}\n' if report else "data: {}}\n", "\n",
+    ]
+    if binary:
+        lines = [line.encode() for line in lines]
+    expected = [(UNKNOWN, False), (REPORTED if report else UNREPORTED, True)]
+    async for index in forwarded_lines(status, lines, is_responses=True):
+        assert_updates(emitter, "model", *(expected[:1] if index < 4 else expected))
+    assert_updates(emitter, "model", *expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_responses", [True, False])
+async def test_late_report_after_many_unparsed_deltas(monkeypatch, is_responses):
+    from open_webui.utils import generation_status
+
+    emitter = AsyncMock()
+    status = GenerationStatus(emitter, "m1", {"model": "model"}, {})
+    if is_responses:
+        first = {"type": "response.in_progress", "response": {}}
+        delta = {"type": "response.output_text.delta", "delta": "hello"}
+        late = ['data: {"type":"response.completed",\n', 'data: "response":{"reasoning_effort":"xhigh"}}\n']
+    else:
+        first = {"choices": []}
+        delta = {"choices": [{"delta": {"content": "hi"}}]}
+        late = ['data: {"choices":[],\n', 'data: "reasoning_effort":"xhigh"}\n']
+    lines = frame(first) + frame({**delta, "model": "model"}) * 256 + late + ["\n"]
+    loads = Mock(wraps=json.loads)
+    monkeypatch.setattr(generation_status, "json", SimpleNamespace(loads=loads))
+    await status.publish(False)
+    async for index in forwarded_lines(status, lines, is_responses=is_responses):
+        if index < len(lines) - 3:
+            assert loads.call_count == 1
+    assert loads.call_count == 2
+    assert_updates(emitter, "model", (UNKNOWN, False), (UNREPORTED, None), (REPORTED, True))
+
+
+@pytest.mark.asyncio
+async def test_late_report_after_deltas_without_blank_lines(monkeypatch):
+    from open_webui.utils import generation_status
+
+    emitter = AsyncMock()
+    status = GenerationStatus(emitter, "m1", {"model": "model"}, {})
+    first = 'data: {"type":"response.created","response":{}}\n'
+    delta = 'data: {"type":"response.output_text.delta","delta":"hello"}\n'
+    late = 'data: {"type":"response.completed","response":{"reasoning_effort":"xhigh"}}\n'
+    lines = [first] + [delta] * 256 + [late]
+    loads = Mock(wraps=json.loads)
+    monkeypatch.setattr(generation_status, "json", SimpleNamespace(loads=loads))
+    await status.publish(False)
+    async for index in forwarded_lines(status, lines, is_responses=True):
+        assert status.pending == ""
+        if index < len(lines) - 1:
+            assert loads.call_count == 1
+        else:
+            assert loads.call_count == 2
+            assert_updates(emitter, "model", (UNKNOWN, False), (UNREPORTED, None), (REPORTED, True))
+
+
+@pytest.mark.asyncio
+async def test_close_after_role_chunk_keeps_last_supported_status():
+    emitter = AsyncMock()
+    status = GenerationStatus(emitter, "m1", {"model": "model"}, {})
+    await status.publish(False)
+    closed = []
+
+    async def stream():
+        try:
+            yield "event: error\n"
+            yield 'data: {"choices":[],"reasoning_effort":"high"}\n'
+            yield "\n"
+            assert_updates(emitter, "model", (UNKNOWN, False))
+            yield 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n'
+        finally:
+            closed.append(True)
+
+    wrapped = status.wrap(stream(), is_responses=False)
+    async for line in wrapped:
+        if '"role"' in line:
+            break
+    assert_updates(emitter, "model", (UNKNOWN, False), (UNREPORTED, None))
+    await wrapped.aclose()
+    await status.finish()
+    assert closed == [True]
+    assert_updates(emitter, "model", (UNKNOWN, False), (UNREPORTED, None), (UNREPORTED, True))
 
 
 @pytest.mark.parametrize(
@@ -77,7 +306,8 @@ async def test_response_created_resolves_actual_unspecified_default_without_chan
         {
             "type": "response.created",
             "response": {"model": "gpt-6-astra", "reasoning": {"effort": "medium"}},
-        }
+        },
+        is_responses=True,
     )
     final = emitter.call_args.args[0]["data"]
     assert final["reasoning_effort"] == "medium"
@@ -100,7 +330,8 @@ async def test_response_overrides_requested_effort_and_reports_actual_base_model
         {
             "type": "response.created",
             "response": {"model": "real-model", "reasoning": {"effort": "high"}},
-        }
+        },
+        is_responses=True,
     )
     data = emitter.call_args.args[0]["data"]
     assert (
@@ -180,23 +411,37 @@ async def test_stream_bytes_remain_identical_and_actual_effort_is_emitted_before
         finally:
             closed.append(True)
 
-    output = [line async for line in status.wrap(stream())]
+    output = [line async for line in status.wrap(stream(), is_responses=True)]
     assert output == lines and closed == [True]
     assert emitter.await_count == 1
 
 
 @pytest.mark.asyncio
-async def test_stream_error_preserves_error_and_finishes_display():
+@pytest.mark.parametrize("requested", [True, False])
+async def test_stream_error_preserves_error_and_finishes_display(requested):
     emitter = AsyncMock()
-    status = GenerationStatus(emitter, "m1", {"model": "unknown"}, {})
+    params = {"reasoning_effort": "high"} if requested else {}
+    status = GenerationStatus(emitter, "m1", {"model": "unknown", **params}, {})
+    await status.publish(False)
 
     async def stream():
         yield b": keepalive\n"
+        for line in [
+            "data: [DONE]\n", "\n", "data: {bad}\n", "\n",
+            *frame({"type": "error", "reasoning_effort": "xhigh"}),
+            *frame({"type": "response.failed", "response": {"reasoning_effort": "xhigh"}}),
+        ]:
+            yield line
+        assert_updates(emitter, "unknown", (REQUEST if requested else UNKNOWN, False))
         raise RuntimeError("upstream disconnected")
 
     with pytest.raises(RuntimeError, match="upstream disconnected"):
-        _ = [line async for line in status.wrap(stream())]
-    assert emitter.call_args.args[0]["data"]["reasoning_effort_source"] == "unavailable"
+        _ = [line async for line in status.wrap(stream(), is_responses=True)]
+    await status.finish()
+    assert_updates(
+        emitter, "unknown", (REQUEST if requested else UNKNOWN, False),
+        (REQUEST if requested else UNAVAILABLE, True),
+    )
 
 
 @pytest.mark.asyncio
@@ -207,8 +452,29 @@ async def test_display_failure_does_not_fail_generation():
         {"model": "gpt-6-astra", "reasoning_effort": "high"},
         {},
     )
+    await status.publish(False)
+    lines = frame({"choices": []}) + frame({"choices": [], "reasoning_effort": "xhigh"})
+    assert [line async for line in status.wrap(stream_lines(lines), is_responses=False)] == lines
     await status.finish()
     assert status.done
+    assert_updates(
+        status.emitter, "gpt-6-astra", (REQUEST, False), (REQUEST, None), (REPORTED, True)
+    )
+
+
+@pytest.mark.asyncio
+async def test_finish_is_idempotent_during_final_publish():
+    emitter = AsyncMock()
+    status = GenerationStatus(emitter, "m1", {"model": "model"}, {})
+
+    async def finish_again(event):
+        if event["data"].get("done") and emitter.await_count == 2:
+            await status.finish()
+
+    emitter.side_effect = finish_again
+    await status.publish(False)
+    await status.finish()
+    assert_updates(emitter, "model", (UNKNOWN, False), (UNAVAILABLE, True))
 
 
 def test_status_updates_preserve_other_statuses_and_do_not_duplicate():
@@ -262,7 +528,8 @@ async def test_once_per_message_not_per_tool_retry_or_background_task(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_model_fallback_republishes_under_the_same_id(monkeypatch):
+@pytest.mark.parametrize("first_reported", [True, False])
+async def test_model_fallback_republishes_under_the_same_id(monkeypatch, first_reported):
     from open_webui.socket import main as socket
 
     emitter = AsyncMock()
@@ -274,11 +541,17 @@ async def test_model_fallback_republishes_under_the_same_id(monkeypatch):
     first = await start_generation_status(
         request, metadata, {"model": "gpt-6.2-sol"}, {}
     )
+    response = {"reasoning_effort": "xhigh"} if first_reported else {}
+    await first.observe({"type": "response.created", "response": response}, is_responses=True)
+    prior = (REPORTED, True) if first_reported else (UNREPORTED, None)
+    assert_updates(emitter, "gpt-6.2-sol", (UNKNOWN, False), prior)
     # Same base again (a tool round or retry): nothing new.
     assert (
         await start_generation_status(request, metadata, {"model": "gpt-6.2-sol"}, {})
         is None
     )
+    assert emitter.await_count == 2
+    emitter.reset_mock()
     # Fallback to another base: one more status, same ID, naming the new base.
     second = await start_generation_status(
         request, metadata, {"model": "gpt-6.2-astra"}, {}
@@ -286,7 +559,17 @@ async def test_model_fallback_republishes_under_the_same_id(monkeypatch):
     assert first is not None and second is not None and first.id == second.id
     shown = emitter.await_args_list[-1].args[0]["data"]
     assert shown["base_model"] == "gpt-6.2-astra" and shown["id"] == first.id
-    assert emitter.await_count == 2
+    assert_updates(emitter, "gpt-6.2-astra", (UNKNOWN, False))
+    await second.observe({"type": "response.output_text.delta", "delta": "hi"}, is_responses=True)
+    await second.observe(
+        {"type": "response.completed", "response": {"reasoning_effort": "medium"}},
+        is_responses=True,
+    )
+    await second.finish()
+    assert_updates(
+        emitter, "gpt-6.2-astra", (UNKNOWN, False), (UNREPORTED, None),
+        (("medium", "medium", "response"), True),
+    )
 
 
 @pytest.mark.asyncio

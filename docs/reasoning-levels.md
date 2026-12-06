@@ -93,12 +93,19 @@ the web chat and Open Relay's existing status-history UI; it is not an assistant
 message or a reasoning/output item. The initial value is taken after alias
 resolution, client fallback, model defaults and transport conversion.
 
-Responses API `response.created` metadata can confirm the actual effort even
-when the request omitted it. Response-reported values take precedence over
-request values. Otherwise, the display uses an explicit request value or a
-provider-advertised default that belongs to its supported list (labeled
-`provider default`). Non-reasoning models show `none`. If neither the request
-nor the provider exposes a concrete value, the status ends as `unconfirmed`.
+The initial status (`done: false`) shows the request effort, a supported catalog
+default (e.g. `high (provider default)`), `none` for a non-reasoning model, or
+`confirming…` if unknown. If the first valid Responses event or Chat Completions
+chunk reports no effort, the web UI stops flashing: the status omits `done` so
+it remains replaceable. Known values keep their labels; an unknown value becomes
+`provider default (level not reported)` with a null effort and source `not_reported`.
+This means the choice was left to the provider, not that a catalog default is known.
+
+A reported effort (even as late as `response.completed`) overrides that display
+and finalizes it immediately (`done: true`). Otherwise the stream ends with the
+last supported value or label. With no valid response, an unknown value ends as
+`unconfirmed` (source `unavailable`), not as a provider default. A non-streaming
+response goes straight to the final status without an intermediate update.
 No effort is injected or changed just to populate the display.
 
 A stable status ID replaces the pending entry in the database and web UI; Open
