@@ -1900,6 +1900,7 @@
 	"Image model": "",
 	"Image Size": "",
 	"Image unavailable": "",
+	"Image unavailable: {{description}}": "",
 	"Image, resources, network, and environment variables. Unset values use the server defaults.": "",
 	"image/*, video/*": "",
 	"Images": "",

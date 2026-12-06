@@ -1889,6 +1889,7 @@
 	"Image model": "",
 	"Image Size": "",
 	"Image unavailable": "图片不可用",
+	"Image unavailable: {{description}}": "图片不可用：{{description}}",
 	"Image, resources, network, and environment variables. Unset values use the server defaults.": "",
 	"image/*, video/*": "image/*, video/*",
 	"Images": "图片",
