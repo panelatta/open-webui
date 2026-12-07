@@ -152,12 +152,16 @@ from open_webui.utils.misc import (
 from open_webui.utils.models import check_model_access
 from open_webui.utils.model_fallback import (
     apply_fallback_to_form_data,
+    fallback_kind,
+    fallback_reason,
     fallback_state,
     fallback_status,
-    is_fallback_error,
+    is_policy_error,
     next_fallback,
     output_allows_fallback,
     record_fallback,
+    response_fallback_kind,
+    restore_request_system,
 )
 from open_webui.utils.oauth import get_system_oauth_token
 from open_webui.utils.payload import apply_params_to_form_data, apply_system_prompt_to_body
@@ -6458,14 +6462,84 @@ async def streaming_chat_response_handler(response, ctx):
 
                 return retry_form_data
 
+            async def policy_restart(fallback, request_form_data):
+                """Start the reply over on a model picked because a safety check stopped the last one.
+
+                Everything the stopped model produced is dropped (text, searches, tool rounds); only what
+                was prepared before the first request stays. Returns the request for the new model: the
+                messages as they were before the tool rounds, with the new model's own system prompt in
+                place of the stopped model's. Later tool rounds build on the same messages.
+                """
+                nonlocal content_parts
+                nonlocal usage
+                nonlocal output
+                nonlocal prior_output
+                nonlocal last_response_id
+                nonlocal followup_start
+                nonlocal followup_head
+                nonlocal messages
+
+                output = []
+                prior_output = list(preloaded_output)
+                followup_start = len(prior_output)
+                followup_head = None
+                content_parts[:] = []
+                usage = None
+                last_response_id = None
+                responses_web_search_status_signatures.clear()
+                form_data.pop('reasoning_effort_level', None)
+
+                restart_messages = copy.deepcopy(form_data['messages'])
+                if fallback['mode'] == 'model':
+                    restored = restore_request_system(restart_messages, metadata)
+                    if restored is None:
+                        log.warning(
+                            'No copy of the request system message; %s keeps the prompt of the model it replaces',
+                            fallback['id'],
+                        )
+                    else:
+                        info = fallback.get('info')
+                        system = info.params.model_dump().get('system') if info and info.params else None
+                        restart_messages = (
+                            await apply_system_prompt_to_body(system, {'messages': restored}, metadata, user)
+                        )['messages']
+                form_data['messages'] = restart_messages
+                messages = list(restart_messages)
+
+                restart = copy.deepcopy(request_form_data)
+                restart['messages'] = copy.deepcopy(restart_messages)
+                restart['stream'] = True
+                restart.pop('previous_response_id', None)
+                return restart
+
+            async def show_kept_output():
+                """Save and show what is left of the reply after a model switch dropped part of it."""
+                kept_output = full_output()
+                kept_content = serialize_output(kept_output) if kept_output else ''
+                if metadata.get('chat_id') and not metadata['chat_id'].startswith('channel:'):
+                    try:
+                        await Chats.upsert_message_to_chat_by_id_and_message_id(
+                            metadata['chat_id'],
+                            metadata['message_id'],
+                            {'content': kept_content, 'output': kept_output, 'error': None},
+                        )
+                    except Exception:
+                        pass
+                await event_emitter(
+                    {'type': 'chat:completion', 'data': {'content': kept_content, 'output': kept_output}}
+                )
+
             async def start_model_fallback(error, base_form_data, bypass_system_prompt=False, followup=False):
                 """Ask the next model on the fallback list when this one failed before answering.
 
-                Returns (form_data, streaming response) for the new model, or None to keep
+                Returns (form_data, streaming response, restarted) for the new model, or None to keep
                 the original error. Only reasoning and hosted searches may be discarded.
 
                 followup: base_form_data is a tool follow-up request. It already carries the earlier
                 rounds, so the next model continues from them and the reply so far is kept.
+
+                A reply stopped by the provider's safety check starts over on the model's policy list
+                instead, wherever it was stopped (restarted is then True); see policy_restart.
                 """
                 nonlocal content_parts
                 nonlocal usage
@@ -6473,23 +6547,29 @@ async def streaming_chat_response_handler(response, ctx):
                 nonlocal prior_output
                 nonlocal last_response_id
 
+                kind = fallback_kind(error)
+                if kind is None:
+                    return None
+                if kind == 'policy':
+                    # A reply being continued keeps what it already has, so it cannot start over.
+                    if continuing:
+                        return None
                 # Preloaded output is already in the request, so the next model gets it too.
-                if (
-                    not (followup or only_preloaded_output())
-                    or not output_allows_fallback(output)
-                    or not is_fallback_error(error)
-                ):
+                elif not (followup or only_preloaded_output()) or not output_allows_fallback(output):
                     return None
 
                 while True:
-                    fallback = await next_fallback(request, user, metadata)
+                    fallback = await next_fallback(request, user, metadata, kind=kind)
                     if fallback is None:
                         return None
+                    policy = kind == 'policy'
+                    reason = fallback_reason(kind)
                     origin_id = fallback_state(metadata)['origin']
-                    record_fallback(metadata, fallback, 'upstream_error')
+                    record_fallback(metadata, fallback, reason)
                     log.warning(
-                        'Model %s failed before answering (%s); answering with %s (%s) for chat_id=%s message_id=%s',
+                        'Model %s %s (%s); answering with %s (%s) for chat_id=%s message_id=%s',
                         origin_id,
+                        'was stopped by a safety check' if policy else 'failed before answering',
                         error,
                         fallback['id'],
                         fallback['mode'],
@@ -6497,39 +6577,31 @@ async def streaming_chat_response_handler(response, ctx):
                         metadata.get('message_id'),
                     )
 
-                    output = []
-                    if not followup:
-                        # Earlier rounds keep their text and usage.
-                        content_parts[:] = []
-                        usage = None
-                    last_response_id = None
-                    responses_web_search_status_signatures.clear()
                     tool_calls.clear()
-                    # Later tool rounds reuse form_data; a level picked for the first model may not exist here.
-                    form_data.pop('reasoning_effort_level', None)
+                    if policy:
+                        retry_form_data = apply_fallback_to_form_data(
+                            await policy_restart(fallback, base_form_data), metadata, origin_id, fallback
+                        )
+                    else:
+                        output = []
+                        if not followup:
+                            # Earlier rounds keep their text and usage.
+                            content_parts[:] = []
+                            usage = None
+                        last_response_id = None
+                        responses_web_search_status_signatures.clear()
+                        # Later tool rounds reuse form_data; a level picked for the first model may not exist here.
+                        form_data.pop('reasoning_effort_level', None)
 
-                    retry_form_data = apply_fallback_to_form_data(
-                        copy.deepcopy(base_form_data), metadata, origin_id, fallback
-                    )
-                    retry_form_data['stream'] = True
-                    retry_form_data.pop('previous_response_id', None)
+                        retry_form_data = apply_fallback_to_form_data(
+                            copy.deepcopy(base_form_data), metadata, origin_id, fallback
+                        )
+                        retry_form_data['stream'] = True
+                        retry_form_data.pop('previous_response_id', None)
 
-                    kept_output = full_output()
-                    kept_content = serialize_output(kept_output) if kept_output else ''
-                    if metadata.get('chat_id') and not metadata['chat_id'].startswith('channel:'):
-                        try:
-                            await Chats.upsert_message_to_chat_by_id_and_message_id(
-                                metadata['chat_id'],
-                                metadata['message_id'],
-                                {'content': kept_content, 'output': kept_output, 'error': None},
-                            )
-                        except Exception:
-                            pass
+                    await show_kept_output()
                     await event_emitter(
-                        {'type': 'chat:completion', 'data': {'content': kept_content, 'output': kept_output}}
-                    )
-                    await event_emitter(
-                        {'type': 'status', 'data': fallback_status(request, origin_id, fallback, 'upstream_error')}
+                        {'type': 'status', 'data': fallback_status(request, origin_id, fallback, reason)}
                     )
 
                     try:
@@ -6537,20 +6609,24 @@ async def streaming_chat_response_handler(response, ctx):
                             request,
                             retry_form_data,
                             user,
-                            bypass_system_prompt=bypass_system_prompt,
+                            # A restarted request already carries the new model's prompt.
+                            bypass_system_prompt=True if policy else bypass_system_prompt,
                         )
                     except Exception as e:
                         status_code = e.status_code if isinstance(e, HTTPException) else None
-                        if not is_fallback_error(e.detail if isinstance(e, HTTPException) else str(e), status_code):
-                            return None
-                        continue
-                    if isinstance(retry_response, StreamingResponse):
-                        return retry_form_data, retry_response
-
-                    error = get_response_error_detail(retry_response) if isinstance(retry_response, Response) else None
-                    status_code = getattr(retry_response, 'status_code', None)
-                    if not is_fallback_error(error, status_code):
+                        next_kind = fallback_kind(e.detail if isinstance(e, HTTPException) else str(e), status_code)
+                    else:
+                        if isinstance(retry_response, StreamingResponse):
+                            return retry_form_data, retry_response, policy
+                        next_kind = (
+                            response_fallback_kind(retry_response)
+                            if isinstance(retry_response, Response)
+                            else fallback_kind(None, getattr(retry_response, 'status_code', None))
+                        )
+                    if next_kind is None or (next_kind == 'policy' and continuing):
                         return None
+                    if next_kind == 'policy':
+                        kind = 'policy'
 
             async def request_followup(followup_form_data):
                 """Send a tool follow-up; when the model is unavailable, ask the next one on its fallback list.
@@ -6569,18 +6645,23 @@ async def streaming_chat_response_handler(response, ctx):
                         )
                     except Exception as e:
                         status_code = e.status_code if isinstance(e, HTTPException) else None
-                        if not is_fallback_error(e.detail if isinstance(e, HTTPException) else str(e), status_code):
+                        kind = fallback_kind(e.detail if isinstance(e, HTTPException) else str(e), status_code)
+                        if kind is None or (kind == 'policy' and continuing):
                             raise
                         failure = e
                     else:
                         status_code = getattr(response, 'status_code', 200)
                         if isinstance(response, StreamingResponse) or status_code < 400:
                             return followup_form_data, response
-                        error = get_response_error_detail(response) if isinstance(response, Response) else None
-                        if not is_fallback_error(error, status_code):
+                        kind = (
+                            response_fallback_kind(response)
+                            if isinstance(response, Response)
+                            else fallback_kind(None, status_code)
+                        )
+                        if kind is None or (kind == 'policy' and continuing):
                             return followup_form_data, response
 
-                    fallback = await next_fallback(request, user, metadata)
+                    fallback = await next_fallback(request, user, metadata, kind=kind)
                     if fallback is None:
                         if failure is not None:
                             raise failure
@@ -6592,20 +6673,32 @@ async def streaming_chat_response_handler(response, ctx):
                         except Exception:
                             log.debug('Failed to clean up a dropped error response', exc_info=True)
                     origin_id = fallback_state(metadata)['origin']
-                    record_fallback(metadata, fallback, 'upstream_error')
+                    reason = fallback_reason(kind)
+                    record_fallback(metadata, fallback, reason)
                     log.warning(
-                        'Model %s unavailable in a tool follow-up; answering with %s (%s) for chat_id=%s message_id=%s',
+                        'Model %s %s in a tool follow-up; answering with %s (%s) for chat_id=%s message_id=%s',
                         origin_id,
+                        'was stopped by a safety check' if kind == 'policy' else 'unavailable',
                         fallback['id'],
                         fallback['mode'],
                         metadata.get('chat_id'),
                         metadata.get('message_id'),
                     )
-                    form_data.pop('reasoning_effort_level', None)
-                    followup_form_data = apply_fallback_to_form_data(followup_form_data, metadata, origin_id, fallback)
-                    followup_form_data.pop('previous_response_id', None)
+                    if kind == 'policy':
+                        # The caller takes the reply so far as the prefix of the next stream: by now, nothing
+                        # but what was prepared before the first request.
+                        followup_form_data = apply_fallback_to_form_data(
+                            await policy_restart(fallback, followup_form_data), metadata, origin_id, fallback
+                        )
+                        await show_kept_output()
+                    else:
+                        form_data.pop('reasoning_effort_level', None)
+                        followup_form_data = apply_fallback_to_form_data(
+                            followup_form_data, metadata, origin_id, fallback
+                        )
+                        followup_form_data.pop('previous_response_id', None)
                     await event_emitter(
-                        {'type': 'status', 'data': fallback_status(request, origin_id, fallback, 'upstream_error')}
+                        {'type': 'status', 'data': fallback_status(request, origin_id, fallback, reason)}
                     )
 
             async def emit_responses_web_search_statuses(items: list):
@@ -7907,8 +8000,12 @@ async def streaming_chat_response_handler(response, ctx):
                         nonlocal base_form_data
                         nonlocal replay_form_data
                         nonlocal contextual_attempt
+                        nonlocal bypass_system_prompt
 
-                        followup = replay_form_data is not None and not contextual_retried
+                        # A reply a safety check stopped starts over; there is nothing to replay.
+                        followup = (
+                            replay_form_data is not None and not contextual_retried and not is_policy_error(error)
+                        )
                         started = await start_model_fallback(
                             error,
                             replay_form_data if followup else base_form_data,
@@ -7917,13 +8014,17 @@ async def streaming_chat_response_handler(response, ctx):
                         )
                         if started is None:
                             return False
-                        current_form_data, current_response = started
-                        if followup:
+                        current_form_data, current_response, restarted = started
+                        if followup and not restarted:
                             replay_form_data = copy.deepcopy(current_form_data)
                             # A contextual retry still starts from the messages before the tool rounds.
                             base_form_data = {**copy.deepcopy(current_form_data), 'messages': base_form_data['messages']}
                         else:
                             base_form_data = copy.deepcopy(current_form_data)
+                            if restarted:
+                                # The restarted request carries the new model's prompt and no earlier rounds.
+                                replay_form_data = None
+                                bypass_system_prompt = True
                         contextual_attempt = 0
                         background_attempts_by_response_id.clear()
                         saved_retry_cursor.clear()

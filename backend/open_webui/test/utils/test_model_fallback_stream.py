@@ -1,6 +1,7 @@
 """Falling back inside the stream: allowed while the model has produced nothing, whatever was preloaded."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,9 +51,10 @@ def _overloaded_stream(*before):
     )
 
 
-def _setup(monkeypatch, candidates=('fallback-model',)):
+def _setup(monkeypatch, candidates=('fallback-model',), policy_candidates=()):
     requests = []
     remaining = list(candidates)
+    policy_remaining = list(policy_candidates)
 
     async def fake_generate_chat_completion(request, form_data, user, bypass_system_prompt=False):
         requests.append({'model': form_data['model'], 'messages': json.loads(json.dumps(form_data['messages']))})
@@ -61,11 +63,15 @@ def _setup(monkeypatch, candidates=('fallback-model',)):
             route_idx=2,
         )
 
-    async def fake_next_fallback(request, user, metadata, current_model_id=None):
-        if not remaining:
+    async def fake_next_fallback(request, user, metadata, current_model_id=None, kind='unavailable'):
+        if (metadata.get('model_fallback') or {}).get('policy'):
+            kind = 'policy'
+        queue = policy_remaining if kind == 'policy' else remaining
+        if not queue:
             return None
-        model_id = remaining.pop(0)
-        return {'id': model_id, 'mode': 'model', 'model': {'id': model_id}, 'info': None, 'name': model_id}
+        model_id = queue.pop(0)
+        info = SimpleNamespace(params=SimpleNamespace(model_dump=lambda: {'system': 'PROMPT-' + model_id.upper()}))
+        return {'id': model_id, 'mode': 'model', 'model': {'id': model_id}, 'info': info, 'name': model_id}
 
     def fake_fallback_status(request, origin_id, fallback, reason):
         return {'action': 'model_fallback', 'from_id': origin_id, 'to_id': fallback['id'], 'reason': reason, 'done': True}
@@ -196,8 +202,8 @@ def _final_stream():
     )
 
 
-def _script(monkeypatch, steps, candidates=('fallback-model',)):
-    requests = _setup(monkeypatch, candidates)
+def _script(monkeypatch, steps, candidates=('fallback-model',), policy_candidates=()):
+    requests = _setup(monkeypatch, candidates, policy_candidates)
     requests.clear()
 
     async def fake_generate_chat_completion(request, form_data, user, bypass_system_prompt=False):
@@ -355,3 +361,175 @@ async def test_tool_rounds_after_a_first_round_switch_stay_on_the_fallback(monke
     assert results == ['result 1']
     assert len(_fallback_lines(events)) == 1
     assert upserts[-1]['done'] is True and not upserts[-1].get('error')
+
+
+# --- replies stopped by the provider's safety check: they start over on the model's policy list ---
+
+CYBER = {
+    'type': 'error',
+    'sequence_number': 3,
+    'error': {
+        'code': 'cyber_policy',
+        'message': 'This content was flagged for possible cybersecurity risk.',
+        'param': None,
+        'type': 'invalid_request',
+    },
+}
+PARTIAL = {
+    'type': 'response.output_item.done', 'sequence_number': 2, 'response_id': 'resp_origin', 'output_index': 0,
+    'item': {'type': 'message', 'id': 'msg_1', 'status': 'completed', 'role': 'assistant',
+             'content': [{'type': 'output_text', 'text': 'Partial answer already shown.'}]},
+}
+
+
+def _cyber_stream(*before):
+    return _sse_response(
+        [{'type': 'response.in_progress', 'sequence_number': 1, 'response': {'id': 'resp_origin'}}, *before, CYBER],
+        route_idx=2,
+    )
+
+
+def _with_prompts(form):
+    """The request as it is after the picked model's own prompt was added in front of the user's."""
+    form['metadata']['request_system_message'] = {'message': {'role': 'system', 'content': 'About me'}}
+    form['messages'].insert(0, {'role': 'system', 'content': 'PROMPT-ORIGIN\nAbout me'})
+    return form
+
+
+def _system(messages):
+    return [m['content'] for m in messages if m.get('role') == 'system']
+
+
+@pytest.mark.anyio
+async def test_policy_stop_in_a_tool_followup_starts_over_on_the_policy_model(monkeypatch):
+    requests = _script(
+        monkeypatch,
+        [
+            lambda: _cyber_stream(PARTIAL),  # follow-up to call_1: some answer text, then stopped
+            lambda: _tool_call_stream('call_2', 'resp_p_1'),  # the policy model gets the first request again
+            _final_stream,  # and its own follow-up
+        ],
+        policy_candidates=('policy-model',),
+    )
+    results = []
+
+    events, upserts = await _run_streaming_handler(
+        monkeypatch, _tool_call_stream('call_1', 'resp_1'), form_data=_with_prompts(_tool_form(results))
+    )
+
+    assert [r['model'] for r in requests] == ['origin-model', 'policy-model', 'policy-model']
+    # Nothing of the stopped model is passed on: no tool round, and its prompt gives way to the new model's.
+    assert _ids(requests[1]['messages']) == ({}, {})
+    assert _system(requests[1]['messages']) == ['PROMPT-POLICY-MODEL\nAbout me']
+    assert requests[1]['bypass'] is True and requests[2]['bypass'] is True
+    assert _ids(requests[2]['messages']) == ({'call_2': 1}, {'call_2': 1})
+    assert _system(requests[2]['messages']) == ['PROMPT-POLICY-MODEL\nAbout me']
+    assert [line['reason'] for line in _fallback_lines(events)] == ['policy']
+    final = upserts[-1]
+    assert final['done'] is True and not final.get('error')
+    assert [i['call_id'] for i in final['output'] if i['type'] == 'function_call'] == ['call_2']
+    assert middleware.get_output_text(final['output']) == 'final answer'
+    assert 'Partial answer' not in json.dumps(final)
+    assert not any(e.get('data', {}).get('error') for e in events)
+
+
+@pytest.mark.anyio
+async def test_policy_stop_in_the_first_stream_keeps_only_what_was_preloaded(monkeypatch):
+    requests = _script(monkeypatch, [_final_stream], policy_candidates=('policy-model',))
+
+    events, upserts = await _run_streaming_handler(
+        monkeypatch,
+        _cyber_stream(PARTIAL),
+        form_data=_with_prompts(_form(initial_output=[dict(item) for item in MEMORY])),
+    )
+
+    assert [r['model'] for r in requests] == ['policy-model']
+    assert json.dumps(requests[0]['messages']).count('remembered facts') == 1
+    assert _system(requests[0]['messages']) == ['PROMPT-POLICY-MODEL\nAbout me']
+    final = upserts[-1]
+    assert final['done'] is True and not final.get('error')
+    assert [item['type'] for item in final['output']] == ['function_call', 'function_call_output', 'message']
+    assert middleware.get_output_text(final['output']) == 'final answer'
+    assert [line['reason'] for line in _fallback_lines(events)] == ['policy']
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('refusal', ['response', 'exception'])
+async def test_policy_refusal_of_a_tool_followup_request_starts_over(monkeypatch, refusal):
+    refused = (
+        (lambda: JSONResponse(status_code=400, content={'error': dict(CYBER['error'])}))
+        if refusal == 'response'
+        else HTTPException(status_code=400, detail={'error': dict(CYBER['error'])})
+    )
+    requests = _script(monkeypatch, [refused, _final_stream], policy_candidates=('policy-model',))
+    results = []
+
+    events, upserts = await _run_streaming_handler(
+        monkeypatch, _tool_call_stream('call_1', 'resp_1'), form_data=_with_prompts(_tool_form(results))
+    )
+
+    assert [r['model'] for r in requests] == ['origin-model', 'policy-model']
+    assert _ids(requests[1]['messages']) == ({}, {})
+    assert _system(requests[1]['messages']) == ['PROMPT-POLICY-MODEL\nAbout me']
+    assert [line['reason'] for line in _fallback_lines(events)] == ['policy']
+    final = upserts[-1]
+    assert final['done'] is True and not final.get('error')
+    assert not [i for i in final['output'] if i['type'] == 'function_call']
+    assert middleware.get_output_text(final['output']) == 'final answer'
+
+
+@pytest.mark.anyio
+async def test_policy_stop_without_a_policy_list_stays_an_error(monkeypatch):
+    # The ordinary list names models of the same provider; they would be stopped too.
+    requests = _script(monkeypatch, [_final_stream], candidates=('fallback-model',))
+
+    events, upserts = await _run_streaming_handler(monkeypatch, _cyber_stream(), form_data=_with_prompts(_form()))
+
+    assert requests == []
+    assert not _fallback_lines(events)
+    assert 'cyber_policy' in json.dumps([e for e in events if e.get('data', {}).get('error')] + upserts)
+
+
+@pytest.mark.anyio
+async def test_policy_stop_does_not_restart_a_reply_being_continued(monkeypatch):
+    requests = _script(monkeypatch, [_final_stream], policy_candidates=('policy-model',))
+    prefix = {'id': 'msg_prefix', 'type': 'message', 'role': 'assistant', 'status': 'completed',
+              'content': [{'type': 'output_text', 'text': 'Earlier text. '}]}
+    form = _form(assistant_message_id='message_1')
+    form['messages'].append({'role': 'assistant', 'content': 'Earlier text. '})
+
+    events, upserts = await _run_streaming_handler(
+        monkeypatch, _cyber_stream(), form_data=form,
+        assistant_message={'content': 'Earlier text. ', 'output': [prefix]},
+    )
+
+    assert requests == []
+    assert not _fallback_lines(events)
+
+
+@pytest.mark.anyio
+async def test_a_failing_policy_model_hands_over_to_the_next_one_on_the_policy_list(monkeypatch):
+    refused = lambda: JSONResponse(status_code=503, content={'error': {'message': 'server_is_overloaded'}})
+    requests = _script(
+        monkeypatch,
+        [
+            _cyber_stream,  # follow-up to call_1 on the picked model
+            lambda: _tool_call_stream('call_2', 'resp_p_1'),  # first policy model starts over
+            refused,  # and is unavailable for its follow-up
+            _final_stream,  # the second policy model continues from that follow-up
+        ],
+        candidates=('fallback-model',),
+        policy_candidates=('policy-a', 'policy-b'),
+    )
+    results = []
+
+    events, upserts = await _run_streaming_handler(
+        monkeypatch, _tool_call_stream('call_1', 'resp_1'), form_data=_with_prompts(_tool_form(results))
+    )
+
+    assert [r['model'] for r in requests] == ['origin-model', 'policy-a', 'policy-a', 'policy-b']
+    assert _ids(requests[3]['messages']) == ({'call_2': 1}, {'call_2': 1})
+    assert [line['reason'] for line in _fallback_lines(events)] == ['policy', 'upstream_error']
+    final = upserts[-1]
+    assert final['done'] is True and not final.get('error')
+    assert middleware.get_output_text(final['output']) == 'final answer'

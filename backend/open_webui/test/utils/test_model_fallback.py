@@ -223,3 +223,117 @@ async def test_router_sends_the_swapped_base_model(monkeypatch):
     request.app.state.OPENAI_MODELS['gpt-6.2-sol'] = {'id': 'gpt-6.2-sol', 'urlIdx': 0}
     await openai.generate_chat_completion(request, body, SimpleNamespace(role='admin'))
     assert json.loads(session.request.call_args.kwargs['data'])['model'] == 'gpt-6.2-sol'
+
+
+# --- replies stopped by the provider's safety check ------------------------------------------------
+
+CYBER = {
+    'type': 'error',
+    'error': {
+        'code': 'cyber_policy',
+        'message': 'This content was flagged for possible cybersecurity risk.',
+        'param': None,
+        'type': 'invalid_request',
+    },
+    'sequence_number': 190,
+}
+
+
+def policy_info(model_id, base=None, fallbacks=None, policy=None):
+    row = info(model_id, base, fallbacks)
+    row.meta = SimpleNamespace(model_dump=lambda: {'fallback_model_ids': fallbacks, 'policy_fallback_model_ids': policy})
+    return row
+
+
+def test_policy_errors_are_their_own_kind():
+    assert mf.is_policy_error(CYBER) and not mf.is_fallback_error(CYBER)
+    assert mf.fallback_kind(CYBER) == 'policy'
+    assert mf.fallback_kind({'error': CYBER['error']}, 400) == 'policy'
+    assert mf.fallback_kind('auth_unavailable: no auth available', 503) == 'unavailable'
+    assert mf.fallback_kind({'code': 'content_policy_violation', 'message': 'blocked'}, 500) is None
+    assert mf.fallback_kind({'code': 'context_length_exceeded'}, 400) is None
+    assert mf.fallback_reason('policy') == 'policy' and mf.fallback_reason('unavailable') == 'upstream_error'
+    # An error response carries the code in its body; the message alone is what the detail helper returns.
+    refused = SimpleNamespace(status_code=400, body=json.dumps({'error': CYBER['error']}).encode())
+    assert mf.response_fallback_kind(refused) == 'policy'
+    worded = SimpleNamespace(status_code=400, body=json.dumps({'error': {'message': CYBER['error']['message']}}).encode())
+    assert mf.response_fallback_kind(worded) == 'policy'
+    busy = SimpleNamespace(status_code=503, body=json.dumps({'error': {'message': 'server_is_overloaded'}}).encode())
+    assert mf.response_fallback_kind(busy) == 'unavailable'
+    too_long = SimpleNamespace(status_code=400, body=json.dumps({'error': {'code': 'context_length_exceeded'}}).encode())
+    assert mf.response_fallback_kind(too_long) is None
+
+
+def test_meta_keeps_a_separate_policy_list():
+    meta = ModelMeta(policy_fallback_model_ids=[' opus ', 'opus', 'agent:x:y:z', ''])
+    assert meta.policy_fallback_model_ids == ['opus'] and meta.fallback_model_ids is None
+    form = ModelForm(id='self', name='Self', meta={'policy_fallback_model_ids': ['self', 'opus']}, params={})
+    assert form.meta.policy_fallback_model_ids == ['opus']
+    assert mf.get_policy_fallback_model_ids({'policy_fallback_model_ids': ['a', 'self']}, 'self') == ['a']
+    assert mf.get_policy_fallback_model_ids({'fallback_model_ids': ['a']}) == []
+
+
+@pytest.mark.asyncio
+async def test_policy_fallback_uses_only_the_models_own_policy_list(rows):
+    rows.update(
+        sol=policy_info('sol', 'gpt-sol', ['astra'], ['opus', 'haiku']),
+        astra=policy_info('astra', 'gpt-astra', ['sol'], ['other']),
+        opus=policy_info('opus', 'claude-opus', ['astra']),
+        haiku=policy_info('haiku', 'claude-haiku'),
+    )
+    models = {
+        'sol': preset('sol', 'gpt-sol'),
+        'astra': preset('astra', 'gpt-astra'),
+        'opus': preset('opus', 'claude-opus'),
+        'haiku': preset('haiku', 'claude-haiku'),
+        'other': preset('other', 'claude-opus'),
+        **{base: bare(base) for base in ('gpt-sol', 'gpt-astra', 'claude-opus', 'claude-haiku')},
+    }
+    request = request_with(models)
+    assert await mf.fallback_candidates('sol', kind='policy') == ['opus', 'haiku']
+    assert await mf.fallback_candidates('sol') == ['astra']
+    assert await mf.fallback_candidates('opus', kind='policy') == []
+
+    metadata = {'model_id': 'sol'}
+    mf.fallback_state(metadata)
+    first = await mf.next_fallback(request, ADMIN, metadata, kind='policy')
+    assert (first['id'], first['mode']) == ('opus', 'model')
+    mf.record_fallback(metadata, first, mf.POLICY_REASON)
+    assert metadata[mf.FALLBACK_STATE_KEY]['policy'] is True
+    # Once off the provider that stopped it, the reply never goes back to the ordinary list.
+    second = await mf.next_fallback(request, ADMIN, metadata)
+    assert second['id'] == 'haiku'
+    mf.record_fallback(metadata, second, 'upstream_error')
+    assert await mf.next_fallback(request, ADMIN, metadata) is None
+
+    untouched = {'model_id': 'sol'}
+    mf.fallback_state(untouched)
+    assert (await mf.next_fallback(request, ADMIN, untouched))['id'] == 'astra'
+    rows['sol'] = policy_info('sol', 'gpt-sol', ['astra'])
+    assert await mf.next_fallback(request, ADMIN, {'model_id': 'sol'}, kind='policy') is None
+
+
+def test_request_system_message_is_kept_and_put_back():
+    user_system = {'role': 'system', 'content': 'About me'}
+    form = {'messages': [deepcopy(user_system), {'role': 'user', 'content': 'hi'}]}
+    metadata = {}
+    mf.remember_request_system(form, metadata)
+    form['messages'][0]['content'] = 'PROMPT-SOL\nAbout me'  # what sending the request does
+    mf.remember_request_system(form, metadata)  # a later call keeps the first copy
+    restored = mf.restore_request_system(form['messages'], metadata)
+    assert restored == [user_system, {'role': 'user', 'content': 'hi'}]
+    assert form['messages'][0]['content'] == 'PROMPT-SOL\nAbout me'
+
+    bare_meta = {}
+    mf.remember_request_system({'messages': [{'role': 'user', 'content': 'hi'}]}, bare_meta)
+    sent = [{'role': 'system', 'content': 'PROMPT-SOL'}, {'role': 'user', 'content': 'hi'}]
+    assert mf.restore_request_system(sent, bare_meta) == [{'role': 'user', 'content': 'hi'}]
+    assert mf.restore_request_system(sent, {}) is None
+
+
+def test_policy_status_says_what_happened():
+    request = request_with({'sol': {'id': 'sol', 'name': 'Sol'}})
+    status = mf.fallback_status(request, 'sol', {'id': 'opus', 'mode': 'model', 'name': 'Opus'}, mf.POLICY_REASON)
+    assert status['reason'] == 'policy' and 'safety check' in status['description']
+    plain = mf.fallback_status(request, 'sol', {'id': 'astra', 'mode': 'model', 'name': 'Astra'}, 'upstream_error')
+    assert 'unavailable' in plain['description']

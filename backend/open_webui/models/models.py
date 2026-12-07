@@ -164,6 +164,10 @@ class ModelMeta(BaseModel):
     fallback_model_ids: list[str] | None = Field(
         default=None, description='Models to try, in order, when this one cannot answer.'
     )
+    policy_fallback_model_ids: list[str] | None = Field(
+        default=None,
+        description="Models to try, in order, when the provider's safety check stops this one's reply.",
+    )
 
     model_config = ConfigDict(extra='allow')
 
@@ -186,7 +190,7 @@ class ModelMeta(BaseModel):
     def strip_knowledge_content(cls, v):
         return strip_extracted_content_from_model_knowledge(v)
 
-    @field_validator('fallback_model_ids', mode='before')
+    @field_validator('fallback_model_ids', 'policy_fallback_model_ids', mode='before')
     @classmethod
     def normalize_fallback_model_ids(cls, v):
         """Ordered, unique model IDs (at most 8) to try when this model cannot answer."""
@@ -296,6 +300,10 @@ class ModelForm(BaseModel):
         if self.meta.fallback_model_ids:
             self.meta.fallback_model_ids = [
                 model_id for model_id in self.meta.fallback_model_ids if model_id != self.id
+            ] or None
+        if self.meta.policy_fallback_model_ids:
+            self.meta.policy_fallback_model_ids = [
+                model_id for model_id in self.meta.policy_fallback_model_ids if model_id != self.id
             ] or None
         return self
 

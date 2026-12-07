@@ -279,8 +279,12 @@ from open_webui.utils.model_fallback import (
     FALLBACK_BASE_MODELS_KEY,
     apply_fallback_to_form_data,
     fallback_state,
+    fallback_kind,
+    fallback_reason,
     fallback_status,
-    is_fallback_error,
+    remember_request_system,
+    response_fallback_kind,
+    restore_request_system,
     model_unavailable_reason,
     next_fallback,
     pick_fallback,
@@ -1886,7 +1890,12 @@ async def chat_completion(
             log.exception('Failed to emit model fallback status')
 
     async def complete_with_fallback(request, form_data, user, metadata):
-        """Send the request; on an "unavailable" error, try the model's fallback list in order."""
+        """Send the request; on an "unavailable" error, try the model's fallback list in order.
+
+        A request the provider's safety check refused goes to the model's policy list instead.
+        """
+        # The model's own prompt is added to this message when the request is sent.
+        remember_request_system(form_data, metadata)
         while True:
             failure = None
             try:
@@ -1894,17 +1903,19 @@ async def chat_completion(
             except Exception as e:
                 status_code = e.status_code if isinstance(e, HTTPException) else None
                 detail = e.detail if isinstance(e, HTTPException) else str(e)
-                if not is_fallback_error(detail, status_code):
+                kind = fallback_kind(detail, status_code)
+                if kind is None:
                     raise
                 failure = e
                 response = None
             else:
                 if not (isinstance(response, Response) and response.status_code >= 400):
                     return form_data, response
-                if not is_fallback_error(get_response_error_detail(response), response.status_code):
+                kind = response_fallback_kind(response)
+                if kind is None:
                     return form_data, response
 
-            fallback = await next_fallback(request, user, metadata)
+            fallback = await next_fallback(request, user, metadata, kind=kind)
             if fallback is None:
                 if failure is not None:
                     raise failure
@@ -1915,8 +1926,14 @@ async def chat_completion(
                     await response.background()
                 except Exception:
                     log.debug('Failed to clean up a dropped error response', exc_info=True)
-            record_fallback(metadata, fallback, 'upstream_error')
-            await emit_model_fallback(metadata, fallback, 'upstream_error')
+            reason = fallback_reason(kind)
+            record_fallback(metadata, fallback, reason)
+            await emit_model_fallback(metadata, fallback, reason)
+            if fallback_state(metadata).get('policy') and fallback['mode'] == 'model':
+                # The refused model's prompt is in the request by now; the next model adds its own.
+                restored = restore_request_system(form_data.get('messages') or [], metadata)
+                if restored is not None:
+                    form_data = {**form_data, 'messages': restored}
             form_data = apply_fallback_to_form_data(form_data, metadata, fallback_state(metadata)['origin'], fallback)
 
     async def process_chat(request, form_data, user, metadata, model, tasks=None):

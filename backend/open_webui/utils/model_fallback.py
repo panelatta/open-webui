@@ -8,8 +8,15 @@ text.
 - Falling back to another workspace model uses that model as it is.
 - Falling back from a workspace model to a bare provider model keeps the workspace
   model (prompt, tools, memory, params) and only swaps its base model.
+
+A reply the provider's safety check refused or stopped (``cyber_policy``) is a case of its
+own: another model of that provider would be stopped the same way, so the model names the
+models for it in ``meta.policy_fallback_model_ids``. The reply then starts over on that
+model, at any point of the reply, and nothing the stopped model produced is passed on.
 """
 
+import copy
+import json
 import logging
 from typing import Any
 
@@ -29,6 +36,9 @@ MAX_FALLBACK_ID_LENGTH = 256
 FALLBACK_BASE_MODELS_KEY = 'fallback_base_models'
 # Per-reply record of what was tried; kept in the reply's own metadata.
 FALLBACK_STATE_KEY = 'model_fallback'
+# The request's system message before any model's own prompt was added to it.
+REQUEST_SYSTEM_KEY = 'request_system_message'
+POLICY_REASON = 'policy'
 
 _RETRY_STATUSES = {404, 408, 429, 500, 502, 503, 504, 529}
 _UNAVAILABLE_MARKERS = (
@@ -65,6 +75,8 @@ _REQUEST_MARKERS = (
     'unauthorized',
     'invalid_api_key',
 )
+# Refused or stopped by the provider's safety check; see meta.policy_fallback_model_ids.
+_POLICY_MARKERS = ('cyber_policy', 'flagged for possible cybersecurity risk')
 
 
 def normalize_fallback_model_ids(value: Any, self_id: str | None = None) -> list[str]:
@@ -91,6 +103,16 @@ def get_fallback_model_ids(meta: Any, self_id: str | None = None) -> list[str]:
     return normalize_fallback_model_ids(meta.get('fallback_model_ids'), self_id)
 
 
+def get_policy_fallback_model_ids(meta: Any, self_id: str | None = None) -> list[str]:
+    if meta is None:
+        return []
+    if hasattr(meta, 'model_dump'):
+        meta = meta.model_dump()
+    if not isinstance(meta, dict):
+        return []
+    return normalize_fallback_model_ids(meta.get('policy_fallback_model_ids'), self_id)
+
+
 def _model_base_id(model: dict | None) -> str | None:
     info = (model or {}).get('info') or {}
     return info.get('base_model_id') if isinstance(info, dict) else None
@@ -113,8 +135,15 @@ def model_unavailable_reason(models, model_id: str, _depth: int = 0) -> str | No
     return None
 
 
-async def fallback_candidates(model_id: str, model_info=None) -> list[str]:
-    """The model's own fallback list first, then the lists of the models it names."""
+async def fallback_candidates(model_id: str, model_info=None, kind: str = 'unavailable') -> list[str]:
+    """The model's own fallback list first, then the lists of the models it names.
+
+    kind 'policy': only the model's own list for replies its provider's safety check stopped.
+    """
+    if kind == 'policy':
+        if model_info is None:
+            model_info = await Models.get_model_by_id(model_id)
+        return get_policy_fallback_model_ids(getattr(model_info, 'meta', None), model_id)
     seen = {model_id}
     ordered: list[str] = []
     queue: list[tuple[str, int]] = [(model_id, 0)]
@@ -172,14 +201,16 @@ async def can_use_fallback(user, mode: str, origin_info, candidate_model: dict, 
         return False
 
 
-async def pick_fallback(request, user, model_id: str, model_info=None, tried=()) -> dict | None:
+async def pick_fallback(
+    request, user, model_id: str, model_info=None, tried=(), kind: str = 'unavailable'
+) -> dict | None:
     """The first listed model that is in the model list and that the user may use."""
     models = request.app.state.MODELS
     origin_model = models.get(model_id)
     if model_info is None:
         model_info = await Models.get_model_by_id(model_id)
     skip = set(tried) | {model_id}
-    for candidate_id in await fallback_candidates(model_id, model_info):
+    for candidate_id in await fallback_candidates(model_id, model_info, kind):
         if candidate_id in skip or candidate_id.startswith('agent:'):
             continue
         if model_unavailable_reason(models, candidate_id):
@@ -215,18 +246,28 @@ def record_fallback(metadata: dict, fallback: dict, reason: str) -> None:
     if fallback['id'] not in state['tried']:
         state['tried'].append(fallback['id'])
     state['active'] = {'id': fallback['id'], 'mode': fallback['mode'], 'reason': reason}
+    if reason == POLICY_REASON:
+        state['policy'] = True
 
 
-async def next_fallback(request, user, metadata: dict, current_model_id: str | None = None) -> dict | None:
-    """The next model to try for this reply, or None when the list is used up."""
+async def next_fallback(
+    request, user, metadata: dict, current_model_id: str | None = None, kind: str = 'unavailable'
+) -> dict | None:
+    """The next model to try for this reply, or None when the list is used up.
+
+    Once a reply has left its model over a safety check, it only moves along that model's policy list:
+    the ordinary list would hand it back to the provider that stopped it.
+    """
     state = fallback_state(metadata)
+    if state.get('policy'):
+        kind = 'policy'
     origin_id = state.get('origin')
     if not origin_id:
         return None
     tried = {*state.get('tried', []), origin_id}
     if current_model_id:
         tried.add(current_model_id)
-    return await pick_fallback(request, user, origin_id, tried=tried)
+    return await pick_fallback(request, user, origin_id, tried=tried, kind=kind)
 
 
 def model_display_name(request, model_id: str) -> str:
@@ -234,8 +275,7 @@ def model_display_name(request, model_id: str) -> str:
     return (model or {}).get('name') or model_id or ''
 
 
-def is_fallback_error(error: Any = None, status: int | None = None) -> bool:
-    """True for errors that mean "this model cannot answer now", not "this request is bad"."""
+def _error_text(error: Any = None, status: int | None = None) -> tuple[str, int | None]:
     if isinstance(error, dict) and isinstance(error.get('error'), dict):
         error = error['error']
     text = ''
@@ -250,11 +290,80 @@ def is_fallback_error(error: Any = None, status: int | None = None) -> bool:
                     break
     elif error is not None:
         text = str(error).lower()
+    return text, status
+
+
+def is_fallback_error(error: Any = None, status: int | None = None) -> bool:
+    """True for errors that mean "this model cannot answer now", not "this request is bad"."""
+    text, status = _error_text(error, status)
     if any(marker in text for marker in _REQUEST_MARKERS):
         return False
     if status is not None and status in _RETRY_STATUSES:
         return True
     return any(marker in text for marker in _UNAVAILABLE_MARKERS)
+
+
+def is_policy_error(error: Any = None, status: int | None = None) -> bool:
+    """True when the provider's safety check refused the request or stopped the reply."""
+    text, _ = _error_text(error, status)
+    return any(marker in text for marker in _POLICY_MARKERS)
+
+
+def fallback_kind(error: Any = None, status: int | None = None) -> str | None:
+    """'policy', 'unavailable', or None for an error no other model should be asked about."""
+    if is_policy_error(error, status):
+        return 'policy'
+    if is_fallback_error(error, status):
+        return 'unavailable'
+    return None
+
+
+def response_fallback_kind(response: Any) -> str | None:
+    """fallback_kind for an error response. Its error code is in the body, not in the message."""
+    from open_webui.utils.misc import get_response_error_detail
+
+    status = getattr(response, 'status_code', None)
+    try:
+        body = response.body
+        body = json.loads(body if isinstance(body, str) else body.decode('utf-8', 'replace'))
+    except Exception:
+        body = None
+    if isinstance(body, dict) and is_policy_error(body, status):
+        return 'policy'
+    return fallback_kind(get_response_error_detail(response), status)
+
+
+def fallback_reason(kind: str | None) -> str:
+    return POLICY_REASON if kind == 'policy' else 'upstream_error'
+
+
+def remember_request_system(form_data: dict, metadata: dict) -> None:
+    """Keep the request's system message as it is before a model's own prompt is added to it."""
+    if REQUEST_SYSTEM_KEY in metadata:
+        return
+    message = next(
+        (m for m in form_data.get('messages') or [] if isinstance(m, dict) and m.get('role') == 'system'),
+        None,
+    )
+    metadata[REQUEST_SYSTEM_KEY] = {'message': copy.deepcopy(message)}
+
+
+def restore_request_system(messages: list, metadata: dict) -> list | None:
+    """A copy of `messages` without any model's own prompt, or None when the original was not kept."""
+    kept = metadata.get(REQUEST_SYSTEM_KEY)
+    if not isinstance(kept, dict):
+        return None
+    original = copy.deepcopy(kept.get('message'))
+    messages = copy.deepcopy(messages)
+    index = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get('role') == 'system'), None)
+    if index is None:
+        if original:
+            messages.insert(0, original)
+    elif original:
+        messages[index] = original
+    else:
+        del messages[index]
+    return messages
 
 
 def output_allows_fallback(output: list | None) -> bool:
@@ -277,7 +386,11 @@ def output_allows_fallback(output: list | None) -> bool:
 def fallback_status(request, origin_id: str, fallback: dict, reason: str) -> dict:
     return {
         'action': 'model_fallback',
-        'description': '{{from}} is unavailable; {{to}} answered instead',
+        'description': (
+            '{{from}} was stopped by a safety check; {{to}} answered instead'
+            if reason == POLICY_REASON
+            else '{{from}} is unavailable; {{to}} answered instead'
+        ),
         'from': model_display_name(request, origin_id),
         'to': fallback['name'],
         'from_id': origin_id,
