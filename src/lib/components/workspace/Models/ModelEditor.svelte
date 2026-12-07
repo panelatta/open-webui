@@ -271,6 +271,7 @@
 	let toolIds = [];
 	let subagents = { model_ids: [] as string[] };
 	let fallbackModelIds: string[] = [];
+	let policyFallbackModelIds: string[] = [];
 	let skillIds = [];
 	let skillsList = [];
 
@@ -493,6 +494,11 @@
 			modelInfo.meta.fallback_model_ids = fallbackModelIds;
 		} else {
 			delete modelInfo.meta.fallback_model_ids;
+		}
+		if (policyFallbackModelIds.length > 0) {
+			modelInfo.meta.policy_fallback_model_ids = policyFallbackModelIds;
+		} else {
+			delete modelInfo.meta.policy_fallback_model_ids;
 		}
 
 		if (enableDescription) {
@@ -835,6 +841,7 @@
 			toolIds = model?.meta?.toolIds ?? defaultMeta.toolIds ?? [];
 			subagents = { model_ids: model?.meta?.subagents?.model_ids ?? [] };
 			fallbackModelIds = [...(model?.meta?.fallback_model_ids ?? [])];
+			policyFallbackModelIds = [...(model?.meta?.policy_fallback_model_ids ?? [])];
 			skillIds = model?.meta?.skillIds ?? [];
 			filterIds = model?.meta?.filterIds ?? [];
 			defaultFilterIds = model?.meta?.defaultFilterIds ?? [];
@@ -1854,6 +1861,12 @@
 									/>
 									<MemorySystem bind:value={info.meta.memory_system} disabled={readOnly} />
 									<FallbackModels bind:modelIds={fallbackModelIds} selfId={id} disabled={readOnly} />
+									<FallbackModels
+										kind="policy"
+										bind:modelIds={policyFallbackModelIds}
+										selfId={id}
+										disabled={readOnly}
+									/>
 									{#if $config?.features?.enable_subagents && capabilities.builtin_tools && builtinTools.subagents !== false && $visibleControls['model_editor.tools.subagents']}
 										<ModelSettingsSection
 											label={$i18n.t('settings.admin.models.builtinTools.subagents.label')}

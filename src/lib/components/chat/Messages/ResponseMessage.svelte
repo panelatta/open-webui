@@ -812,10 +812,17 @@
 									? `${modelFallback.from_id} → ${modelFallback.to_id}`
 									: undefined}
 							>
-								{$i18n.t('{{from}} is unavailable; {{to}} answered instead', {
-									from: modelFallback.from,
-									to: modelFallback.to
-								})}
+								{#if modelFallback.reason === 'policy'}
+									{$i18n.t('{{from}} was stopped by a safety check; {{to}} answered instead', {
+										from: modelFallback.from,
+										to: modelFallback.to
+									})}
+								{:else}
+									{$i18n.t('{{from}} is unavailable; {{to}} answered instead', {
+										from: modelFallback.from,
+										to: modelFallback.to
+									})}
+								{/if}
 							</div>
 						{/if}
 						{#if model?.info?.meta?.capabilities?.status_updates ?? true}

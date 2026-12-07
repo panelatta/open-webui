@@ -13,6 +13,8 @@
 	export let modelIds: string[] = [];
 	export let selfId = '';
 	export let disabled = false;
+	// 'policy': the list for replies the provider's safety check stopped.
+	export let kind: 'unavailable' | 'policy' = 'unavailable';
 
 	const MAX_FALLBACK_MODELS = 8;
 
@@ -45,10 +47,14 @@
 </script>
 
 <ModelSettingsSection
-	label={$i18n.t('Fallback models')}
-	description={$i18n.t(
-		'Tried in order when this model is unavailable: missing from the model list, or the provider reports it overloaded before answering. A workspace model is used as it is; a bare model keeps this model’s prompt, tools and memory and only replaces its base model.'
-	)}
+	label={kind === 'policy' ? $i18n.t('Safety-check fallback models') : $i18n.t('Fallback models')}
+	description={kind === 'policy'
+		? $i18n.t(
+				'Tried in order when the provider’s safety check refuses this model’s request or stops its reply. The reply starts over on the chosen model, and nothing the stopped model wrote is passed on. Choose a model from another provider: one from the same provider would be stopped the same way. The fallback models above are not used for this.'
+			)
+		: $i18n.t(
+				'Tried in order when this model is unavailable: missing from the model list, or the provider reports it overloaded before answering. A workspace model is used as it is; a bare model keeps this model’s prompt, tools and memory and only replaces its base model.'
+			)}
 	{summary}
 >
 	{#if modelIds.length > 0}
@@ -111,8 +117,10 @@
 	{/if}
 
 	<TypeaheadSelector
-		id="model-fallbacks"
-		triggerLabel={$i18n.t('Add fallback model')}
+		id={kind === 'policy' ? 'model-policy-fallbacks' : 'model-fallbacks'}
+		triggerLabel={kind === 'policy'
+			? $i18n.t('Add safety-check fallback model')
+			: $i18n.t('Add fallback model')}
 		{items}
 		selectedIds={modelIds}
 		disabled={disabled || modelIds.length >= MAX_FALLBACK_MODELS}
