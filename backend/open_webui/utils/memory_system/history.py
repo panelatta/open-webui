@@ -39,7 +39,7 @@ CHAT_SCOPE_META_KEY = 'memory_scope'
 # multiplies their search score.
 FOLDER_RECENT_MAX_CHATS = 10
 FOLDER_RECENT_SHARE = 0.5
-FOLDER_SEARCH_BOOST = 1.5
+FOLDER_SEARCH_BOOST = 3.0
 RECENT_FOLDER_LABEL = (
     'From the same folder as this conversation, newest first. They can be older than the rest and '
     'are more likely to relate to this conversation:'
