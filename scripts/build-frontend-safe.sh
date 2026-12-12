@@ -26,6 +26,12 @@ run_low_priority() {
 
 if [ "$SKIP_PYODIDE_FETCH" != "1" ]; then
 	run_low_priority npm run pyodide:fetch
+elif ! PYODIDE_VERIFY_ONLY=true node scripts/prepare-pyodide.js; then
+	# static/pyodide is gitignored apart from its lock file, so a fresh worktree has no runtime
+	# and the build would ship without Pyodide (code execution and the interpreter then fail).
+	echo "static/pyodide is incomplete: build without SAFE_BUILD_SKIP_PYODIDE_FETCH=1," >&2
+	echo "or copy static/pyodide from a worktree whose fetch completed." >&2
+	exit 1
 fi
 
 run_low_priority vite build

@@ -45,7 +45,7 @@ const pypiDepends = {
 
 import { loadPyodide } from 'pyodide';
 import { setGlobalDispatcher, ProxyAgent } from 'undici';
-import { writeFile, readFile, copyFile, readdir, rmdir, access, mkdir, rm } from 'fs/promises';
+import { writeFile, readFile, copyFile, readdir, rmdir, access, mkdir, rm, stat } from 'fs/promises';
 
 /**
  * Loading network proxy configurations from the environment variables.
@@ -238,8 +238,35 @@ async function verifyBundledWheels() {
 	console.log('All listed packages are bundled');
 }
 
+// static/pyodide must hold the runtime node_modules/pyodide ships (copyPyodide copies all of it).
+async function verifyRuntime() {
+	const missing = [];
+	for (const entry of await readdir('node_modules/pyodide')) {
+		// The lock file is rewritten with the bundled wheels, so it differs on purpose.
+		if (entry === 'pyodide-lock.json') continue;
+		try {
+			const [shipped, served] = await Promise.all([
+				stat(`node_modules/pyodide/${entry}`),
+				stat(`static/pyodide/${entry}`)
+			]);
+			if (shipped.size !== served.size) missing.push(`${entry} (not the installed version)`);
+		} catch {
+			missing.push(entry);
+		}
+	}
+
+	if (missing.length) {
+		throw new Error(`Pyodide runtime missing from static/pyodide: ${missing.join(', ')}`);
+	}
+	console.log('Pyodide runtime is in place');
+}
+
 initNetworkProxyFromEnv();
-if (process.env.USE_SLIM === 'true') {
+if (process.env.PYODIDE_VERIFY_ONLY === 'true') {
+	// For builds that skip the fetch: check what an earlier fetch left, download nothing.
+	await verifyRuntime();
+	if (process.env.USE_SLIM !== 'true') await verifyBundledWheels();
+} else if (process.env.USE_SLIM === 'true') {
 	// Rebuild generated assets so a previous full build cannot leave bundled wheels behind.
 	await rm('static/pyodide', { recursive: true, force: true });
 	await mkdir('static/pyodide', { recursive: true });
