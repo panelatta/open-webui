@@ -26,8 +26,14 @@ from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.models.users import UserModel
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.memory_system.context import DEFAULTS, personal_context_enabled, select_saved_memories
+from open_webui.utils.memory_system.context import (
+    DEFAULTS,
+    folder_priority_enabled,
+    personal_context_enabled,
+    select_saved_memories,
+)
 from open_webui.utils.memory_system.history import (
+    current_folder_id,
     format_ts,
     normalize_keywords,
     parse_date,
@@ -254,6 +260,9 @@ async def personal_context_search(
     the start of the reply to each. Call personal_context_open with a result's conversation_id when
     you need more of that conversation.
 
+    When the current conversation is in a folder, matching conversations from the same folder rank
+    higher and carry `same_folder: true`; the user filed them together with this one.
+
     :param query: One self-contained sentence saying what you are looking for and what you need from it
     :param keywords: 3 to 12 literal search terms, including synonyms and translations
     :param start_date: Optional earliest date, YYYY-MM-DD
@@ -288,6 +297,11 @@ async def personal_context_search(
             start_ts=parse_date(start_date, tz),
             end_ts=parse_date(end_date, tz, end_of_day=True),
             count=count,
+            folder_id=(
+                await current_folder_id(__chat_id__, user.id, __metadata__)
+                if await folder_priority_enabled()
+                else None
+            ),
         )
 
         payload = {
@@ -300,6 +314,7 @@ async def personal_context_search(
                     'date': format_ts(result['timestamp'], tz),
                     'url': f'/c/{result["chat_id"]}',
                     'matched_keywords': result['matched_keywords'],
+                    **({'same_folder': True} if result.get('same_folder') else {}),
                     'snippets': [
                         {
                             'date': format_ts(snippet['timestamp'], tz),

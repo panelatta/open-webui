@@ -4,6 +4,8 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ENABLE_KEY = 'memories.personal_context.enable'
+# Fork: conversations of the current folder come first in recent content and in history search.
+FOLDER_PRIORITY_KEY = 'memories.personal_context.folder_priority.enable'
 GUIDANCE_CHAR_LIMIT = 2000
 
 SYSTEM_KEYS = {
@@ -18,6 +20,7 @@ SYSTEM_KEYS = {
     'recent_message_chars': 'memories.personal_context.recent.message_chars',
     'context_char_limit': 'memories.context_char_limit',
     'history_search_enabled': 'memories.personal_context.history_search.enable',
+    'folder_priority_enabled': FOLDER_PRIORITY_KEY,
     'bio_guidance': 'memories.personal_context.bio.guidance',
 }
 

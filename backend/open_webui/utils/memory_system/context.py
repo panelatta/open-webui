@@ -30,6 +30,7 @@ import re
 from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.utils.memory_system.history import (
+    current_folder_id,
     current_memory_exclusion,
     format_ts,
     mark_chat_scope,
@@ -50,7 +51,7 @@ from open_webui.utils.memory_system.scope import (
     split_memory_path,
     visible_scopes,
 )
-from open_webui.utils.memory_system.settings import ENABLE_KEY, GUIDANCE_CHAR_LIMIT
+from open_webui.utils.memory_system.settings import ENABLE_KEY, FOLDER_PRIORITY_KEY, GUIDANCE_CHAR_LIMIT
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ DEFAULTS = {
     'memories.personal_context.recent.char_limit': 6000,
     'memories.personal_context.recent.message_chars': 280,
     'memories.personal_context.history_search.enable': True,
+    FOLDER_PRIORITY_KEY: True,
     # Free text from the user: what the model should save with `bio` without being asked each time.
     'memories.personal_context.bio.guidance': '',
 }
@@ -110,6 +112,11 @@ _SECTION_ORDER_RE = re.compile(r'^\d+[-_. ]+')
 
 async def personal_context_enabled() -> bool:
     value = await Config.get(ENABLE_KEY, True)
+    return True if value is None else bool(value)
+
+
+async def folder_priority_enabled() -> bool:
+    value = await Config.get(FOLDER_PRIORITY_KEY, True)
     return True if value is None else bool(value)
 
 
@@ -262,9 +269,13 @@ async def _recall_context_lines(
     return lines
 
 
+def _request_metadata(request) -> dict:
+    metadata = getattr(getattr(request, 'state', None), 'metadata', None)
+    return metadata if isinstance(metadata, dict) else {}
+
+
 def _current_chat_id(request) -> str | None:
-    metadata = getattr(getattr(request, 'state', None), 'metadata', None) or {}
-    return metadata.get('chat_id') if isinstance(metadata, dict) else None
+    return _request_metadata(request).get('chat_id')
 
 
 async def build_personal_context(
@@ -353,6 +364,9 @@ async def build_personal_context(
     if config['memories.personal_context.recent.enable'] and model_layer_enabled(model, 'recent'):
         try:
             chat_scopes = await private_chat_scopes(user.id, await private_model_scopes(request))
+            folder_id = None
+            if config[FOLDER_PRIORITY_KEY]:
+                folder_id = await current_folder_id(chat_id, user.id, _request_metadata(request))
             conversations = await recent_conversations(
                 user.id,
                 scope=scope,
@@ -360,6 +374,7 @@ async def build_personal_context(
                 exclude_chat_id=chat_id,
                 max_chats=config['memories.personal_context.recent.max_chats'],
                 days=config['memories.personal_context.recent.days'],
+                folder_id=folder_id,
             )
             recent_lines = render_recent_conversations(
                 conversations,

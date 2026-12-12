@@ -137,7 +137,10 @@ def test_keep_newest_lines_drops_the_oldest_first():
     assert context.keep_newest_lines(lines, 1000) == lines
 
 
-def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conversations=(), config=None, excluded=False):
+def _build(
+    monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conversations=(), config=None, excluded=False,
+    folder=None,
+):
     values = dict(context.DEFAULTS)
     values['memories.user_char_limit'] = 20000
     values.update(config or {})
@@ -145,6 +148,7 @@ def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conve
         query=AsyncMock(return_value=SimpleNamespace(ids=[list(recalled)])),
         recent=AsyncMock(return_value=list(conversations)),
         mark=AsyncMock(return_value=True),
+        folder=AsyncMock(return_value=folder),
     )
 
     async def get_many(*keys):
@@ -157,6 +161,7 @@ def _build(monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conve
     monkeypatch.setattr(context, 'mark_chat_scope', calls.mark)
     monkeypatch.setattr(context, 'current_memory_exclusion', AsyncMock(return_value=excluded))
     monkeypatch.setattr(context, 'recent_conversations', calls.recent)
+    monkeypatch.setattr(context, 'current_folder_id', calls.folder)
     import open_webui.routers.memories as memories_router
 
     monkeypatch.setattr(memories_router, 'query_memory', calls.query)
@@ -322,6 +327,31 @@ def test_replay_fails_closed_and_keeps_structured_content_shape(monkeypatch):
     assert asyncio.run(context.redact_foreign_memory_context(None, broken, SimpleNamespace(id='u1'), PLAIN)) == 0
 
 
+def test_recent_content_puts_the_current_folder_first(monkeypatch):
+    filed = {'id': 'f1', 'title': '迁移计划', 'timestamp': NOW - 60 * DAY, 'messages': ['先迁数据库'], 'same_folder': True}
+    text, calls = _build(monkeypatch, PLAIN, conversations=[filed, *RECENT], folder='folder-1')
+
+    assert calls.folder.await_args.args[:2] == ('current', 'u1')
+    assert calls.recent.await_args.kwargs['folder_id'] == 'folder-1'
+    label, first, other, second = (
+        text.index(history.RECENT_FOLDER_LABEL),
+        text.index('- 2026-11-16T08:00 迁移计划:||||先迁数据库'),
+        text.index(history.RECENT_OTHER_LABEL),
+        text.index('- 2027-01-15T08:00 备份方案'),
+    )
+    assert text.index(context.RECENT_HEADING) < label < first < other < second
+    assert 'folder-1' not in text
+
+    # Outside a folder nothing changes, and the switch turns the lookup off altogether.
+    text, calls = _build(monkeypatch, PLAIN, conversations=RECENT)
+    assert calls.recent.await_args.kwargs['folder_id'] is None
+    assert history.RECENT_FOLDER_LABEL not in text and history.RECENT_OTHER_LABEL not in text
+    off = {context.FOLDER_PRIORITY_KEY: False}
+    _, calls = _build(monkeypatch, PLAIN, conversations=RECENT, folder='folder-1', config=off)
+    calls.folder.assert_not_awaited()
+    assert calls.recent.await_args.kwargs['folder_id'] is None
+
+
 def test_empty_context_is_an_empty_string(monkeypatch):
     text, _ = _build(monkeypatch, PLAIN, memories=[])
     assert text == ''
@@ -341,6 +371,26 @@ def test_render_recent_conversations_trims_messages_and_respects_the_budget():
     assert lines[0] == '- 2027-01-15T08:00 T1:||||m0||||m4||||m5||||m6||||m7'
     assert lines[1].endswith('…') and len(lines[1]) < 140
     assert len(lines) == 2
+
+
+def test_render_recent_conversations_lists_the_folder_first_within_its_share():
+    filed = [
+        {'id': f'f{i}', 'title': f'F{i}', 'timestamp': NOW - (40 + i) * DAY, 'messages': ['f' * 100], 'same_folder': True}
+        for i in range(5)
+    ]
+    others = [{'id': f'o{i}', 'title': f'O{i}', 'timestamp': NOW - i * DAY, 'messages': ['o' * 100]} for i in range(5)]
+    lines = history.render_recent_conversations([*filed, *others], timezone.utc, char_limit=700, message_chars=200)
+
+    split = lines.index(history.RECENT_OTHER_LABEL)
+    assert lines[0] == history.RECENT_FOLDER_LABEL
+    # Half of 700 characters holds two folder lines of ~128; what they leave goes to the rest.
+    assert [line.split()[2][:2] for line in lines[1:split]] == ['F0', 'F1']
+    assert [line.split()[2][:2] for line in lines[split + 1 :]] == ['O0', 'O1', 'O2']
+    assert sum(len(line) + 1 for line in lines if line.startswith('- ')) <= 700
+
+    # A folder with nothing else recent has no second label; no folder, no labels at all.
+    assert history.render_recent_conversations(filed[:1], timezone.utc) == [history.RECENT_FOLDER_LABEL, lines[1]]
+    assert history.render_recent_conversations(others[:1], timezone.utc) == [lines[split + 1]]
 
 
 def test_text_helpers():
@@ -402,6 +452,31 @@ def test_rank_conversations_matches_titles_and_honours_dates_and_scope():
     recent_only = history.rank_conversations(messages, chats, ['续航', '备份'], start_ts=NOW - 30 * DAY, now=NOW)
     assert [r['chat_id'] for r in recent_only] == ['c2']
     assert history.rank_conversations(messages, chats, [], now=NOW) == []
+
+
+def test_rank_conversations_prefers_the_current_folder_without_overriding_better_evidence():
+    messages, chats = _corpus()
+    keywords = ['续航', '电池', 'macbook']
+
+    plain = history.rank_conversations(messages, chats, keywords, now=NOW)
+    assert [r['chat_id'] for r in plain] == ['c1', 'c4'] and all('same_folder' not in r for r in plain)
+
+    # One keyword in a filed conversation does not beat three keywords elsewhere...
+    weak = history.rank_conversations(messages, chats, keywords, now=NOW, preferred=frozenset({'c4', 'c3'}))
+    assert [(r['chat_id'], r.get('same_folder', False)) for r in weak] == [('c1', False), ('c4', True)]
+    # ...and being filed there is not a match in itself: c3 never appears.
+
+    # Between comparable matches the filed one comes first.
+    messages.append(('m7', 'c6', NOW - 250 * DAY, '续航测试记录', '续航测试记录'))
+    chats['c6'] = {'title': '测试', 'updated_at': NOW - 250 * DAY}
+    assert [r['chat_id'] for r in history.rank_conversations(messages, chats, ['续航'], now=NOW)][:2] == ['c1', 'c6']
+    boosted = history.rank_conversations(messages, chats, ['续航'], now=NOW, preferred=frozenset({'c4'}))
+    assert boosted[0]['chat_id'] == 'c4' and boosted[0]['same_folder'] is True
+    assert boosted[0]['score'] == pytest.approx(
+        next(r['score'] for r in history.rank_conversations(messages, chats, ['续航'], now=NOW) if r['chat_id'] == 'c4')
+        * history.FOLDER_SEARCH_BOOST,
+        rel=0.02,
+    )
 
 
 def test_title_only_matches_are_dated_by_a_message_inside_the_range():

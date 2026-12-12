@@ -34,6 +34,18 @@ CORPUS_TTL_SECONDS = 120
 
 CHAT_SCOPE_META_KEY = 'memory_scope'
 
+# Fork: conversations filed in the same folder as the current one come first, the way ChatGPT puts
+# the chats of a project first. The first two bound their part of the recent content; the third
+# multiplies their search score.
+FOLDER_RECENT_MAX_CHATS = 10
+FOLDER_RECENT_SHARE = 0.5
+FOLDER_SEARCH_BOOST = 1.5
+RECENT_FOLDER_LABEL = (
+    'From the same folder as this conversation, newest first. They can be older than the rest and '
+    'are more likely to relate to this conversation:'
+)
+RECENT_OTHER_LABEL = 'Other recent conversations, newest first:'
+
 # user_id -> (fingerprint, loaded_at, messages, chats)
 _corpus_cache: dict[str, tuple[tuple, float, list, dict]] = {}
 
@@ -196,6 +208,19 @@ async def current_memory_exclusion(chat_id: str | None) -> bool | None:
     return await Chats.get_memory_excluded(chat_id) if is_saved_chat_id(chat_id) else False
 
 
+async def current_folder_id(chat_id: str | None, user_id: str, metadata: dict | None = None) -> str | None:
+    """Folder of the conversation being answered, if it is filed in one."""
+    from open_webui.models.chats import Chats
+    from open_webui.utils.chat_id import is_saved_chat_id
+
+    folder_id = await Chats.get_chat_folder_id(chat_id, user_id) if is_saved_chat_id(chat_id) else None
+    # A conversation without a row of its own (a temporary one) names its folder in the request.
+    # The id is only ever matched against the user's own conversations.
+    if not folder_id and isinstance(metadata, dict):
+        folder_id = metadata.get('folder_id')
+    return folder_id if isinstance(folder_id, str) and folder_id else None
+
+
 def invalidate_corpus(user_id: str) -> None:
     _corpus_cache.pop(user_id, None)
 
@@ -238,8 +263,15 @@ async def recent_conversations(
     max_chats: int = 30,
     days: int = 14,
     now: float | None = None,
+    folder_id: str | None = None,
+    folder_max_chats: int = FOLDER_RECENT_MAX_CHATS,
 ) -> list[dict]:
-    """Most recently active conversations in this scope with the user's own messages."""
+    """Most recently active conversations in this scope with the user's own messages.
+
+    With ``folder_id``, the conversations of that folder come first, marked ``same_folder``. They
+    are taken newest first without the day limit: work filed together is often picked up again
+    after weeks.
+    """
     from open_webui.internal.db import get_async_db_context
     from open_webui.models.chat_messages import ChatMessage
     from open_webui.models.chats import Chat, memory_source_visible
@@ -252,22 +284,33 @@ async def recent_conversations(
         in_scope = Chat.id.notin_(list(chat_scopes)) if chat_scopes else None
     else:
         in_scope = Chat.id.in_([chat_id for chat_id, value in chat_scopes.items() if value == scope])
-    conditions = [Chat.user_id == user_id, memory_source_visible(), Chat.updated_at >= cutoff]
+    conditions = [Chat.user_id == user_id, memory_source_visible()]
     if exclude_chat_id:
         conditions.append(Chat.id != exclude_chat_id)
     if in_scope is not None:
         conditions.append(in_scope)
 
     async with get_async_db_context() as db:
-        result = await db.execute(
-            select(Chat.id, Chat.title, Chat.updated_at)
-            .where(*conditions)
-            .order_by(Chat.updated_at.desc())
-            .limit(max_chats)
-        )
+        columns = select(Chat.id, Chat.title, Chat.updated_at).order_by(Chat.updated_at.desc())
+        filed = []
+        if folder_id and folder_max_chats > 0:
+            result = await db.execute(columns.where(*conditions, Chat.folder_id == folder_id).limit(folder_max_chats))
+            filed = result.all()
+        filed_ids = [row[0] for row in filed]
+        if filed_ids:
+            conditions.append(Chat.id.notin_(filed_ids))
+        result = await db.execute(columns.where(*conditions, Chat.updated_at >= cutoff).limit(max_chats))
         chats = []
-        for chat_id, title, updated_at in result.all():
-            chats.append({'id': chat_id, 'title': title or '', 'timestamp': to_seconds(updated_at), 'messages': []})
+        for chat_id, title, updated_at in [*filed, *result.all()]:
+            chats.append(
+                {
+                    'id': chat_id,
+                    'title': title or '',
+                    'timestamp': to_seconds(updated_at),
+                    'messages': [],
+                    'same_folder': chat_id in filed_ids,
+                }
+            )
 
         if not chats:
             return []
@@ -289,7 +332,7 @@ async def recent_conversations(
             chat['timestamp'] = max(chat['timestamp'], to_seconds(created_at))
 
     conversations = [chat for chat in chats if chat['messages']]
-    conversations.sort(key=lambda chat: chat['timestamp'], reverse=True)
+    conversations.sort(key=lambda chat: (chat['same_folder'], chat['timestamp']), reverse=True)
     return conversations
 
 
@@ -300,22 +343,37 @@ def render_recent_conversations(
     char_limit: int = 6000,
     message_chars: int = 280,
     max_messages: int = 5,
+    folder_share: float = FOLDER_RECENT_SHARE,
 ) -> list[str]:
-    """One line per conversation: ``- 2026-11-29T21:03 title:||||message||||message``."""
-    lines: list[str] = []
-    used = 0
-    for chat in conversations:
-        messages = chat['messages']
-        if len(messages) > max_messages:
-            # Keep how the conversation opened and where it ended up.
-            messages = [messages[0], *messages[-(max_messages - 1) :]]
-        body = '||||'.join(clip(message, message_chars) for message in messages)
-        line = f'- {format_ts(chat["timestamp"], tz, "%Y-%m-%dT%H:%M")} {clip(chat["title"], 80)}:||||{body}'
-        if lines and used + len(line) + 1 > char_limit:
-            break
-        lines.append(clip(line, char_limit))
-        used += len(line) + 1
-    return lines
+    """One line per conversation: ``- 2026-11-29T21:03 title:||||message||||message``.
+
+    Conversations marked ``same_folder`` are listed first under a label of their own and get at
+    most ``folder_share`` of the budget; the others then follow under a second label.
+    """
+
+    def fit(chats: list[dict], budget: int) -> list[str]:
+        lines: list[str] = []
+        used = 0
+        for chat in chats:
+            messages = chat['messages']
+            if len(messages) > max_messages:
+                # Keep how the conversation opened and where it ended up.
+                messages = [messages[0], *messages[-(max_messages - 1) :]]
+            body = '||||'.join(clip(message, message_chars) for message in messages)
+            line = f'- {format_ts(chat["timestamp"], tz, "%Y-%m-%dT%H:%M")} {clip(chat["title"], 80)}:||||{body}'
+            if lines and used + len(line) + 1 > budget:
+                break
+            lines.append(clip(line, budget))
+            used += len(line) + 1
+        return lines
+
+    filed = [chat for chat in conversations if chat.get('same_folder')]
+    others = [chat for chat in conversations if not chat.get('same_folder')]
+    if not filed:
+        return fit(others, char_limit)
+    filed_lines = fit(filed, max(1, int(char_limit * folder_share)))
+    other_lines = fit(others, max(1, char_limit - sum(len(line) + 1 for line in filed_lines)))
+    return [RECENT_FOLDER_LABEL, *filed_lines, *([RECENT_OTHER_LABEL, *other_lines] if other_lines else [])]
 
 
 # ---------------------------------------------------------------------------
@@ -373,12 +431,18 @@ def rank_conversations(
     end_ts: int | None = None,
     now: float | None = None,
     snippets_per_chat: int = 3,
+    preferred: frozenset[str] = frozenset(),
+    boost: float = FOLDER_SEARCH_BOOST,
 ) -> list[dict]:
     """Rank conversations by keyword evidence in the user's own messages and in titles.
 
     ``messages`` are ``(message_id, chat_id, created_at, text, lowered_text)`` tuples.
     A keyword counts more the fewer conversations contain it, so supplying several
     alternative spellings or translations of the same idea is cheap.
+
+    ``preferred`` conversations (those of the current folder) have their score multiplied by
+    ``boost`` and are marked ``same_folder``. They still need a keyword match to appear, and a
+    clearly better match elsewhere still ranks above them.
     """
     if not keywords:
         return []
@@ -425,6 +489,8 @@ def rank_conversations(
         score = sum(weight[term] * (1 + math.log(1 + tf)) for term, tf in counts.items())
         score += sum(0.6 * weight[term] for term in title_terms.get(chat_id, set()))
         score *= 1 + 0.5 * len(matched) / len(keywords)
+        if chat_id in preferred:
+            score *= boost
         latest = max((messages[index][2] for index, _ in chat_hits.get(chat_id, [])), default=chats_seen[chat_id])
         age_days = max(0.0, (now - latest) / 86400)
         score += 0.05 * math.exp(-age_days / 180)
@@ -455,6 +521,7 @@ def rank_conversations(
                 'score': round(score, 3),
                 'matched_keywords': sorted(matched, key=keywords.index),
                 'snippets': snippets,
+                **({'same_folder': True} if chat_id in preferred else {}),
             }
         )
     return results
@@ -573,16 +640,34 @@ async def search_conversations(
     start_ts: int | None = None,
     end_ts: int | None = None,
     count: int = 8,
+    folder_id: str | None = None,
 ) -> tuple[list[dict], int]:
-    """Return ``(results, number_of_conversations_searched)``."""
+    """Return ``(results, number_of_conversations_searched)``.
+
+    With ``folder_id``, conversations of that folder rank higher.
+    """
     messages, chats = await load_corpus(user_id)
     visible = {
         chat_id: chat
         for chat_id, chat in chats.items()
         if chat_id != exclude_chat_id and chat_in_scope(chat_id, scope, chat_scopes)
     }
+    preferred = frozenset()
+    if folder_id:
+        from open_webui.models.chats import Chats
+
+        # Read for every search, not cached with the corpus: moving a conversation changes no timestamp.
+        filed = await Chats.get_chat_ids_by_user_id_and_folder_id(user_id, folder_id)
+        preferred = frozenset(chat_id for chat_id in filed if chat_id in visible)
     results = await asyncio.to_thread(
-        rank_conversations, messages, visible, keywords, count=count, start_ts=start_ts, end_ts=end_ts
+        rank_conversations,
+        messages,
+        visible,
+        keywords,
+        count=count,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        preferred=preferred,
     )
     await _attach_replies(results)
     return results, len(visible)

@@ -137,6 +137,82 @@ async def test_recent_cache_search_and_open(store):
             await db.commit()
 
 
+async def test_current_folder_comes_first_in_recent_content_and_search(store, monkeypatch):
+    opts = {'scope': 'global', 'chat_scopes': {}}
+    filed = [row(f'f{i}', folder_id='work', ts=10 + i) for i in range(4)]
+    await save(store, *filed, row('current', folder_id='work', ts=290), row('new', ts=280), row('newer', ts=285),
+               row('elsewhere', folder_id='other', ts=20), row('stale', ts=30),
+               row('hidden', folder_id='work', ts=295, meta={'memory_excluded': True}),
+               row('shelved', folder_id='work', ts=296, archived=True),
+               row('theirs', folder_id='work', ts=297, owner='other'),
+               row('private', folder_id='work', ts=298),
+               *(message(id) for id in ['f0', 'f1', 'f2', 'f3', 'current', 'new', 'newer', 'elsewhere', 'stale',
+                                        'hidden', 'shelved', 'private']))
+
+    async def recent(**extra):
+        chats = await history.recent_conversations(
+            'owner', exclude_chat_id='current', days=1, now=86400 + 250, **{**opts, **extra})
+        return [(chat['id'], chat['same_folder']) for chat in chats]
+
+    # Without a folder: only what is inside the day limit, newest first.
+    assert await recent(chat_scopes={'private': 'pastor'}) == [('newer', False), ('new', False)]
+    # With one: its conversations first, newest first and however old, capped; the rest follows.
+    assert await recent(chat_scopes={'private': 'pastor'}, folder_id='work', folder_max_chats=3) == [
+        ('f3', True), ('f2', True), ('f1', True), ('newer', False), ('new', False)]
+    # A conversation of a private scope stays out of a global model's view even when filed there...
+    assert ('private', True) not in await recent(chat_scopes={'private': 'pastor'}, folder_id='work')
+    # ...and is the only filed one a model of that scope sees.
+    assert await recent(scope='pastor', chat_scopes={'private': 'pastor'}, folder_id='work') == [('private', True)]
+    assert await recent(chat_scopes={'private': 'pastor'}, folder_id='empty') == [('newer', False), ('new', False)]
+
+    async def search(folder_id=None):
+        hits, _ = await history.search_conversations(
+            'owner', keywords=['needle'], exclude_chat_id='current', count=20, folder_id=folder_id,
+            **{**opts, 'chat_scopes': {'private': 'pastor'}})
+        return [(hit['chat_id'], hit.get('same_folder', False)) for hit in hits]
+
+    plain = await search()
+    assert not any(flag for _, flag in plain) and {'f0', 'new', 'elsewhere', 'stale'} <= {id for id, _ in plain}
+    boosted = await search('work')
+    # Every message here matches equally, so the four filed ones lead; ties among them have no set order.
+    assert sorted(boosted[:4]) == [('f0', True), ('f1', True), ('f2', True), ('f3', True)]
+    assert {id for id, flag in boosted if not flag} == {'new', 'newer', 'elsewhere', 'stale'}
+    # Moving a conversation changes no timestamp, so the corpus cache stays; the folder is read afresh.
+    async with store.sessions() as db:
+        await db.execute(update(Chat).where(Chat.id == 'f0').values(folder_id=None))
+        await db.execute(update(Chat).where(Chat.id == 'stale').values(folder_id='work'))
+        await db.commit()
+    moved = dict(await search('work'))
+    assert moved['f0'] is False and moved['stale'] is True
+
+    assert await history.current_folder_id('current', 'owner') == 'work'
+    assert await history.current_folder_id('new', 'owner', {'folder_id': 'work'}) == 'work'
+    assert await history.current_folder_id('new', 'owner') is None
+    assert await history.current_folder_id('theirs', 'owner') is None
+    assert await history.current_folder_id('local:abc', 'owner', {'folder_id': 'work'}) == 'work'
+    assert await history.current_folder_id(None, 'owner', {'folder_id': 7}) is None
+
+
+async def test_search_tool_marks_the_current_folder(store, monkeypatch):
+    from open_webui.utils.memory_system import tools
+
+    await save(store, row('current', folder_id='work'), row('filed', folder_id='work'), row('loose'),
+               *(message(id) for id in ['current', 'filed', 'loose']))
+    monkeypatch.setattr(tools, 'private_model_scopes', AsyncMock(return_value={}))
+    user = {'id': 'owner', 'name': 'U', 'email': 'u@example.com', 'role': 'admin', 'last_active_at': 0,
+            'updated_at': 0, 'created_at': 0}
+
+    async def search(enabled):
+        monkeypatch.setattr(tools, 'folder_priority_enabled', AsyncMock(return_value=enabled))
+        request = SimpleNamespace(state=SimpleNamespace(metadata={}))
+        payload = json.loads(await tools.personal_context_search(
+            'needle', keywords=['needle'], __request__=request, __user__=user, __chat_id__='current', __metadata__={}))
+        return [(result['conversation_id'], result.get('same_folder', False)) for result in payload['results']]
+
+    assert await search(True) == [('filed', True), ('loose', False)]
+    assert sorted(await search(False)) == [('filed', False), ('loose', False)]
+
+
 async def test_builtin_tools_not_sidebar(store):
     await save(store, row('visible'), row('excluded', meta={'memory_excluded': True}, ts=200),
                row('archived', archived=True), row('internal', meta={'internal': True}),

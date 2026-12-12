@@ -28,12 +28,16 @@ class MemorySystemSettingsTest(TestCase):
                 'memories.personal_context.bio.guidance': 'keep this',
             },
         )
+        self.assertEqual(
+            system_config_updates({'folder_priority_enabled': False}),
+            {'memories.personal_context.folder_priority.enable': False},
+        )
         guidance = system_config_updates({'bio_guidance': ' ' + '字' * 2001})
         self.assertEqual(guidance[SYSTEM_KEYS['bio_guidance']], '字' * 2000)
 
     def test_rejects_unknown_keys_and_wrong_json_types(self):
         for field, value in (
-            ('memories.enable', True), ('enabled', 1), ('recent_enabled', 'false'), ('bio_guidance', None),
+            ('memories.enable', True), ('enabled', 1), ('recent_enabled', 'false'), ('folder_priority_enabled', 1), ('bio_guidance', None),
             ('recent_days', True), ('recent_days', 2.5), ('recent_days', '14'),
         ):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
