@@ -53,6 +53,30 @@ async def save(store, *rows):
         await session.commit()
 
 
+async def test_pinned_list_filters_and_uses_ordered_index(store):
+    await save(
+        store,
+        row('older', pinned=True, ts=1),
+        row('newer', pinned=True, ts=2, meta={'memory_excluded': True}),
+        row('internal', pinned=True, meta={'internal': True}),
+        row('archived', pinned=True, archived=True),
+        row('other', pinned=True, owner='other'),
+        row('unpinned', pinned=False),
+    )
+    plan = []
+
+    @event.listens_for(store.engine.sync_engine, 'before_cursor_execute')
+    def explain(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith('SELECT'):
+            cursor.execute('EXPLAIN QUERY PLAN ' + statement, parameters)
+            plan.extend(record[-1] for record in cursor.fetchall())
+
+    chats = await Chats.get_pinned_chats_by_user_id('owner')
+    assert [(chat.id, chat.memory_excluded) for chat in chats] == [('newer', True), ('older', False)]
+    assert any('user_id_pinned_archived_updated_at_idx' in step for step in plan)
+    assert not any('TEMP B-TREE' in step for step in plan)
+
+
 async def test_rules_agree_in_python_dream_and_sql(store):
     for index, (value, expected) in enumerate([(None, False), (False, False), (0, False), (True, True),
                                                (1, True), (2, False), ('true', False), ('1', False), ({}, False)]):

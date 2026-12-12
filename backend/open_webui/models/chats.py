@@ -230,6 +230,7 @@ class Chat(Base):  # database table mapping for chat entity
         # Performance indexes for common queries
         Index('folder_id_idx', 'folder_id'),
         Index('user_id_pinned_idx', 'user_id', 'pinned'),
+        Index('user_id_pinned_archived_updated_at_idx', 'user_id', 'pinned', 'archived', updated_at.desc()),
         Index('user_id_archived_idx', 'user_id', 'archived'),
         Index('updated_at_user_id_idx', 'updated_at', 'user_id'),
         Index('folder_id_user_id_idx', 'folder_id', 'user_id'),
