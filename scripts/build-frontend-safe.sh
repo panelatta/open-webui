@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# This deployment builds its frontend in the isolated owui-builder VM on the Mac (see AGENTS.md).
+# The production VM holds the live database and secrets, so dependency and build code must not run there.
+if [ -d /srv/gpt-playground/openwebui ] && [ "${OWUI_ALLOW_PRODUCTION_VM_BUILD:-0}" != "1" ]; then
+	echo "Refusing to build the frontend on the production VM." >&2
+	echo "Build on the Mac instead: ~/playground/openwebui/owui-builder/owui-builder.sh build $ROOT_DIR [commit]" >&2
+	echo "If you run inside this VM and cannot reach the Mac, commit and ask whoever dispatched you to run it." >&2
+	exit 1
+fi
+
 MAX_OLD_SPACE_MB="${BUILD_MAX_OLD_SPACE_MB:-768}"
 SKIP_PYODIDE_FETCH="${SAFE_BUILD_SKIP_PYODIDE_FETCH:-0}"
 
