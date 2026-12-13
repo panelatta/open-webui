@@ -6390,7 +6390,7 @@ async def streaming_chat_response_handler(response, ctx):
                     reasoning_format=get_reasoning_format(model),
                 )
 
-                web_search_resume_message = convert_web_search_output_to_resume_message(retry_output)
+                web_search_resume_message = convert_web_search_output_to_resume_message(retry_output, interrupted=True)
                 if web_search_resume_message:
                     retry_messages.append(web_search_resume_message)
 

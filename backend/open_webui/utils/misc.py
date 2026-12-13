@@ -274,11 +274,17 @@ def get_output_text(output: list | None) -> str:
     return '\n'.join(texts)
 
 
-def convert_web_search_output_to_resume_message(output: list) -> dict | None:
+def convert_web_search_output_to_resume_message(output: list, interrupted: bool = False) -> dict | None:
+    """List the hosted web searches of a reply, for the model to see when the reply is sent back to it.
+
+    interrupted marks the output of an attempt that is being retried; otherwise the output belongs to a
+    finished answer earlier in the conversation.
+    """
     if not output or not isinstance(output, list):
         return None
 
     lines = []
+    listed_urls = set()
 
     for item in output:
         if not isinstance(item, dict) or item.get('type') != 'web_search_call':
@@ -311,19 +317,39 @@ def convert_web_search_output_to_resume_message(output: list) -> dict | None:
             if not isinstance(source, dict):
                 continue
             source_url = source.get('url') or source.get('link')
-            source_title = source.get('title') or source_url
-            if source_url:
-                lines.append(f'  - source: {source_title} ({source_url})')
+            # Searches of one reply return many of the same pages. Each page is listed under the first one.
+            if not source_url or source_url in listed_urls:
+                continue
+            listed_urls.add(source_url)
+            # The hosted tool rarely gives a title; without one the address alone is the whole entry.
+            source_title = source.get('title')
+            if source_title and source_title != source_url:
+                lines.append(f'  - {source_title} ({source_url})')
+            else:
+                lines.append(f'  - {source_url}')
 
     if not lines:
         return None
+
+    if interrupted:
+        intro = (
+            'The interrupted previous attempt completed these hosted web search steps. '
+            'Indented lines are pages a search returned; each page is listed once. '
+            'Use this as progress context and avoid repeating the same searches unless needed.'
+        )
+    else:
+        intro = (
+            'Hosted web search steps completed for the answer above. '
+            'Indented lines are pages a search returned; each page is listed once. '
+            'Avoid repeating the same searches unless needed.'
+        )
 
     return {
         'role': 'assistant',
         'content': (
             '<previous_hosted_web_search_context>\n'
-            'The interrupted previous attempt completed these hosted web search steps. '
-            'Use this as progress context and avoid repeating the same searches unless needed.\n'
+            + intro
+            + '\n'
             + '\n'.join(lines)
             + '\n</previous_hosted_web_search_context>'
         ),

@@ -651,3 +651,45 @@ def test_web_search_output_builds_resume_message():
     assert message['role'] == 'assistant'
     assert 'openwebui stream interrupted' in message['content']
     assert 'https://example.com/openwebui' in message['content']
+    assert '  - OpenWebUI stream (https://example.com/openwebui)' in message['content']
+
+
+def test_web_search_context_lists_each_page_once_and_loses_no_query_or_page():
+    def search(query, *urls):
+        return {
+            'type': 'web_search_call',
+            'status': 'completed',
+            'action': {'type': 'search', 'query': query, 'queries': [query, query + ' 2026'],
+                       'sources': [{'type': 'url', 'url': url} for url in urls]},
+        }
+
+    output = [
+        search('first', 'https://a.example/page', 'https://b.example/page#part'),
+        {'type': 'web_search_call', 'status': 'completed', 'action': {'type': 'open_page', 'url': 'https://a.example/page'}},
+        search('second', 'https://b.example/page#part', 'https://a.example/page', 'https://b.example/page', 'https://c.example/'),
+        {'type': 'web_search_call', 'status': 'in_progress', 'action': {'type': 'search', 'query': 'unfinished'}},
+        {'type': 'message', 'content': [{'type': 'output_text', 'text': 'answer'}]},
+    ]
+    content = convert_web_search_output_to_resume_message(output)['content']
+
+    assert content.splitlines()[2:-1] == [
+        '- completed search: first; first 2026',
+        '  - https://a.example/page',
+        '  - https://b.example/page#part',
+        '- completed open_page: https://a.example/page',
+        '- completed search: second; second 2026',
+        '  - https://b.example/page',
+        '  - https://c.example/',
+    ]
+    assert convert_web_search_output_to_resume_message(output)['content'] == content
+
+
+def test_web_search_context_says_interrupted_only_for_a_retried_attempt():
+    output = [{'type': 'web_search_call', 'status': 'completed', 'action': {'type': 'search', 'query': 'q'}}]
+    finished = convert_web_search_output_to_resume_message(output)['content']
+    retried = convert_web_search_output_to_resume_message(output, interrupted=True)['content']
+
+    assert 'interrupted' not in finished and 'for the answer above' in finished
+    assert 'The interrupted previous attempt' in retried
+    assert finished.splitlines()[2:] == retried.splitlines()[2:]
+    assert convert_web_search_output_to_resume_message([{'type': 'message'}]) is None
