@@ -57,6 +57,12 @@ def get_task_model_id(
 
 
 def prompt_variables_template(template: str, variables: dict[str, str]) -> str:
+    # {{CURRENT_HOUR}} is the hour on the client's clock, 00 to 23. A prompt that needs the time of day
+    # can use it in place of {{CURRENT_TIME}}, which differs on every request and so defeats prompt caching.
+    if '{{CURRENT_HOUR}}' in template and '{{CURRENT_HOUR}}' not in variables:
+        client_time = re.match(r'\s*(\d{1,2}):', str(variables.get('{{CURRENT_TIME}}') or ''))
+        if client_time:
+            template = template.replace('{{CURRENT_HOUR}}', client_time[1].zfill(2))
     for variable, value in variables.items():
         template = template.replace(variable, value)
     return template
@@ -120,6 +126,7 @@ async def prompt_template(template: str, user: Optional[Any] = None) -> str:
 
     template = template.replace('{{CURRENT_DATE}}', formatted_date)
     template = template.replace('{{CURRENT_TIME}}', formatted_time)
+    template = template.replace('{{CURRENT_HOUR}}', current_date.strftime('%H'))
     template = template.replace('{{CURRENT_DATETIME}}', f'{formatted_date} {formatted_time}')
     template = template.replace('{{CURRENT_WEEKDAY}}', formatted_weekday)
 
