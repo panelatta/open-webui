@@ -190,3 +190,67 @@ def test_earlier_responses_models_keep_legacy_developer_mapping():
         })
         assert result['instructions'] == 'legacy'
         assert result['input'] == []
+
+
+def test_per_request_part_of_system_prompt_goes_to_instructions_with_a_cache_key():
+    def convert(time):
+        return convert_to_responses_payload({
+            'model': 'gpt-6.3-astra',
+            'messages': [
+                {'role': 'developer', 'content': f'Stable guidance\n\n<!-- per-request -->\nNow {time}.\n'},
+                {'role': 'user', 'content': 'Question'},
+            ],
+        }, 'owui-key')
+
+    first, second = convert('08:00:01'), convert('08:05:42')
+    assert first['input'] == second['input']
+    assert [m['role'] for m in first['input']] == ['developer', 'user']
+    assert first['input'][0]['content'] == [{'type': 'input_text', 'text': 'Stable guidance'}]
+    assert (first['instructions'], second['instructions']) == ('Now 08:00:01.', 'Now 08:05:42.')
+    assert first['prompt_cache_key'] == second['prompt_cache_key'] == 'owui-key'
+
+
+def test_per_request_part_follows_explicit_instructions_and_keeps_a_configured_cache_key():
+    result = convert_to_responses_payload({
+        'model': 'gpt-6.2-sol',
+        'instructions': 'One request only',
+        'prompt_cache_key': 'configured',
+        'messages': [
+            {'role': 'developer', 'content': '<!-- per-request -->\nEverything changes'},
+            {'role': 'user', 'content': 'Question'},
+        ],
+    }, 'owui-key')
+    assert result['instructions'] == 'One request only\n\nEverything changes'
+    assert result['prompt_cache_key'] == 'configured'
+    assert [m['role'] for m in result['input']] == ['user']
+
+
+def test_system_prompt_without_a_per_request_part_sends_no_cache_key():
+    for content in ('Stable guidance\n', 'Stable guidance\n<!-- per-request -->\n', 'Not a marker <!-- per-request --> inline'):
+        result = convert_to_responses_payload({
+            'model': 'gpt-6.2-sol',
+            'messages': [{'role': 'developer', 'content': content}, {'role': 'user', 'content': 'Question'}],
+        }, 'owui-key')
+        assert 'instructions' not in result and 'prompt_cache_key' not in result
+        assert result['input'][0]['content'][0]['text'] == content.replace('<!-- per-request -->\n', '')
+
+
+def test_per_request_marker_is_dropped_for_models_that_keep_the_prompt_in_one_place():
+    prompt = 'Stable guidance\n\n<!-- per-request -->\nNow 08:00:01.\n'
+    legacy = convert_to_responses_payload({
+        'model': 'gpt-6.1-sol',
+        'messages': [{'role': 'developer', 'content': prompt}, {'role': 'user', 'content': 'Question'}],
+    }, 'owui-key')
+    assert legacy['instructions'] == 'Stable guidance\n\nNow 08:00:01.\n'
+    assert 'prompt_cache_key' not in legacy
+
+    other = convert_to_responses_payload({
+        'model': 'claude-opus-5-5',
+        'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': 'Question'}],
+    }, 'owui-key')
+    assert 'instructions' not in other and 'prompt_cache_key' not in other
+    assert other['input'][0] == {
+        'type': 'message',
+        'role': 'developer',
+        'content': [{'type': 'input_text', 'text': 'Stable guidance\n\nNow 08:00:01.\n'}],
+    }

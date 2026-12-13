@@ -1730,12 +1730,27 @@ def responses_background_resume_enabled(model_id: str | list | tuple | set, url:
     return False
 
 
-def convert_to_responses_payload(payload: dict) -> dict:
+# A system prompt may end with a part that differs on every request, such as the time of day.
+# A line holding only this marker separates it from the part that stays the same.
+PER_REQUEST_MARKER = re.compile(r'^[ \t]*<!--[ \t]*per-request[ \t]*-->[ \t]*(?:\r?\n|$)', re.MULTILINE)
+
+
+def split_per_request_prompt(text: str) -> tuple[str, str]:
+    """Return the reusable part of a system prompt and the part after its per-request marker."""
+    match = PER_REQUEST_MARKER.search(text)
+    if not match:
+        return text, ''
+    return text[: match.start()], text[match.end() :]
+
+
+def convert_to_responses_payload(payload: dict, prompt_cache_key: Optional[str] = None) -> dict:
     """
     Convert Chat Completions payload to Responses API format.
 
     Chat Completions: { messages: [{role, content}], ... }
     Responses API: { input: [{type: "message", role, content: [...]}] }
+
+    prompt_cache_key is sent only when a system prompt has a per-request part.
     """
     messages = payload.pop('messages', [])
 
@@ -1744,6 +1759,7 @@ def convert_to_responses_payload(payload: dict) -> dict:
     # Keep developer messages in place, including when replaying a tool round.
     keep_developer = _gpt_version(_openai_model_name(payload.get('model') or '')) >= (6, 2)
     developer_instructions = []
+    per_request_instructions = []
 
     for msg in messages:
         role = msg.get('role', 'user')
@@ -1754,6 +1770,18 @@ def convert_to_responses_payload(payload: dict) -> dict:
         if stored_output and isinstance(stored_output, list):
             input_items.extend(_normalize_stored_item(item) for item in merge_tool_call_batches(stored_output))
             continue
+
+        if role in {'developer', 'system'} and isinstance(content, str):
+            reusable, per_request = split_per_request_prompt(content)
+            if keep_developer and per_request.strip():
+                # The per-request part goes into instructions, which GPT-6.2+ keeps outside the cached prefix,
+                # so a change in it leaves that prefix whole.
+                per_request_instructions.append(per_request.strip())
+                content = reusable.rstrip()
+                if not content:
+                    continue
+            else:
+                content = reusable + per_request
 
         if role == 'developer' and not keep_developer:
             if isinstance(content, str):
@@ -1872,6 +1900,15 @@ def convert_to_responses_payload(payload: dict) -> dict:
     responses_payload = {**payload, 'input': input_items}
     if developer_instructions:
         responses_payload['instructions'] = '\n'.join(developer_instructions)
+    if per_request_instructions:
+        explicit = responses_payload.get('instructions')
+        responses_payload['instructions'] = '\n\n'.join(
+            [*([explicit] if isinstance(explicit, str) and explicit else []), *per_request_instructions]
+        )
+        # The proxy in front of the model derives its cache key from instructions when none is given.
+        # With instructions that change per request, that key would never repeat.
+        if prompt_cache_key and not responses_payload.get('prompt_cache_key'):
+            responses_payload['prompt_cache_key'] = prompt_cache_key
 
     # Forward previous_response_id when the middleware has set it
     # (only used when ENABLE_RESPONSES_API_STATEFUL is enabled).
@@ -2245,6 +2282,9 @@ async def generate_chat_completion(
         if not is_azure_v1:
             headers["api-version"] = api_version
 
+    # One key per user and model, so chats of the same model share the cached system prompt.
+    prompt_cache_key = 'owui-' + hashlib.sha256(f'{getattr(user, "id", "")}:{model_id}'.encode()).hexdigest()[:32]
+
     def build_openai_request(base_payload: dict) -> tuple[str, str]:
         outbound_payload = copy.deepcopy(base_payload)
         for message in outbound_payload.get("messages", []):
@@ -2273,7 +2313,7 @@ async def generate_chat_completion(
         if is_azure_route:
             if is_azure_v1:
                 if is_responses:
-                    outbound_payload = convert_to_responses_payload(outbound_payload)
+                    outbound_payload = convert_to_responses_payload(outbound_payload, prompt_cache_key)
                     outbound_payload = apply_background_resume_flags(outbound_payload)
                     request_url_local = f'{url.rstrip("/")}/responses'
                 else:
@@ -2284,7 +2324,7 @@ async def generate_chat_completion(
                 )
 
                 if is_responses:
-                    outbound_payload = convert_to_responses_payload(outbound_payload)
+                    outbound_payload = convert_to_responses_payload(outbound_payload, prompt_cache_key)
                     outbound_payload = apply_background_resume_flags(outbound_payload)
                     request_url_local = (
                         f"{request_url_local}/responses?api-version={api_version}"
@@ -2295,7 +2335,7 @@ async def generate_chat_completion(
                     )
         else:
             if is_responses:
-                outbound_payload = convert_to_responses_payload(outbound_payload)
+                outbound_payload = convert_to_responses_payload(outbound_payload, prompt_cache_key)
                 outbound_payload = apply_background_resume_flags(outbound_payload)
                 request_url_local = f"{url}/responses"
             else:
