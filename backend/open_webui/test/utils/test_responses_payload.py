@@ -141,3 +141,52 @@ def test_generated_images_stay_out_of_requests_without_the_hosted_image_tool():
     prepared = process_messages_with_output(history, replay_image_ids={"ig_1"})
     payload = convert_to_responses_payload({"model": "gpt-5", "messages": prepared, "tools": [{"type": "web_search"}]})
     assert [item.get("role") or item["type"] for item in payload["input"]] == ["user", "user"]
+
+
+def test_new_responses_models_cache_system_prompt_at_start_of_input():
+    from open_webui.routers.openai import openai_reasoning_model_handler
+
+    for model in ('gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.10', 'gpt-7', 'us.openai.gpt-6.2-sol'):
+        payload = openai_reasoning_model_handler({
+            'model': model,
+            'messages': [
+                {'role': 'system', 'content': 'Stable guidance'},
+                {'role': 'user', 'content': 'Question'},
+            ],
+            'tools': [{'type': 'web_search'}],
+        })
+        result = convert_to_responses_payload(payload)
+        assert 'instructions' not in result
+        assert [m['role'] for m in result['input']] == ['developer', 'user']
+        assert result['input'][0]['content'] == [{'type': 'input_text', 'text': 'Stable guidance'}]
+        assert result['tools'] == [{'type': 'web_search'}]
+
+
+def test_cached_developer_messages_preserve_order_parts_and_explicit_instructions():
+    result = convert_to_responses_payload({
+        'model': 'gpt-6.2-sol',
+        'instructions': 'One request only',
+        'messages': [
+            {'role': 'developer', 'content': [{'type': 'text', 'text': 'A'}, {'type': 'input_text', 'text': 'B'}]},
+            {'role': 'user', 'content': 'Question'},
+            {'role': 'developer', 'content': 'C'},
+            {'role': 'assistant', 'tool_calls': [{'id': 'c1', 'function': {'name': 'f', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'Done'},
+        ],
+    })
+    assert result['instructions'] == 'One request only'
+    assert [m.get('role') or m['type'] for m in result['input']] == [
+        'developer', 'user', 'developer', 'function_call', 'function_call_output'
+    ]
+    assert result['input'][0]['content'] == [{'type': 'input_text', 'text': t} for t in ('A', 'B')]
+    assert result['input'][2]['content'][0]['text'] == 'C'
+
+
+def test_earlier_responses_models_keep_legacy_developer_mapping():
+    for model in ('gpt-6.1-sol', 'gpt-6-astra', 'other'):
+        result = convert_to_responses_payload({
+            'model': model,
+            'messages': [{'role': 'developer', 'content': 'legacy'}],
+        })
+        assert result['instructions'] == 'legacy'
+        assert result['input'] == []

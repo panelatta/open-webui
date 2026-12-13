@@ -1597,17 +1597,19 @@ def get_azure_allowed_params(api_version: str) -> set[str]:
     return allowed_params
 
 
+def _openai_model_name(model: str) -> str:
+    # Amazon Bedrock ids can carry a provider prefix, e.g. us.openai.gpt-6-sol.
+    return re.sub(r'^(?:[a-z-]+\.)?openai\.', '', model.lower())
+
+
+def _gpt_version(name: str) -> tuple[int, int]:
+    match = re.match(r'^gpt-(\d+)(?:\.(\d+))?', name)
+    return (int(match[1]), int(match[2] or 0)) if match else (0, 0)
+
+
 def is_openai_new_model(model: str) -> bool:
-    # Amazon Bedrock ids carry a provider prefix, e.g. us.openai.gpt-6-sol
-    model_lower = re.sub(r'^(?:[a-z-]+\.)?openai\.', '', model.lower())
-    # o-series models (o1, o3, o4, o5, ...)
-    if re.match(r'^o\d+', model_lower):
-        return True
-    # gpt-N where N >= 5 (gpt-5, gpt-5.2, gpt-6, ...)
-    m = re.match(r'^gpt-(\d+)', model_lower)
-    if m and int(m.group(1)) >= 5:
-        return True
-    return False
+    name = _openai_model_name(model)
+    return bool(re.match(r'^o\d+', name)) or _gpt_version(name) >= (5, 0)
 
 
 def _sanitize_model_for_url(model: str) -> str:
@@ -1738,6 +1740,9 @@ def convert_to_responses_payload(payload: dict) -> dict:
     messages = payload.pop('messages', [])
 
     input_items = []
+    # GPT-6.2+ appends top-level instructions after input, outside the cached prefix.
+    # Keep developer messages in place, including when replaying a tool round.
+    keep_developer = _gpt_version(_openai_model_name(payload.get('model') or '')) >= (6, 2)
     developer_instructions = []
 
     for msg in messages:
@@ -1750,7 +1755,7 @@ def convert_to_responses_payload(payload: dict) -> dict:
             input_items.extend(_normalize_stored_item(item) for item in merge_tool_call_batches(stored_output))
             continue
 
-        if role == 'developer':
+        if role == 'developer' and not keep_developer:
             if isinstance(content, str):
                 developer_instructions.append(content)
             elif isinstance(content, list):
@@ -1823,7 +1828,7 @@ def convert_to_responses_payload(payload: dict) -> dict:
         elif isinstance(content, list):
             content_parts = []
             for part in content:
-                if part.get('type') == 'text':
+                if part.get('type') == 'text' or (role == 'developer' and part.get('type') == 'input_text'):
                     content_parts.append({'type': text_type, 'text': part.get('text', '')})
                 elif part.get('type') == 'image_url':
                     url_data = part.get('image_url', {})
