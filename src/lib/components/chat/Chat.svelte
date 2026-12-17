@@ -7089,8 +7089,8 @@
 										bind:history
 										bind:autoScroll
 										bind:prompt
-										setInputText={(text) => {
-											messageInput?.setTextHandler(text);
+										setInputText={(text, options) => {
+											messageInput?.setTextHandler(text, undefined, options);
 										}}
 										bind:selectedModels
 										{atSelectedModel}

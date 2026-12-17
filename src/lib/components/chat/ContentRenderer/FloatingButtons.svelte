@@ -165,6 +165,8 @@
 				bind:value={floatingInputValue}
 				on:keydown={(e) => {
 					if (e.key === 'Enter') {
+						// Focus moves to the message input, where this Enter would add a line.
+						e.preventDefault();
 						actionHandler(selectedAction?.id);
 					}
 				}}

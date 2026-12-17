@@ -1047,7 +1047,8 @@
 										}
 									}}
 									onSetInputText={(text) => {
-										setInputText(text);
+										// Text asked about in the reply joins the draft instead of replacing it.
+										setInputText(text, { append: true });
 									}}
 									onSave={({ raw, oldContent, newContent }) => {
 										const sourceMessage = history.messages[message.id];

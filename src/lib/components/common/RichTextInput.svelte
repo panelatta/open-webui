@@ -636,50 +636,52 @@
 		// selectNextTemplate(state, dispatch);
 	};
 
+	// Convert each line to a <p>, replacing mention tags with proper
+	// TipTap mention spans that the editor's DOMParser will recognise.
+	const textToHtml = (text: string) => {
+		return text
+			.split('\n')
+			.map((line) => {
+				if (!line) return '<p></p>';
+				// Escape HTML entities in the line FIRST so we don't corrupt
+				// user text that happens to contain < or >, then re-inject
+				// the mention spans.
+				const escaped = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+				// Now replace the escaped mention patterns back into real spans
+				const withMentions = escaped.replace(
+					/&lt;([@#$])([^|&\s]+)(?:\|([^&]*?))?&gt;|&lt;\/([\w.\-:/]+)\|([^&]*?)&gt;/g,
+					(match, ch, id, label, slashSkillId, slashSkillLabel) => {
+						const mentionChar = ch || '$';
+						const mentionId = id || slashSkillId;
+						if (
+							mentionChar === '$' &&
+							![...($skills ?? []), ...($machineSkills ?? [])].some(
+								(skill) => skill.id === mentionId && skill.is_active
+							)
+						) {
+							return match;
+						}
+						const display = (label || slashSkillLabel)?.length
+							? label || slashSkillLabel
+							: mentionId;
+						const dataId = (label || slashSkillLabel)?.length
+							? `${mentionId}|${display}`
+							: mentionId;
+						return `<span class="mention" data-type="mention" data-id="${dataId}" data-label="${display}" data-mention-suggestion-char="${mentionChar}">${mentionChar}${display}</span>`;
+					}
+				);
+				return `<p>${withMentions}</p>`;
+			})
+			.join('');
+	};
+
 	export const setText = (text: string) => {
 		if (!editor || !editor.view) return;
 
 		if (text === '') {
 			editor.commands.clearContent();
 		} else {
-			// Convert each line to a <p>, replacing mention tags with proper
-			// TipTap mention spans that the editor's DOMParser will recognise.
-			const lines = text.split('\n');
-			const htmlContent = lines
-				.map((line) => {
-					if (!line) return '<p></p>';
-					// Escape HTML entities in the line FIRST so we don't corrupt
-					// user text that happens to contain < or >, then re-inject
-					// the mention spans.
-					const escaped = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-					// Now replace the escaped mention patterns back into real spans
-					const withMentions = escaped.replace(
-						/&lt;([@#$])([^|&\s]+)(?:\|([^&]*?))?&gt;|&lt;\/([\w.\-:/]+)\|([^&]*?)&gt;/g,
-						(match, ch, id, label, slashSkillId, slashSkillLabel) => {
-							const mentionChar = ch || '$';
-							const mentionId = id || slashSkillId;
-							if (
-								mentionChar === '$' &&
-								![...($skills ?? []), ...($machineSkills ?? [])].some(
-									(skill) => skill.id === mentionId && skill.is_active
-								)
-							) {
-								return match;
-							}
-							const display = (label || slashSkillLabel)?.length
-								? label || slashSkillLabel
-								: mentionId;
-							const dataId = (label || slashSkillLabel)?.length
-								? `${mentionId}|${display}`
-								: mentionId;
-							return `<span class="mention" data-type="mention" data-id="${dataId}" data-label="${display}" data-mention-suggestion-char="${mentionChar}">${mentionChar}${display}</span>`;
-						}
-					);
-					return `<p>${withMentions}</p>`;
-				})
-				.join('');
-
-			editor.commands.setContent(htmlContent);
+			editor.commands.setContent(textToHtml(text));
 		}
 
 		selectNextTemplate(editor.view.state, editor.view.dispatch);
@@ -688,6 +690,35 @@
 		if (!suppressAutoFocus) {
 			focus();
 		}
+	};
+
+	const isBlankParagraph = (node) =>
+		node.type.name === 'paragraph' &&
+		node.children.every((child) =>
+			child.isText ? !child.text.trim() : child.type.name === 'hardBreak'
+		);
+
+	// Adds text below the current content, one blank line apart, and returns the position it
+	// starts at. Existing nodes stay as they are: setText(markdown + text) would flatten lists
+	// and code blocks into plain lines.
+	export const appendText = (text: string): number => {
+		if (!editor || !editor.view || !text) return 0;
+
+		const { doc } = editor.state;
+		let end = doc.content.size;
+		for (let i = doc.childCount - 1; i >= 0 && isBlankParagraph(doc.child(i)); i--) {
+			end -= doc.child(i).nodeSize;
+		}
+
+		editor.commands.insertContentAt(
+			{ from: end, to: doc.content.size },
+			(end > 0 ? '<p></p>' : '') + textToHtml(text)
+		);
+
+		if (!suppressAutoFocus) {
+			focus();
+		}
+		return end;
 	};
 
 	export const insertContent = (content) => {
@@ -715,7 +746,8 @@
 		return nodes;
 	};
 
-	export const replaceVariables = (variables) => {
+	// Only content from position `from` on is changed.
+	export const replaceVariables = (variables, from = 0) => {
 		if (!editor || !editor.view) return;
 		const { state, view } = editor;
 		const { doc } = state;
@@ -727,7 +759,7 @@
 		// Collect all replacements first to avoid position conflicts
 		const replacements = [];
 
-		doc.descendants((node, pos) => {
+		doc.nodesBetween(from, doc.content.size, (node, pos) => {
 			if (node.isText && node.text) {
 				const text = node.text;
 				const replacedText = text.replace(/{{\s*([^|}]+)(?:\|[^}]*)?\s*}}/g, (match, varName) => {

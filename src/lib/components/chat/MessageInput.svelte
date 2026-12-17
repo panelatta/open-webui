@@ -386,7 +386,7 @@
 
 	$: onChange(chatInputDraft);
 
-	const inputVariableHandler = async (text: string): Promise<string> => {
+	const inputVariableHandler = async (text: string, from = 0): Promise<string> => {
 		inputVariables = extractInputVariables(text);
 
 		// No variables? return the original text immediately.
@@ -399,7 +399,7 @@
 		return await new Promise<string>((resolve) => {
 			inputVariablesModalCallback = (variableValues) => {
 				inputVariableValues = { ...inputVariableValues, ...variableValues };
-				replaceVariables(inputVariableValues);
+				replaceVariables(inputVariableValues, from);
 				showInputVariablesModal = false;
 				resolve(text);
 			};
@@ -540,13 +540,13 @@
 		return text;
 	};
 
-	const replaceVariables = (variables: Record<string, any>) => {
+	const replaceVariables = (variables: Record<string, any>, from = 0) => {
 		console.log('Replacing variables:', variables);
 
 		const chatInput = document.getElementById(inputId);
 
 		if (chatInput) {
-			chatInputElement.replaceVariables(variables);
+			chatInputElement.replaceVariables(variables, from);
 			focus();
 		}
 	};
@@ -562,18 +562,30 @@
 		}
 	};
 
-	export const setTextHandler = async (text?: string, cb?: (text: string) => void) => {
+	/** With `append`, the text goes below the current draft instead of replacing it. */
+	export const setTextHandler = async (
+		text?: string,
+		cb?: (text: string) => void,
+		{ append = false }: { append?: boolean } = {}
+	) => {
 		const chatInput = document.getElementById(inputId);
 
 		if (chatInput) {
-			if (text !== '') {
+			// textVariableHandler waits for a request. Appended text without placeholders skips it,
+			// so quick successive additions keep their order.
+			if (append ? text?.includes('{{') : text !== '') {
 				text = await textVariableHandler(text || '');
 			}
 
-			setText(text);
+			let from = 0;
+			if (append) {
+				from = chatInputElement?.appendText(text) ?? 0;
+			} else {
+				setText(text);
+			}
 
 			if (text !== '') {
-				text = await inputVariableHandler(text);
+				text = await inputVariableHandler(text, from);
 			}
 
 			await tick();
