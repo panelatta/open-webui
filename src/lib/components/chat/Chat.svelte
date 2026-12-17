@@ -1957,6 +1957,7 @@
 					(message: any) =>
 						message.role === 'assistant' &&
 						message.done === false &&
+						!endedReplies.includes(message.id) &&
 						(message.user_id ?? chat?.user_id) === $user?.id
 				)
 			) &&
@@ -2552,10 +2553,11 @@
 		const id = $chatId;
 		const startedTaskIds = taskIds;
 		const tasks = await getTaskIdsByChatId(localStorage.token, id).catch(() => null);
-		// Whatever changed the tasks meanwhile knows better than this answer.
-		if ($chatId !== id || !tasks || taskIds !== startedTaskIds) return;
-		taskIds = tasks.task_ids?.length ? tasks.task_ids : null;
-		if (!taskIds && hasPendingAssistantLeaf()) {
+		if ($chatId !== id || !tasks) return;
+		const activeTaskIds = tasks.task_ids?.length ? tasks.task_ids : null;
+		// Tasks that started or ended meanwhile are newer than this answer.
+		if (taskIds === startedTaskIds) taskIds = activeTaskIds;
+		if (!taskIds && !activeTaskIds && hasPendingAssistantLeaf()) {
 			// A server restart can leave unfinished messages without a completion event.
 			const loaded = await loadChat();
 			if (loaded && $chatId === id) await processNextInQueue(id);
