@@ -87,6 +87,16 @@ async def externalize_generated_images(output: list, request, metadata: dict, us
     return new_files
 
 
+def reference_stored_images(items: list, output: list) -> list:
+    """``items`` of a provider event, with pictures already stored from ``output`` referenced instead of inline."""
+    stored = {
+        item['id']: item
+        for item in output
+        if isinstance(item, dict) and item.get('type') == IMAGE_ITEM_TYPE and item.get('id') and item.get('file')
+    }
+    return [stored.get(item.get('id'), item) if isinstance(item, dict) else item for item in items]
+
+
 async def restore_generated_images(messages: list, user, limit: int) -> None:
     """Give the newest ``limit`` stored pictures in a request's history their data back, in place.
 

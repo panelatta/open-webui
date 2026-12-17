@@ -69,7 +69,12 @@
 	import StatusHistory from './ResponseMessage/StatusHistory.svelte';
 	import FullHeightIframe from '$lib/components/common/FullHeightIframe.svelte';
 	import OutputEditView from './OutputEditView.svelte';
-	import { getOutputText, replaceOutputMessageText, type OutputItem } from './structuredOutput';
+	import {
+		getOutputImageFileIds,
+		getOutputText,
+		replaceOutputMessageText,
+		type OutputItem
+	} from './structuredOutput';
 	import { getChatContext } from '$lib/components/chat/context';
 
 	const { audioQueue, models } = getChatContext();
@@ -245,6 +250,13 @@
 	$: visibleResponseContent =
 		getOutputText(message.output) || removeAllDetails(message.content ?? '');
 	$: hasResponseContent = Boolean((message.content ?? '').trim() || message.output?.length);
+	// Pictures the model drew are shown where its output has them, unless the output itself is not shown.
+	$: outputImageFileIds =
+		edit || message.error === true ? new Set() : getOutputImageFileIds(message.output);
+	$: attachedFiles = (message?.files ?? []).filter(
+		(file) =>
+			['image', 'video', 'file'].includes(file.type) && !(file.id && outputImageFileIds.has(file.id))
+	);
 
 	let edit = false;
 	let editButtonElement: HTMLButtonElement;
@@ -829,12 +841,12 @@
 							<StatusHistory statusHistory={displayedStatusHistory} />
 						{/if}
 
-						{#if message?.files && message.files?.filter( (f) => ['image', 'video', 'file'].includes(f.type) ).length > 0}
+						{#if attachedFiles.length > 0}
 							<div
 								class="my-1 w-full flex overflow-x-auto gap-2 flex-wrap"
 								dir={$settings?.chatDirection ?? 'auto'}
 							>
-								{#each message.files.filter( (f) => ['image', 'video', 'file'].includes(f.type) ) as file}
+								{#each attachedFiles as file}
 									<div>
 										{#if file.type === 'image' || (file?.content_type ?? '').startsWith('image/')}
 											<Image

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { mergeStatus } from '$lib/utils/status';
 	import { createQueueDraft, queueLocks } from '$lib/utils/chatQueue';
+	import { getEndedReplies } from '$lib/utils/endedReplies';
 	import { getMachines } from '$lib/apis/machines';
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
@@ -1996,8 +1997,10 @@
 		if (!id || $temporaryChat) return Promise.resolve();
 		if (chatRefresh?.id === id) return chatRefresh.promise;
 		const baseline = { ...history.messages };
+		const startedTaskIds = taskIds;
 		const signal = chatLoadController.signal;
 		const promise = (async () => {
+			let endedReplies: string[] = [];
 			try {
 				const fresh = await getChatById(localStorage.token, id, signal);
 				if ($chatId !== id || joinedChatId !== id || signal.aborted) return;
@@ -2008,6 +2011,21 @@
 				}
 				chat = fresh;
 				serverContextUsage = fresh.context_usage ?? null;
+				if (taskIds?.length && taskIds === startedTaskIds && !generating) {
+					endedReplies = getEndedReplies(
+						Object.values(baseline).filter(
+							(message: any) => (message.user_id ?? chat?.user_id) === $user?.id
+						),
+						history.messages,
+						fresh.chat.history.messages,
+						fresh.task_ids
+					);
+				}
+				if (endedReplies.length) {
+					// Nothing more will arrive for these, so the server's copy replaces whatever is shown.
+					taskIds = null;
+					for (const messageId of endedReplies) baseline[messageId] = history.messages[messageId];
+				}
 				mergeChatMessages(fresh.chat.history, baseline);
 			} catch (error) {
 				if ($chatId === id && joinedChatId === id && !signal.aborted) {
@@ -2019,6 +2037,7 @@
 			} finally {
 				if (chatRefresh?.id === id) chatRefresh = null;
 			}
+			if (endedReplies.length && $chatId === id) await processNextInQueue(id);
 		})();
 		chatRefresh = { id, promise };
 		return promise;

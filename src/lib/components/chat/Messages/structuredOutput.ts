@@ -64,9 +64,10 @@ export type OutputDisplayItem =
 			text: string;
 	  }
 	| {
-			type: 'image';
+			type: 'images';
 			id: string;
-			src: string;
+			/** Without a src, the picture is still being drawn. */
+			images: { id: string; src: string | null }[];
 	  }
 	| {
 			type: 'detail_single';
@@ -123,6 +124,11 @@ const OPENAI_TOOL_NAMES: Record<string, string> = {
 	computer_call: 'Computer Use'
 };
 
+// Markers the model cites with. The server turns them into links once it knows their addresses; until
+// then, and when it never learns them, they are noise. The last alternative is one still arriving.
+const CITATION_MARKERS =
+	/\ue200cite(?:\ue202[^\s\ue200-\ue202]*)*\ue201?|\ue200(?:c(?:i(?:t)?)?)?$/g;
+
 function getTextFromParts(parts: OutputContentPart[] = []): string {
 	return parts
 		.map((part) => {
@@ -153,7 +159,25 @@ function isDoneStatus(status?: string): boolean {
 }
 
 function getMessageText(item: OutputItem): string {
-	return getTextFromParts(item.content ?? []);
+	return getTextFromParts(item.content ?? []).replace(CITATION_MARKERS, '');
+}
+
+/** The picture of an image item: its inline data, or the file the server stored it as. */
+function getImageSrc(item: OutputItem): string | null {
+	if (typeof item.result === 'string' && item.result) {
+		return item.result.startsWith('data:')
+			? item.result
+			: `data:image/${item.output_format || 'png'};base64,${item.result}`;
+	}
+	return (item.file as { url?: string } | undefined)?.url || null;
+}
+
+/** Ids of the files that the pictures in this output are stored as. */
+export function getOutputImageFileIds(output?: OutputItem[] | null): Set<string> {
+	const ids = (Array.isArray(output) ? output : [])
+		.filter((item) => item?.type === 'image_generation_call' && getImageSrc(item))
+		.map((item) => (item.file as { id?: string } | undefined)?.id);
+	return new Set(ids.filter((id): id is string => !!id));
 }
 
 function getReasoningText(item: OutputItem): string {
@@ -393,9 +417,13 @@ export function isHiddenToolCall(item: OutputItem): boolean {
 	);
 }
 
-export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDisplayItem[] {
+export function buildOutputDisplayItems(
+	output: OutputItem[] = [],
+	running = false
+): OutputDisplayItem[] {
 	const displayItems: OutputDisplayItem[] = [];
 	const currentDetailTokens: OutputDetailToken[] = [];
+	const currentImages: { id: string; src: string | null }[] = [];
 	const toolOutputByCallId: Record<string, OutputItem> = {};
 	const toolCallByCallId: Record<string, OutputItem> = {};
 
@@ -424,13 +452,27 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 		currentDetailTokens.length = 0;
 	};
 
+	// Pictures wait for the thinking and tool calls around them, so they follow that block whole
+	// instead of splitting it.
+	const flushPending = () => {
+		flushDetails();
+		if (currentImages.length) {
+			displayItems.push({
+				type: 'images',
+				id: `images-${currentImages[0].id}`,
+				images: [...currentImages]
+			});
+		}
+		currentImages.length = 0;
+	};
+
 	output.forEach((item, index) => {
 		if (!item) {
 			return;
 		}
 
 		for (const call of getDispatchedVisualizationPreviews(item)) {
-			flushDetails();
+			flushPending();
 			displayItems.push({ type: 'visualization', id: `visualization:${call.call_id}`, call });
 		}
 
@@ -443,7 +485,7 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 			if (call && isHiddenToolCall(call)) return;
 			const inlineFile = getInlineFileFromToolOutput(call, item);
 			if (inlineFile) {
-				flushDetails();
+				flushPending();
 				displayItems.push({
 					type: 'file',
 					id: item.id ?? `file-${index}`,
@@ -467,7 +509,7 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 			item.tool_id === 'builtin:render_visualization' &&
 			(item.call_id || item.id)
 		) {
-			flushDetails();
+			flushPending();
 			const callId = item.call_id ?? item.id!;
 			displayItems.push({
 				type: 'visualization',
@@ -487,7 +529,7 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 		}
 
 		if (item.type === 'open_webui:context_compaction') {
-			flushDetails();
+			flushPending();
 			displayItems.push({
 				type: 'context_compaction',
 				id: item.id ?? `context-compaction-${index}`,
@@ -500,7 +542,7 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 		if (item.type === 'message') {
 			const text = getMessageText(item);
 			if (text.trim()) {
-				flushDetails();
+				flushPending();
 				displayItems.push({
 					type: 'message',
 					id: item.id ?? `message-${index}`,
@@ -511,22 +553,16 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 		}
 
 		if (item.type === 'image_generation_call') {
-			if (typeof item.result === 'string' && item.result) {
-				flushDetails();
-				displayItems.push({
-					type: 'image',
-					id: item.id ?? `image-${index}`,
-					src: item.result.startsWith('data:')
-						? item.result
-						: `data:image/${item.output_format || 'png'};base64,${item.result}`
-				});
+			const src = getImageSrc(item);
+			if (src || (running && !isDoneStatus(item.status))) {
+				currentImages.push({ id: item.id ?? `image-${index}`, src });
 			}
 			return;
 		}
 
 		const fallbackText = getMessageText(item);
 		if (fallbackText.trim()) {
-			flushDetails();
+			flushPending();
 			displayItems.push({
 				type: 'message',
 				id: item.id ?? `output-${index}`,
@@ -535,7 +571,7 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 		}
 	});
 
-	flushDetails();
+	flushPending();
 
 	// Providers can reuse item ids across tool-call rounds.
 	const seenIds = new Set<string>();

@@ -75,7 +75,7 @@
 		compactPreview ? 'text-xs' : 'text-[0.90625rem]'
 	} text-base-500 hover:text-base-700 dark:hover:text-base-300 transition`;
 
-	$: displayItems = buildOutputDisplayItems(output) as OutputDisplayItem[];
+	$: displayItems = buildOutputDisplayItems(output, !done) as OutputDisplayItem[];
 </script>
 
 {#each displayItems as displayItem (displayItem.id)}
@@ -147,8 +147,21 @@
 			onResolve={(approved) =>
 				resolveToolCall(displayItem.call.call_id ?? displayItem.call.id ?? '', approved)}
 		/>
-	{:else if displayItem.type === 'image'}
-		<Image src={displayItem.src} alt={$i18n.t('Generated Image')} thumbnail />
+	{:else if displayItem.type === 'images'}
+		<div
+			class="my-1 w-full flex overflow-x-auto gap-2 flex-wrap"
+			dir={$settings?.chatDirection ?? 'auto'}
+		>
+			{#each displayItem.images as image}
+				<div>
+					{#if image.src}
+						<Image src={image.src} alt={$i18n.t('Generated Image')} thumbnail />
+					{:else}
+						<div class="shimmer py-0.5 text-[0.90625rem]">{$i18n.t('Generating image')}</div>
+					{/if}
+				</div>
+			{/each}
+		</div>
 	{:else if displayItem.type === 'detail_group'}
 		<ConsecutiveDetailsGroup
 			id={`${id}-${displayItem.id}`}

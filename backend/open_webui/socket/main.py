@@ -873,10 +873,19 @@ async def refresh_note_access(note_id=None):
             await leave_room_for_users(room, revoked)
 
 
+# Pages send one every 30 seconds, but those that reconnected a lot on an old frontend send many a second.
+HEARTBEAT_MIN_INTERVAL = 10
+LAST_HEARTBEATS: dict[str, float] = {}
+
+
 @sio.on('heartbeat')
 async def heartbeat(sid, data):
-    if not await get_bound_user_id(sid):
+    if sid not in LOCAL_AUTHENTICATED_SIDS:
         return  # The sign-in page sends these too.
+    now = time.monotonic()
+    if now - LAST_HEARTBEATS.get(sid, -HEARTBEAT_MIN_INTERVAL) < HEARTBEAT_MIN_INTERVAL:
+        return
+    LAST_HEARTBEATS[sid] = now
     user = await get_socket_session_user(sid)
     if user:
         SESSION_POOL[sid] = {
@@ -1554,6 +1563,7 @@ async def yjs_awareness_update(sid, data):
 async def disconnect(sid, reason=None):
     if task := DELAYED_DISCONNECTS.pop(sid, None):
         task.cancel()
+    LAST_HEARTBEATS.pop(sid, None)
     await encryption.disconnect(sid)
     LOCAL_AUTHENTICATED_SIDS.discard(sid)
     if sid in SESSION_POOL:

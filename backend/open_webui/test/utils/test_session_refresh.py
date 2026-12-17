@@ -1427,3 +1427,28 @@ async def test_socket_disconnects_only_sessions_that_ended(monkeypatch):
         await signed_in.emit('heartbeat', {})
         await asyncio.wait_for(closed.wait(), 5)
         assert socket_main.UNAUTHENTICATED_DISCONNECT_DELAY >= 30
+
+
+@pytest.mark.anyio
+async def test_leaked_heartbeats_are_handled_once_in_a_while(monkeypatch):
+    from open_webui.socket import main as socket_main
+
+    async with socket_server(monkeypatch, {'tab'}) as (open_page, _):
+        handled = AsyncMock()
+        monkeypatch.setattr(socket_main.Users, 'update_last_active_by_id', handled)
+        client, closed = await open_page()
+        sid = client.get_sid()
+        await until(lambda: sid in socket_main.LOCAL_AUTHENTICATED_SIDS)
+        for _ in range(200):
+            await client.emit('heartbeat', {})
+        assert await client.call('session-token', {}, timeout=5) == {'ok': False}  # All of them have arrived.
+        await until(lambda: handled.await_count)
+        assert handled.await_count == 1
+
+        socket_main.LAST_HEARTBEATS[sid] -= socket_main.HEARTBEAT_MIN_INTERVAL
+        await client.emit('heartbeat', {})
+        await until(lambda: handled.await_count == 2)
+        assert socket_main.HEARTBEAT_MIN_INTERVAL < 30 and not closed.is_set()
+
+        await client.disconnect()
+        await until(lambda: sid not in socket_main.LAST_HEARTBEATS)

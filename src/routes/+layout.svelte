@@ -60,6 +60,7 @@
 	import { getBackendConfig, getModels, getVersion } from '$lib/apis';
 	import { getSessionUser, refreshSessionToken, updateUserTimezone } from '$lib/apis/auths';
 	import { createSessionRecovery, decodeJwtClaims, expiryBuffer, sameLogin, REFRESH_LOCK_NAME, interceptSession401 } from '$lib/utils/sessionRefresh';
+	import { getServerDisconnectDelay, STABLE_CONNECTION_MS } from '$lib/utils/socketReconnect';
 	import { getAllTags } from '$lib/apis/chats';
 	import { isTemporaryChatId } from '$lib/utils/chatId';
 	import {
@@ -149,6 +150,9 @@
 	let pageWasHidden = false;
 	let lastVisibleAt = Date.now();
 	let disconnectReason = null;
+	let reconnectTimer = null;
+	let connectedAt = 0;
+	let shortConnections = 0;
 
 	const BREAKPOINT = 768;
 	const DISCONNECT_TOAST_DELAY_MS = 2000;
@@ -188,6 +192,20 @@
 		}, resumeDelay + DISCONNECT_TOAST_DELAY_MS);
 	};
 
+	const reconnectAfterServerDisconnect = (connection) => {
+		const token = localStorage.token;
+		const stable = performance.now() - connectedAt >= STABLE_CONNECTION_MS;
+		shortConnections = stable ? 0 : shortConnections + 1;
+		const expiry = decodeJwtClaims(token)?.exp;
+		const delay = getServerDisconnectDelay(shortConnections, !!expiry && serverNowSeconds() >= expiry);
+
+		clearTimeout(reconnectTimer);
+		reconnectTimer = setTimeout(() => {
+			const signedOut = token && !localStorage.token;
+			if (connection === $socket && !connection.connected && !signedOut) connection.connect();
+		}, delay);
+	};
+
 	const setupSocket = async (enableWebsocket) => {
 		const _socket = io(`${WEBUI_BASE_URL}` || undefined, {
 			reconnection: true,
@@ -207,6 +225,9 @@
 
 		_socket.on('connect', async () => {
 			console.log('connected', _socket.id);
+			const connectionId = _socket.id;
+			connectedAt = performance.now();
+			clearTimeout(reconnectTimer);
 
 			// Cancel any pending disconnect toast if we reconnected quickly
 			clearDisconnectToastTimer();
@@ -219,7 +240,8 @@
 			disconnectWarningShown = false;
 			disconnectReason = null;
 
-			const res = await getVersion(localStorage.token);
+			const res = await getVersion(localStorage.token).catch(() => null);
+			if (!_socket.connected || _socket.id !== connectionId) return;
 
 			const deploymentId = res?.deployment_id ?? null;
 			const version = res?.version ?? null;
@@ -236,6 +258,7 @@
 				}
 			}
 
+			clearInterval(heartbeatInterval);
 			heartbeatInterval = setInterval(
 				() => {
 					if (_socket.connected) {
@@ -292,7 +315,7 @@
 			}
 
 			if (reason === 'io server disconnect') {
-				_socket.connect();
+				reconnectAfterServerDisconnect(_socket);
 			}
 
 			if (details) {
@@ -1326,6 +1349,7 @@
 
 	onDestroy(() => {
 		stopTether();
+		clearTimeout(reconnectTimer);
 		bc.close();
 	});
 </script>

@@ -98,9 +98,14 @@ from open_webui.utils.ask_user import stage_ask_user_tool_calls
 from open_webui.utils.audit import log_model_usage
 from open_webui.utils.auth import get_verified_user_by_id
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
+from open_webui.utils.citation_markers import link_citation_markers
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.context_compaction import apply_summary_checkpoint, compact_messages, split_messages
-from open_webui.utils.generated_images import externalize_generated_images, restore_generated_images
+from open_webui.utils.generated_images import (
+    externalize_generated_images,
+    reference_stored_images,
+    restore_generated_images,
+)
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
@@ -6176,18 +6181,20 @@ async def streaming_chat_response_handler(response, ctx):
             def full_output():
                 for item in output:
                     set_tool_call_metadata(item, metadata.get('tools', {}))
+                # Before joining: annotation offsets count from the start of their own part.
+                current = link_citation_markers(output)
                 if is_message_continuation():
                     return [
                         *prior_output[:-1],
                         {
                             **prior_output[-1],
-                            **output[0],
+                            **current[0],
                             'id': prior_output[-1].get('id'),
-                            'content': [*prior_output[-1].get('content', []), *output[0].get('content', [])],
+                            'content': [*prior_output[-1].get('content', []), *current[0].get('content', [])],
                         },
-                        *output[1:],
+                        *current[1:],
                     ]
-                return prior_output + output if prior_output else output
+                return prior_output + current if prior_output else current
 
             def followup_output():
                 return [*([followup_head] if followup_head else []), *output[followup_start:]]
@@ -6964,6 +6971,19 @@ async def streaming_chat_response_handler(response, ctx):
                                 response_data.get('type', 'response.delta'),
                             )
                             return
+
+                        # The page gets what is stored: file references for pictures, links for citations.
+                        def as_stored(items: list) -> list:
+                            return link_citation_markers(reference_stored_images(items, output))
+
+                        if isinstance(response_data.get('item'), dict):
+                            response_data = {**response_data, 'item': as_stored([response_data['item']])[0]}
+                        provider_response = response_data.get('response')
+                        if isinstance(provider_response, dict) and isinstance(provider_response.get('output'), list):
+                            response_data = {
+                                **response_data,
+                                'response': {**provider_response, 'output': as_stored(provider_response['output'])},
+                            }
 
                         response_data = get_response_data_with_full_output_index(response_data)
                         await flush_pending_delta_data()
