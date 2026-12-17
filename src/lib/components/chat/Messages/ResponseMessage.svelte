@@ -87,7 +87,14 @@
 		content: string;
 		output?: OutputItem[];
 		contextSummary?: string;
-		files?: { type: string; url: string }[];
+		files?: {
+			type: string;
+			url: string;
+			id?: string;
+			name?: string;
+			content_type?: string;
+			size?: number;
+		}[];
 		timestamp: number;
 		role: string;
 		statusHistory?: {

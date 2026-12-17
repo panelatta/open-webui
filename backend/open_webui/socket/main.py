@@ -1563,9 +1563,9 @@ async def yjs_awareness_update(sid, data):
 async def disconnect(sid, reason=None):
     if task := DELAYED_DISCONNECTS.pop(sid, None):
         task.cancel()
+    LOCAL_AUTHENTICATED_SIDS.discard(sid)
     LAST_HEARTBEATS.pop(sid, None)
     await encryption.disconnect(sid)
-    LOCAL_AUTHENTICATED_SIDS.discard(sid)
     if sid in SESSION_POOL:
         chat_ids = (SESSION_POOL.get(sid) or {}).get('chat_ids', [])
         note_ids = (SESSION_POOL.get(sid) or {}).get('note_ids', [])

@@ -1933,7 +1933,8 @@
 
 	const mergeChatMessages = (
 		incoming: typeof history,
-		baseline: Record<string, any> | null = null
+		baseline: Record<string, any> | null = null,
+		endedReplies: string[] = []
 	) => {
 		const currentId = history.currentId;
 		const next = incoming?.messages ?? {};
@@ -1962,11 +1963,13 @@
 			Object.keys(next).some((id) => !history.messages[id]);
 		for (const [id, message] of Object.entries(next) as [string, any][]) {
 			const local = history.messages[id];
+			const ended = endedReplies.includes(id);
 			const ownActive =
+				!ended &&
 				local?.done === false &&
 				(local.user_id ?? chat?.user_id) === $user?.id &&
 				(taskIds?.length || generating);
-			if (!local || (!ownActive && (!baseline || baseline[id] === local))) {
+			if (!local || (!ownActive && (!baseline || ended || baseline[id] === local))) {
 				history.messages[id] = { ...local, ...message };
 				const taskId = local?.meta?.task_id;
 				if (
@@ -1998,6 +2001,14 @@
 		if (chatRefresh?.id === id) return chatRefresh.promise;
 		const baseline = { ...history.messages };
 		const startedTaskIds = taskIds;
+		const runningAtStart = Object.values(baseline)
+			.filter(
+				(message: any) =>
+					message.role === 'assistant' &&
+					message.done === false &&
+					(message.user_id ?? chat?.user_id) === $user?.id
+			)
+			.map((message: any) => message.id);
 		const signal = chatLoadController.signal;
 		const promise = (async () => {
 			let endedReplies: string[] = [];
@@ -2011,22 +2022,20 @@
 				}
 				chat = fresh;
 				serverContextUsage = fresh.context_usage ?? null;
-				if (taskIds?.length && taskIds === startedTaskIds && !generating) {
+				// The task list may have been fetched again meanwhile, but no task may be new.
+				const sameTasks =
+					!!taskIds?.length && taskIds.every((taskId) => startedTaskIds?.includes(taskId));
+				if (sameTasks && !generating) {
 					endedReplies = getEndedReplies(
-						Object.values(baseline).filter(
-							(message: any) => (message.user_id ?? chat?.user_id) === $user?.id
-						),
+						runningAtStart,
 						history.messages,
 						fresh.chat.history.messages,
 						fresh.task_ids
 					);
 				}
-				if (endedReplies.length) {
-					// Nothing more will arrive for these, so the server's copy replaces whatever is shown.
-					taskIds = null;
-					for (const messageId of endedReplies) baseline[messageId] = history.messages[messageId];
-				}
-				mergeChatMessages(fresh.chat.history, baseline);
+				// Nothing more will arrive for an ended reply, so the server's copy replaces whatever is shown.
+				mergeChatMessages(fresh.chat.history, baseline, endedReplies);
+				if (endedReplies.length) taskIds = null;
 			} catch (error) {
 				if ($chatId === id && joinedChatId === id && !signal.aborted) {
 					clearPresence();
@@ -2541,8 +2550,10 @@
 		joinedChatId = '';
 		syncChatRoom($socket, $chatId, $temporaryChat);
 		const id = $chatId;
+		const startedTaskIds = taskIds;
 		const tasks = await getTaskIdsByChatId(localStorage.token, id).catch(() => null);
-		if ($chatId !== id || !tasks) return;
+		// Whatever changed the tasks meanwhile knows better than this answer.
+		if ($chatId !== id || !tasks || taskIds !== startedTaskIds) return;
 		taskIds = tasks.task_ids?.length ? tasks.task_ids : null;
 		if (!taskIds && hasPendingAssistantLeaf()) {
 			// A server restart can leave unfinished messages without a completion event.

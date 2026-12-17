@@ -7163,14 +7163,6 @@ async def streaming_chat_response_handler(response, ctx):
 
                                     await emit_responses_web_search_statuses(output)
 
-                                    processed_data = {
-                                        'output': full_output(),
-                                        'content': serialize_output(full_output()),
-                                        'response_id': responses_stream_state.response_id,
-                                        'response_sequence_number': responses_stream_state.last_sequence_number,
-                                        'response_route_idx': responses_stream_state.route_idx,
-                                    }
-
                                     if (
                                         metadata.get('chat_id')
                                         and not metadata['chat_id'].startswith('channel:')
@@ -7197,7 +7189,6 @@ async def streaming_chat_response_handler(response, ctx):
                                             pass
 
                                     # print(data)
-                                    # print(processed_data)
                                     # Merge any metadata (usage, etc.)
                                     # Strip 'done' — response.completed emits
                                     # it but we may still need to execute tool
@@ -7248,7 +7239,19 @@ async def streaming_chat_response_handler(response, ctx):
                                     await emit_response_completion_event(data)
 
                                     if not response_data_is_delta:
-                                        await event_emitter({'type': 'chat:completion', 'data': processed_data})
+                                        snapshot = full_output()
+                                        await event_emitter(
+                                            {
+                                                'type': 'chat:completion',
+                                                'data': {
+                                                    'output': snapshot,
+                                                    'content': serialize_output(snapshot),
+                                                    'response_id': responses_stream_state.response_id,
+                                                    'response_sequence_number': responses_stream_state.last_sequence_number,
+                                                    'response_route_idx': responses_stream_state.route_idx,
+                                                },
+                                            }
+                                        )
 
                                     if response_metadata and response_metadata.get('usage'):
                                         await event_emitter(
