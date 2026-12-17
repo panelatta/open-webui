@@ -1293,3 +1293,137 @@ async def test_dead_account_cookie_is_anonymous_for_public_endpoints(env, monkey
     with pytest.raises(HTTPException) as error:
         await auth_utils.is_valid_token_or_anonymous(decoded)
     assert error.value.status_code == 503  # an outage is still an error
+
+
+@asynccontextmanager
+async def socket_server(monkeypatch, valid_tokens):
+    """The real Socket.IO app on a local port; yields a function that opens a page's connection."""
+    import socketio
+    import uvicorn
+    from open_webui.socket import main as socket_main
+
+    account = SimpleNamespace(id='one', name='One', role='user', model_dump=lambda exclude: {'id': 'one'})
+
+    async def verify(token, redis=None):
+        return account if token in valid_tokens else None
+
+    monkeypatch.setattr(socket_main, 'get_verified_user_by_token', verify)
+    monkeypatch.setattr(socket_main, 'has_permission', AsyncMock(return_value=False))
+    monkeypatch.setattr(socket_main, 'publish_chat_presence', AsyncMock())
+    monkeypatch.setattr(socket_main, 'Config', FakeConfig)
+    monkeypatch.setattr(socket_main.Users, 'get_user_by_id', AsyncMock(return_value=account))
+    monkeypatch.setattr(socket_main.Chats, 'has_chat_access', AsyncMock(return_value=True))
+
+    server = uvicorn.Server(uvicorn.Config(socket_main.app, host='127.0.0.1', port=0, log_level='error', lifespan='off'))
+    serving = asyncio.create_task(server.serve())
+    clients = []
+
+    async def open_page(token='tab'):
+        client, closed = socketio.AsyncClient(reconnection=False), asyncio.Event()
+
+        async def on_disconnect(*_):
+            closed.set()
+
+        client.on('disconnect', on_disconnect)
+        clients.append(client)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        await client.connect(
+            f'http://127.0.0.1:{port}',
+            socketio_path='/ws/socket.io',
+            transports=['websocket'],
+            auth={'token': token},
+        )
+        return client, closed
+
+    try:
+        await until(lambda: server.started or serving.done())
+        assert server.started
+        yield open_page, clients
+    finally:
+        for client in clients:
+            await client.disconnect()
+        server.should_exit = True
+        await asyncio.wait_for(serving, 10)
+
+
+async def until(condition, timeout=5):
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+JOIN = ('events:chat', {'chat_id': 'c', 'data': {'type': 'join'}})
+
+
+@pytest.mark.anyio
+async def test_expired_tab_does_not_reconnect_in_a_loop(monkeypatch):
+    """A page reconnects at once when the server disconnects it, and joins its chat with the same token."""
+    from open_webui.socket import main as socket_main
+
+    monkeypatch.setattr(socket_main, 'UNAUTHENTICATED_DISCONNECT_DELAY', 0.5)
+    acks = []
+    async with socket_server(monkeypatch, set()) as (open_page, clients):
+
+        async def idle_tab():
+            while True:
+                client, closed = await open_page()
+                for _ in range(20):
+                    await client.emit(*JOIN, callback=lambda *args: acks.append(args))
+                await closed.wait()
+
+        tab = asyncio.create_task(idle_tab())
+        try:
+            await until(lambda: socket_main.DELAYED_DISCONNECTS)
+            assert len(socket_main.DELAYED_DISCONNECTS) == 1  # However many events were refused.
+            await asyncio.sleep(1.2)
+        finally:
+            tab.cancel()
+            await asyncio.gather(tab, return_exceptions=True)
+        assert 2 <= len(clients) <= 4
+        assert acks == []  # An answered join would send the idle page home.
+
+        await clients[-1].disconnect()
+        await until(lambda: not socket_main.DELAYED_DISCONNECTS)
+
+
+@pytest.mark.anyio
+async def test_late_sign_in_joins_the_chat_after_one_reconnect(monkeypatch):
+    from open_webui.socket import main as socket_main
+
+    monkeypatch.setattr(socket_main, 'UNAUTHENTICATED_DISCONNECT_DELAY', 0.5)
+    valid_tokens = set()
+    async with socket_server(monkeypatch, valid_tokens) as (open_page, _):
+        client, closed = await open_page()
+        await client.emit(*JOIN)
+        await until(lambda: socket_main.DELAYED_DISCONNECTS)
+        refused_at = time.monotonic()
+        valid_tokens.add('tab')
+        assert await client.call('user-join', {'auth': {'token': 'tab'}}, timeout=2) == {'id': 'one', 'name': 'One'}
+        await asyncio.wait_for(closed.wait(), 5)
+        assert time.monotonic() - refused_at >= 0.4  # Not at once: a stale handshake token would loop.
+
+        client, closed = await open_page()
+        assert await client.call(*JOIN, timeout=2) is True
+        members = socket_main.get_room_sid_map(socket_main.sio.manager, '/', 'chat:c')
+        assert client.get_sid() in members
+        assert not socket_main.DELAYED_DISCONNECTS and not closed.is_set()
+
+
+@pytest.mark.anyio
+async def test_socket_disconnects_only_sessions_that_ended(monkeypatch):
+    from open_webui.socket import main as socket_main
+
+    valid_tokens = {'tab'}
+    async with socket_server(monkeypatch, valid_tokens) as (open_page, _):
+        # The sign-in page sends heartbeats, which must not cost it its connection.
+        page, page_closed = await open_page(None)
+        await page.emit('heartbeat', {})
+        signed_in, closed = await open_page()
+        await until(lambda: signed_in.get_sid() in socket_main.LOCAL_AUTHENTICATED_SIDS)
+        assert not socket_main.DELAYED_DISCONNECTS and not page_closed.is_set()
+
+        # Signed in, then expired: it is in the user's rooms, so it goes without the delay.
+        valid_tokens.clear()
+        await signed_in.emit('heartbeat', {})
+        await asyncio.wait_for(closed.wait(), 5)
+        assert socket_main.UNAUTHENTICATED_DISCONNECT_DELAY >= 30

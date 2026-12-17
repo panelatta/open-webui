@@ -475,11 +475,36 @@ async def periodic_socket_authentication():
                     log.exception('Could not revalidate comment subscription')
 
 
+# A browser reconnects at once when the server disconnects it, then repeats its events with the same token.
+UNAUTHENTICATED_DISCONNECT_DELAY = 60
+DELAYED_DISCONNECTS: dict[str, asyncio.Task] = {}
+
+
+def disconnect_later(sid: str):
+    """Replace a connection whose event was refused because it had not signed in, after a delay.
+
+    Doing it at once lets an idle tab with an expired session reconnect in a tight loop, refetching its
+    sidebar each time. Such a connection is in no rooms, so nothing has to be cut off meanwhile. One that
+    signs in during the delay is replaced too, so that it asks again for the room it was refused."""
+    if sid in DELAYED_DISCONNECTS:
+        return
+
+    async def disconnect_after_delay():
+        await asyncio.sleep(UNAUTHENTICATED_DISCONNECT_DELAY)
+        DELAYED_DISCONNECTS.pop(sid, None)
+        await sio.disconnect(sid)
+
+    DELAYED_DISCONNECTS[sid] = asyncio.create_task(disconnect_after_delay())
+
+
 async def get_socket_session_user(sid: str, *, wait_for_disconnect: bool = True) -> dict | None:
     """Session user from this worker's local Socket.IO store; only locally connected sids are ever looked up."""
     try:
         session = await sio.get_session(sid)
-        if session.get('user') and await get_verified_user_by_token(session.get('token', ''), REDIS):
+        if not session.get('user'):
+            disconnect_later(sid)
+            return None
+        if await get_verified_user_by_token(session.get('token', ''), REDIS):
             return session['user']
     except Exception:
         log.debug('Socket authentication expired for %s', sid)
@@ -850,6 +875,8 @@ async def refresh_note_access(note_id=None):
 
 @sio.on('heartbeat')
 async def heartbeat(sid, data):
+    if not await get_bound_user_id(sid):
+        return  # The sign-in page sends these too.
     user = await get_socket_session_user(sid)
     if user:
         SESSION_POOL[sid] = {
@@ -994,7 +1021,8 @@ async def get_folder_unread_counts(user_id: str) -> dict[str, int]:
 async def chat_events(sid, data):
     user = await get_socket_session_user(sid)
     if not user:
-        return
+        # No answer: a refused join makes the page leave the chat, but an idle one only has to sign in again.
+        return sio.not_handled
 
     event_data = data.get('data', {})
     event_type = event_data.get('type')
@@ -1524,6 +1552,8 @@ async def yjs_awareness_update(sid, data):
 
 @sio.event
 async def disconnect(sid, reason=None):
+    if task := DELAYED_DISCONNECTS.pop(sid, None):
+        task.cancel()
     await encryption.disconnect(sid)
     LOCAL_AUTHENTICATED_SIDS.discard(sid)
     if sid in SESSION_POOL:
