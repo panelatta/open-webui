@@ -4,12 +4,13 @@ import asyncio
 import logging
 import os
 from collections import Counter
+from typing import Annotated
 from typing import Optional
 from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import AUDIT_LOG_LEVEL
 from open_webui.events import EVENTS, publish_event
@@ -35,7 +36,7 @@ from open_webui.utils.memory_system.context import personal_context_config, pers
 from open_webui.utils.memory_system import dreaming
 from open_webui.utils.memory_system.settings import DREAM_KEYS, ENABLE_KEY, SYSTEM_KEYS, SCOPE_PATTERN, system_config_updates
 from open_webui.utils.response import convert_responses_stream_to_chat_completions, get_response_usage
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -254,14 +255,20 @@ class MemoryProfileExpectation(BaseModel):
     hash: str = Field(pattern='^[0-9a-f]{16}$')
 
 
+MemoryIdText = Annotated[str, Field(min_length=1, max_length=64)]
+MemoryFingerprint = Annotated[str, Field(pattern='^[0-9a-f]{16}$')]
+
+
 class MemoryExpectation(BaseModel):
     """Fork: the state a write was built on (dream.state_matches). The write happens only if the
-    account's memories are still in it, checked in the transaction that writes."""
+    account's memories are still in it, checked in the transaction that writes. ``v`` names the
+    fingerprints: 2 covers kind, path and text of a row, and is the only one accepted here."""
 
     model_config = ConfigDict(extra='forbid')
+    v: Literal[2]
     profile: MemoryProfileExpectation | None = None
-    rows: dict[str, str] | None = None
-    gone: list[str] | None = None
+    rows: dict[MemoryIdText, MemoryFingerprint] | None = Field(default=None, max_length=5000)
+    gone: list[MemoryIdText] | None = Field(default=None, max_length=5000)
 
 
 class UpdateMemoriesForm(BaseModel):
@@ -428,17 +435,23 @@ async def update_memories(
     user=Depends(get_verified_user),
 ):
     check = memory_state_check(form_data.expect.model_dump(exclude_none=True)) if form_data.expect else None
+    # Fork: the ids of added rows may be chosen by the admin's own dreaming run, which comes through
+    # this route with the admin's API key, and by nobody else here. `source` alone is anyone's to
+    # claim; a memory id is a key of the whole table, not of one account.
+    own_ids = user.role == 'admin' and form_data.source == 'dreaming'
     try:
-        return await write_memories(request, form_data, user, check=check)
+        return await write_memories(request, form_data, user, check=check, own_ids=own_ids)
     except MemoryConflict as e:
         # Fork: the write named the state it was built on and the memories have moved on. Nothing was written.
         raise HTTPException(status_code=409, detail=str(e))
 
 
-async def write_memories(request: Request, form_data: UpdateMemoriesForm, user, *, check=None, previews=True):
+async def write_memories(
+    request: Request, form_data: UpdateMemoriesForm, user, *, check=None, previews=True, own_ids=False
+):
     """The body of POST /update. Fork: ``check`` runs in the transaction of the write (see
     memory_state_check); without ``previews`` one event with counts is published instead of one per
-    memory with the start of its text."""
+    memory with the start of its text; with ``own_ids`` an add may name the id of its row."""
     await check_memories_permission(user)
 
     operations = validate_memory_operations(form_data)
@@ -453,7 +466,7 @@ async def write_memories(request: Request, form_data: UpdateMemoriesForm, user, 
                 'message_id': metadata.get('message_id'),
                 'model': model.get('id') if isinstance(model, dict) else None,
             }
-        if source == 'dreaming' and operation.get('action') == 'add' and operation.get('id'):
+        if own_ids and operation.get('action') == 'add' and operation.get('id'):
             # Fork: a dreaming run chooses the ids of the rows it adds, so that the archive it wrote
             # before this request can undo it. Any other caller's id on an add is ignored, as before.
             try:
@@ -743,6 +756,13 @@ class DreamTaskMemoriesForm(BaseModel):
     operations: list[MemoryOperationModel]
     expect: MemoryExpectation
 
+    @model_validator(mode='after')
+    def expects_something(self):
+        # A write through a task always says what it was built on; an empty expectation says nothing.
+        if not (self.expect.profile or self.expect.rows or self.expect.gone):
+            raise ValueError('expect must name a state')
+        return self
+
 
 def dream_task_refusal(reason: str, code: int = status.HTTP_403_FORBIDDEN) -> HTTPException:
     return HTTPException(code, detail=f'dream_task_{reason}', headers={dreaming.TASK_HEADER: reason})
@@ -750,6 +770,9 @@ def dream_task_refusal(reason: str, code: int = status.HTTP_403_FORBIDDEN) -> HT
 
 async def dream_task(request: Request, action: str):
     """The task behind the request's token and its account, checked again on every call."""
+    # What this request carries is an account's conversations or profile: provider errors are
+    # logged and published without their text, and event functions do not get the request (events.py).
+    request.state.content_private = True
     service = request.app.state.dreaming
     # The child calls 127.0.0.1; nothing that arrives from elsewhere is a dreaming run.
     local = request.client is not None and request.client.host in ('127.0.0.1', '::1')
@@ -775,6 +798,16 @@ async def dream_task_stream(request: Request, user, model_id: str, response: Str
                         usage = get_response_usage(JSONCodec.loads(text.removeprefix('data:').strip())) or usage
                     except Exception:
                         pass
+            if (b'"error"' if isinstance(line, bytes) else '"error"') in line:
+                # A provider's error inside the stream may quote the request. The child, whose log is
+                # a file, is told that there was one and nothing else.
+                text = line.decode('utf-8', 'replace') if isinstance(line, bytes) else line
+                try:
+                    failed = text.startswith('data:') and JSONCodec.loads(text.removeprefix('data:').strip()).get('error')
+                except Exception:
+                    failed = False
+                if failed:
+                    line = 'data: {"error": {"type": "upstream_error"}}\n\n'
             yield line
     finally:
         log_model_usage(request, user, model_id, usage, task='dreaming')
@@ -832,7 +865,7 @@ async def dream_task_completion(request: Request, form: DreamTaskCompletionForm)
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=type(exc).__name__) from exc
     if isinstance(response, StreamingResponse):
         return StreamingResponse(
             dream_task_stream(request, user, form.model, response),
@@ -842,7 +875,13 @@ async def dream_task_completion(request: Request, form: DreamTaskCompletionForm)
         )
     if isinstance(response, dict):
         log_model_usage(request, user, form.model, get_response_usage(response), task='dreaming')
-    return response
+        return response
+    # Anything else is the provider's answer to a call that failed. Its text may quote the request,
+    # and the child writes what it is told into its log: it gets the status and that it failed.
+    code = getattr(response, 'status_code', 0)
+    code = code if isinstance(code, int) and code >= 400 else status.HTTP_502_BAD_GATEWAY
+    retry = {key: value for key, value in (getattr(response, 'headers', None) or {}).items() if key.lower() == 'retry-after'}
+    return JSONResponse(status_code=code, content={'detail': 'upstream_error', 'status': code}, headers=retry)
 
 
 @router.post('/system/dream/task/memories/update', response_model=list[dict])
@@ -857,7 +896,12 @@ async def dream_task_update_memories(request: Request, form: DreamTaskMemoriesFo
     check = memory_state_check(form.expect.model_dump(exclude_none=True), account=user.id)
     try:
         return await write_memories(
-            request, UpdateMemoriesForm(operations=form.operations, source='dreaming'), user, check=check, previews=False
+            request,
+            UpdateMemoriesForm(operations=form.operations, source='dreaming'),
+            user,
+            check=check,
+            previews=False,
+            own_ids=True,
         )
     except DreamAccountChanged:
         request.app.state.dreaming.revoke(task)
@@ -871,9 +915,14 @@ async def dream_task_rollback(request: Request):
     """Undo the apply whose archive this task was made for, on the task's account.
 
     The server reads the archive itself; the request carries nothing. One transaction looks at
-    the account again, makes sure the memories are still in the state that apply left, and puts
-    the archived rows back. A rollback of memories that have changed since is refused. The
-    vector index is rebuilt by the reset route afterwards; the archive notes that it is due.
+    the account again, makes sure the memories are still in the state that apply left (kind, path
+    and text of every row it wrote, and for a profile the whole set of the scope), and puts the
+    archived rows back. A rollback of memories that have changed since is refused. The vector
+    index is rebuilt by the reset route afterwards.
+
+    The archive follows the steps: ``restoring`` is noted before the transaction, ``restored``
+    after it. If the server stops in between, the next call finds the intent and the rows already
+    in the state the rollback leaves, writes nothing and goes on from there.
     """
     task, user = await dream_task(request, 'rollback')
     service = request.app.state.dreaming
@@ -881,30 +930,46 @@ async def dream_task_rollback(request: Request):
         record = await asyncio.to_thread(service.archive_record, task.user_id, task.archive)
     except (FileNotFoundError, ValueError, TypeError):
         raise dream_task_refusal('refused')
-    if not record.get('after') or record.get('rollback'):
-        # No record of the state the apply left (an archive from before that), or already restored.
+    earlier = record.get('rollback')
+    if (record.get('after') or {}).get('v') != 2 or earlier == 'done':
+        # No record of the state the apply left that covers more than the text (an older archive),
+        # or rolled back already.
         raise dream_task_refusal('stale', status.HTTP_409_CONFLICT)
     rows = record.get('rows') or []
     created = [value for value in record.get('created_ids') or [] if value]
+    counts = {'restored': len(rows), 'removed': len(created)}
+    if earlier == 'restored':
+        return counts
+    await asyncio.to_thread(service.mark_archive, task.archive, rollback='restoring')
+
+    async def check(db, current):
+        if not dreaming.account_active(await db.get(User, user.id), rollback=True):
+            raise DreamAccountChanged('The account can no longer be worked on')
+        step = dreaming.dream.rollback_step([row.model_dump() for row in current], record, resumed=earlier == 'restoring')
+        if step == 'stale':
+            raise MemoryConflict('The memories have changed')
+        return step == 'restore'
+
     try:
-        await Memories.restore_memories(
-            user.id, rows, created, check=memory_state_check(record['after'], account=user.id, rollback=True)
-        )
-    except DreamAccountChanged:
-        service.revoke(task)
-        raise dream_task_refusal('refused')
-    except MemoryConflict:
+        written = await Memories.restore_memories(user.id, rows, created, check=check)
+    except MemoryConflict as refused:
+        # Nothing was written: the intent noted above is taken back.
+        await asyncio.to_thread(service.mark_archive, task.archive, rollback=earlier)
+        if isinstance(refused, DreamAccountChanged):
+            service.revoke(task)
+            raise dream_task_refusal('refused')
         raise dream_task_refusal('stale', status.HTTP_409_CONFLICT)
     await asyncio.to_thread(service.mark_archive, task.archive, rollback='restored')
-    await publish_event(
-        request,
-        EVENTS.MEMORY_UPDATED,
-        actor=user,
-        subject_id=user.id,
-        subject_type='user',
-        data={'source': 'dreaming', 'operation': 'rollback', 'restored': len(rows), 'deleted': len(created)},
-    )
-    return {'restored': len(rows), 'removed': len(created)}
+    if written:
+        await publish_event(
+            request,
+            EVENTS.MEMORY_UPDATED,
+            actor=user,
+            subject_id=user.id,
+            subject_type='user',
+            data={'source': 'dreaming', 'operation': 'rollback', 'restored': len(rows), 'deleted': len(created)},
+        )
+    return counts
 
 
 @router.post('/system/dream/task/memories/reset', response_model=bool)

@@ -145,24 +145,83 @@ def section_title(path):
     return _ORDER_RE.sub('', split_memory_path(path)[2])
 
 
+def clean_path(path):
+    """A memory path as the server stores it (kept in step with clean_memory_path in utils/memory.py)."""
+    return re.sub(r'/+', '/', (path or '').strip().strip('/')) or None
+
+
+def row_hash(row) -> str:
+    """Fork: fingerprint of one memory row: its kind, its path and its text.
+
+    The path is part of it because it says which scope and which profile section a memory
+    belongs to; an edit of the path alone is an edit.
+    """
+    kind = 'user' if row.get('type') == 'user' else 'context'
+    return content_hash(json.dumps([kind, row.get('path') or None, row.get('content') or ''], ensure_ascii=False))
+
+
+def rows_fingerprint(rows) -> str:
+    """Fork: fingerprint of a set of memory rows: which rows, each with its kind, path and text."""
+    return content_hash(json.dumps(sorted((row['id'], row_hash(row)) for row in rows)))
+
+
 def state_matches(rows, expect) -> bool:
     """Fork: whether an account's memory rows are in the state ``expect`` describes.
 
-    ``profile``: the profile rows of a scope, as their rows_hash. ``rows``: ids that must exist
-    with this content hash. ``gone``: ids that must not exist. The server runs this inside the
-    transaction of a write; this file runs it to tell whether a write reached the database.
+    ``profile``: the complete set of profile rows of a scope, as one fingerprint. ``rows``: ids
+    that must exist, each with its fingerprint. ``gone``: ids that must not exist. The server runs
+    this inside the transaction of a write; this file runs it to tell whether a write reached the
+    database.
+
+    ``v: 2`` fingerprints cover kind, path and text (row_hash, rows_fingerprint). Without it the
+    state is one written by the first version of this, which looked at the text only (content_hash,
+    rows_hash); it is still compared that way, and nothing treats such a match as full protection.
     """
     expect = expect or {}
+    strong = expect.get('v') == 2
+    one = row_hash if strong else (lambda row: content_hash(row['content']))
+    whole = rows_fingerprint if strong else rows_hash
     by_id = {row['id']: row for row in rows}
     profile = expect.get('profile')
     if profile:
         mine = [row for row in rows if split_memory_path(row['path'])[:2] == (profile.get('scope'), True)]
-        if rows_hash(mine) != profile.get('hash'):
+        if whole(mine) != profile.get('hash'):
             return False
     for memory_id, digest in (expect.get('rows') or {}).items():
-        if memory_id not in by_id or content_hash(by_id[memory_id]['content']) != digest:
+        if memory_id not in by_id or one(by_id[memory_id]) != digest:
             return False
     return not any(memory_id in by_id for memory_id in expect.get('gone') or [])
+
+
+def before_state(record: dict) -> dict:
+    """Fork: the state an archive's apply started from, which is the state a rollback of it leaves:
+    every archived row as it was, none of the rows the apply added, and for a profile nothing else
+    in that scope's profile."""
+    rows = record.get('rows') or []
+    state = {
+        'v': 2,
+        'rows': {row['id']: row_hash(row) for row in rows},
+        'gone': [value for value in record.get('created_ids') or [] if value],
+    }
+    if record.get('kind') == 'profile':
+        state['profile'] = {'scope': record.get('scope'), 'hash': rows_fingerprint(rows)}
+    return state
+
+
+def rollback_step(rows, record: dict, *, resumed: bool = False, force: bool = False) -> str:
+    """Fork: what a rollback of this archive has to do, given the account's rows as they are now.
+
+    'restore': the memories are what the apply left; put the archived rows back. 'restored': an
+    earlier attempt, which had noted its intent (``resumed``), already did that and ended before
+    noting it; only the index is left. 'stale': neither, the memories have changed; nothing may be
+    written. An archive without a recorded state, or ``force``, is restored as it always was.
+    """
+    after = record.get('after')
+    if force or not after or state_matches(rows, after):
+        return 'restore'
+    if resumed and after.get('v') == 2 and state_matches(rows, before_state(record)):
+        return 'restored'
+    return 'stale'
 
 
 # ---------------------------------------------------------------------------
@@ -449,7 +508,9 @@ class Api:
             return self.request('POST', path, payload)
         except RuntimeError as error:
             if getattr(error, 'code', None) == 409:
-                raise StaleMemories('the memories have changed since this was prepared; nothing was written') from None
+                stale = StaleMemories('the memories have changed since this was prepared; nothing was written')
+                stale.code = 409
+                raise stale from None
             raise
 
     def restore(self, source, data: dict, force: bool = False) -> None:
@@ -458,21 +519,31 @@ class Api:
         The memories API cannot restore ids or dates, so this path writes the database directly, in
         one transaction. Fork: an archive that records the state its apply left (``after``) is only
         restored while the memories are still in that state; older archives are restored as before.
+        The archive notes the intent (``rollback: restoring``) before the transaction, so that an
+        attempt that committed and ended before noting it is recognised by the next one, which
+        then finds the rows already restored and goes on to the index (rollback_step).
         """
         rows = data.get('rows') or []
         created = [value for value in data.get('created_ids') or [] if value]
+        earlier = data.get('rollback')
+        if data.get('path'):
+            mark_archive(data, rollback='restoring')
         db = sqlite3.connect(source.path, timeout=60, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
             db.execute('BEGIN IMMEDIATE')
             try:
-                if data.get('after') and not force:
-                    current = db.execute('select id, path, content from memory where user_id = ?', (source.user_id,))
-                    if not state_matches([dict(row) for row in current], data['after']):
-                        raise StaleMemories(
-                            'The memories have changed since this apply (or it was already rolled back); '
-                            'nothing was changed.'
-                        )
+                current = db.execute('select id, type, path, content from memory where user_id = ?', (source.user_id,))
+                step = rollback_step([dict(row) for row in current], data, resumed=earlier == 'restoring', force=force)
+                if step == 'stale':
+                    if data.get('path'):
+                        mark_archive(data, rollback=earlier)
+                    raise StaleMemories(
+                        'The memories have changed since this apply (or it was already rolled back); '
+                        'nothing was changed.'
+                    )
+                if step == 'restored':
+                    rows, created = [], []
                 ids = [row['id'] for row in rows] + created
                 marks = ','.join('?' for _ in ids) or "''"
                 foreign = db.execute(
@@ -620,7 +691,8 @@ class TaskApi(Api):
 
     def restore(self, source, data: dict, force: bool = False) -> None:
         # The server restores the archive this task was made for, in one transaction in which it
-        # also looks at the account and at the state of its memories. Nothing is sent but the call.
+        # also looks at the account and at the state of its memories. It notes intent and outcome
+        # on the archive itself. Nothing is sent but the call.
         self.write(f'{TASK_PATH}/memories/rollback')
 
 
@@ -672,11 +744,13 @@ class State:
         )
         self.db.commit()
 
-    def set_folded(self, chat_ids: list[str], folded: bool = True) -> None:
+    def set_folded(self, chat_ids: list[str], folded: bool = True, until: int | None = None) -> None:
+        """Fork: ``until`` leaves out digests made after that time: a conversation digested again
+        since an apply is not covered by that apply."""
         value = int(time.time()) if folded else None
         self.db.executemany(
-            'update digest set folded_at = ? where chat_id = ? and user_id = ?',
-            [(value, chat_id, self.user_id) for chat_id in chat_ids],
+            'update digest set folded_at = ? where chat_id = ? and user_id = ? and (? is null or digested_at <= ?)',
+            [(value, chat_id, self.user_id, until, until) for chat_id in chat_ids],
         )
         self.db.commit()
 
@@ -1051,6 +1125,8 @@ def run_profile(source, api, state, args, summary: dict) -> None:
         # The profile this proposal was built on. Applying it to a different one would discard
         # whatever changed in between.
         'base': rows_hash(base_rows),
+        # Fork: the same with kind and path of every row. `base` stays for readers of the old field.
+        'base2': rows_fingerprint(base_rows),
         'facts': len(facts),
         'chat_ids': chat_ids,
         'sections': sections,
@@ -1071,6 +1147,8 @@ def run_profile(source, api, state, args, summary: dict) -> None:
 
 
 def profile_stale(existing, proposal):
+    if proposal.get('base2'):
+        return rows_fingerprint(existing) != proposal['base2']
     return rows_hash(existing) != proposal.get('base')
 
 
@@ -1097,8 +1175,14 @@ def apply_profile(source, api, state, proposal, args) -> None:
         }
         for index, section in enumerate(proposal['sections'], 1)
     ]
+    written = [
+        {'id': operation['id'], 'type': 'context', 'path': clean_path(operation['path']), 'content': operation['content'].strip()}
+        for operation in added
+    ]
     after = {
-        'rows': {operation['id']: content_hash(operation['content'].strip()) for operation in added},
+        'v': 2,
+        'profile': {'scope': scope, 'hash': rows_fingerprint(written)},
+        'rows': {row['id']: row_hash(row) for row in written},
         'gone': [row['id'] for row in existing],
     }
     record = archive(
@@ -1113,7 +1197,8 @@ def apply_profile(source, api, state, proposal, args) -> None:
     )
     operations = [{'action': 'remove', 'id': row['id']} for row in existing] + added
     try:
-        commit_write(source, api, state, record, operations, {'profile': {'scope': scope, 'hash': rows_hash(existing)}})
+        expect = {'v': 2, 'profile': {'scope': scope, 'hash': rows_fingerprint(existing)}}
+        commit_write(source, api, state, record, operations, expect)
     except IndexPending:
         state.set_folded(proposal.get('chat_ids') or [])
         raise
@@ -1210,7 +1295,12 @@ def command_consolidate(source, api, state, args) -> None:
         # Each group records what its sources said, so that a group whose sources were edited or
         # deleted after the review is skipped instead of applied to something else.
         'groups': [
-            {**group, 'sources': {value: content_hash(by_id[value]['content']) for value in group['ids']}}
+            {
+                **group,
+                'sources': {value: content_hash(by_id[value]['content']) for value in group['ids']},
+                # Fork: kind and path too. `sources` stays for readers of the old field.
+                'fingerprints': {value: row_hash(by_id[value]) for value in group['ids']},
+            }
             for group in groups
         ],
     }
@@ -1241,6 +1331,7 @@ def consolidation_groups(by_id, proposal):
             bool(group.get('ids'))
             and set(sources) == set(group['ids'])
             and all(value in by_id and content_hash(by_id[value]['content']) == sources[value] for value in group['ids'])
+            and all(row_hash(by_id[value]) == digest for value, digest in (group.get('fingerprints') or {}).items())
         )
         if unchanged and str(group.get('content') or '').strip():
             groups.append(group)
@@ -1262,7 +1353,7 @@ def apply_consolidation(source, api, state, proposal, args) -> None:
 
     affected = [by_id[value] for group in groups for value in group['ids']]
     operations = []
-    after = {'rows': {}, 'gone': []}
+    after = {'v': 2, 'rows': {}, 'gone': []}
     for group in groups:
         # The oldest source keeps its id and creation time and carries the merged text.
         sources = sorted((by_id[value] for value in group['ids']), key=lambda row: (row['created_at'] or 0, row['id']))
@@ -1271,10 +1362,11 @@ def apply_consolidation(source, api, state, proposal, args) -> None:
             {'action': 'replace', 'id': keep['id'], 'type': keep['type'], 'path': keep['path'], 'content': group['content']}
         )
         operations.extend({'action': 'remove', 'id': row['id']} for row in sources[1:])
-        after['rows'][keep['id']] = content_hash(str(group['content']).strip())
+        merged = {'type': keep['type'], 'path': clean_path(keep['path']), 'content': str(group['content']).strip()}
+        after['rows'][keep['id']] = row_hash(merged)
         after['gone'].extend(row['id'] for row in sources[1:])
     record = archive(state, 'consolidate', scope, source.user_id, affected, after=after)
-    commit_write(source, api, state, record, operations, {'rows': {row['id']: content_hash(row['content']) for row in affected}})
+    commit_write(source, api, state, record, operations, {'v': 2, 'rows': {row['id']: row_hash(row) for row in affected}})
     removed = sum(1 for operation in operations if operation['action'] == 'remove')
     log(f'consolidation applied: {len(groups)} memories rewritten, {removed} removed, {stale} stale groups skipped')
 
@@ -1292,8 +1384,11 @@ def archive(state: State, kind: str, scope: str, user_id: str, rows: list[dict],
     back, ``created_ids`` to remove, and ``after``, the state the apply leaves (see state_matches),
     by which a later rollback knows whether the memories are still what this apply made them.
     ``status`` follows the write: pending (sent, outcome not recorded), committed (rows written,
-    vector index not known to be), done. Archives from before this have none of the three and are
-    treated as done.
+    vector index not known to be), done, or uncertain (the call failed without an answer and the
+    rows are not there: kept, because that does not prove the write never happened). Archives from
+    before this have none of this and are treated as done; an ``after`` without ``v: 2`` is from
+    the first version, which compared text only, and does not count as a recorded state when
+    another account's memories are at stake.
     """
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     record = {
@@ -1323,23 +1418,31 @@ def mark_archive(record: dict, **changes) -> dict:
     return record
 
 
+# Answers with which the server refuses a write before anything is committed: a body it does not
+# accept, a task or account it no longer serves, an id that is unknown or taken, a state that moved on.
+REFUSED = (400, 401, 403, 404, 409, 422)
+
+
 def commit_write(source, api, state, record: dict, operations: list[dict], expect: dict) -> None:
     """Fork: send one apply and bring its archive in step with what the database then holds.
 
     The server checks ``expect`` and writes in one transaction, then updates the vector index.
-    If the call fails, the database itself says whether the transaction was committed: the rows
-    this apply adds have ids chosen here. Not committed: nothing happened, the archive is dropped.
-    Committed but not indexed: the index is rebuilt, which can be repeated at will; if that fails
-    too, the archive stays ``committed`` and the next run of this account rebuilds it (recover).
-    Neither state recognisable: the archive stays ``pending`` and nothing more is done.
+    The archive is dropped in one case only: the server answered and refused, which it does
+    before or inside the transaction, so nothing was written. Any other failure leaves the outcome
+    open, and the database is asked. The rows this apply adds are there (their ids were chosen
+    here): committed, not indexed. The index is rebuilt, which can be repeated at will; if that
+    fails too, the archive stays ``committed`` and the account's next run rebuilds it (recover).
+    The rows are not there: that proves little. The write may still land, or it landed and
+    something changed since. The archive is kept as ``uncertain``; it holds the rows as they were.
     """
     try:
         api.update_memories(operations, expect)
     except Exception as error:
-        current = source.memories()
-        if not state_matches(current, record['after']):
-            if isinstance(error, StaleMemories) or state_matches(current, expect):
-                os.remove(record['path'])
+        if getattr(error, 'code', None) in REFUSED:
+            os.remove(record['path'])
+            raise
+        if not state_matches(source.memories(), record['after']):
+            mark_archive(record, status='uncertain')
             raise
         mark_archive(record, status='committed')
         log(f'the memories are written, the vector index is not ({error}); rebuilding it')
@@ -1358,6 +1461,9 @@ def recover(source, api, state) -> None:
     A run can end between the database commit and the vector index: the embedding provider was
     down, the run was stopped, the process died. Its archive says so, and rebuilding the index
     from the rows is idempotent, so it is simply done again here.
+
+    Nothing is deleted here. An archive whose write cannot be shown to have happened is marked
+    ``uncertain`` and kept: its rows may be the only copy of what an apply replaced.
     """
     folder = os.path.join(state.directory, 'archive')
     waiting = []
@@ -1373,14 +1479,21 @@ def recover(source, api, state) -> None:
         if not isinstance(record, dict) or record.get('user_id') != source.user_id:
             continue
         record['path'] = path
-        if record.get('rollback') == 'restored' or (record.get('status') == 'committed' and not record.get('rollback')):
+        rollback, status, after = record.get('rollback'), record.get('status'), record.get('after') or {}
+        if rollback == 'restored' or (status == 'committed' and not rollback):
             waiting.append(record)
-        elif record.get('status') == 'pending' and record.get('after') and not record.get('rollback'):
-            if state_matches(source.memories(), record['after']):
+        elif rollback == 'restoring':
+            # A rollback noted its intent and nothing after. If the rows are in the state it was
+            # going to leave, its transaction was committed; if not, it is for whoever asked to ask again.
+            if after.get('v') == 2 and state_matches(source.memories(), before_state(record)):
+                waiting.append(mark_archive(record, rollback='restored'))
+        elif status in ('pending', 'uncertain') and after and not rollback:
+            if state_matches(source.memories(), after):
                 waiting.append(mark_archive(record, status='committed'))
-            elif time.time() - (record.get('archived_at') or 0) > 600:
-                # Sent long ago and not in the database: that apply never happened.
-                os.remove(path)
+            elif status == 'pending':
+                # The run ended without recording an outcome, and the rows are not (or no longer)
+                # as that write would have left them. Whether it was committed cannot be told.
+                mark_archive(record, status='uncertain')
     if not waiting:
         return
     log(f'{len(waiting)} earlier writes wait for the vector index; rebuilding it')
@@ -1390,6 +1503,10 @@ def recover(source, api, state) -> None:
             state.set_folded(record.get('chat_ids') or [], folded=False)
             mark_archive(record, rollback='done')
         else:
+            if record.get('kind') == 'profile':
+                # The facts of these conversations are in the profile now; without this the next
+                # run would fold them a second time.
+                state.set_folded(record.get('chat_ids') or [], until=record.get('archived_at'))
             mark_archive(record, status='done')
 
 
@@ -1449,7 +1566,7 @@ def run_rollback(source, api, state, args, summary: dict) -> None:
     if data.get('rollback') == 'restored':
         log('the rows of this archive are already restored; rebuilding the vector index')
     else:
-        api.restore(source, data, force=args.force)
+        api.restore(source, record, force=args.force)
         mark_archive(record, rollback='restored')
         # The facts that went into a rolled-back profile are due again.
         state.set_folded(data.get('chat_ids') or [], folded=False)
