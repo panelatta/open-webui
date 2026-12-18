@@ -1199,9 +1199,29 @@ class SocketSessionEventSink:
         await disconnect_user_sessions(str(subject['id']))
 
 
+def content_private(request: Any) -> bool:
+    """Fork: set by routes whose request carries text that must not reach a log, an event or an
+    event function: the routes of a dreaming task, which carry an account's conversations."""
+    return getattr(getattr(request, 'state', None), 'content_private', False) is True
+
+
+def upstream_text(request: Any, text: Any) -> Any:
+    """Fork: a provider's error text, or a stand-in when the request is content-private. A provider
+    may quote what it was sent in what it answers."""
+    return '(withheld)' if content_private(request) else text
+
+
+def _detached_request(request: Any) -> Request:
+    """Fork: what an event function gets in place of a content-private request: the app, and
+    nothing of the original. No body, no headers (the task token is one), no state."""
+    return Request({'type': 'http', 'method': 'POST', 'path': '/', 'query_string': b'', 'headers': [], 'app': request.app, 'state': {}})
+
+
 async def dispatch_event_functions(request: Request, event: Event, extra_function_ids: list[str] | None = None) -> None:
     if not ENABLE_FUNCTIONS:
         return
+    if content_private(request):
+        request = _detached_request(request)
 
     from open_webui.models.functions import Functions
     from open_webui.utils.plugin import get_function_module_from_cache
@@ -1335,6 +1355,11 @@ async def publish_model_provider_request_failed(
         if status >= 500
         else 'upstream_error'
     )
+
+    if content_private(request):
+        # Fork: the class of the failure and its status, nothing the provider wrote.
+        error = error_code = None
+        error_text = ''
 
     # Server-log only; the upstream error body is otherwise invisible to admins
     # (event sinks require an event function or webhook to be configured).

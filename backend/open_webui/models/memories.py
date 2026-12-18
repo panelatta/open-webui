@@ -58,11 +58,11 @@ class MemoriesTable:
 
         The first statement is a write that changes nothing. From then until commit or rollback
         no other connection can commit, so what ``check(db, rows)`` sees is exactly what the
-        caller's writes change. ``check`` raises MemoryConflict to refuse.
+        caller's writes change. ``check`` raises MemoryConflict to refuse; what it returns is handed back.
         """
         await db.execute(update(Memory).where(Memory.id == '', Memory.user_id == user_id).values(user_id=user_id))
         rows = (await db.execute(select(Memory).filter_by(user_id=user_id).with_for_update())).scalars().all()
-        await check(db, [MemoryModel.model_validate(row) for row in rows])
+        return await check(db, [MemoryModel.model_validate(row) for row in rows])
 
     async def insert_new_memory(
         self,
@@ -295,12 +295,13 @@ class MemoriesTable:
 
         return results
 
-    async def restore_memories(self, user_id: str, rows: list[dict], remove: list[str], *, check=None) -> None:
+    async def restore_memories(self, user_id: str, rows: list[dict], remove: list[str], *, check=None) -> bool:
         """Fork: undo one dreaming apply in one transaction: put archived rows back exactly as they
-        were (id, dates, meta) and delete the rows the apply added. ``check`` as in locked_rows."""
+        were (id, dates, meta) and delete the rows the apply added. ``check`` as in locked_rows;
+        if it returns False there is nothing to write (an earlier attempt did it) and nothing is."""
         async with get_async_db_context() as db:
-            if check is not None:
-                await self.locked_rows(db, user_id, check)
+            if check is not None and await self.locked_rows(db, user_id, check) is False:
+                return False
             ids = [row['id'] for row in rows] + list(remove)
             foreign = await db.execute(select(Memory.id).where(Memory.id.in_(ids), Memory.user_id != user_id))
             if foreign.first():
@@ -324,6 +325,7 @@ class MemoriesTable:
                     for key, value in values.items():
                         setattr(memory, key, value)
             await db.commit()
+            return True
 
 
 Memories = MemoriesTable()  # user memory registry

@@ -105,12 +105,12 @@ def direct_model(model):
     """Fork: a model of the shared list that is one provider connection and nothing more.
 
     A run on another account may call only these. A router picks another model, a pipe or an
-    agent runs code, a preset brings its own tools and parameters, and a connection an account
-    added itself is not the instance's: none of them is a call whose content stays where the
-    admin put it.
+    agent runs code, a pipeline is somebody's server that is also sent who the user is, a preset
+    brings its own tools and parameters, and a connection an account added itself is not the
+    instance's: none of them is a call whose content stays where the admin put it.
     """
     return (isinstance(model, dict) and model.get('owned_by') == 'openai' and model.get('urlIdx') is not None
-            and not any(model.get(key) for key in ('pipe', 'preset', 'router', 'arena', 'agent', 'owner_id'))
+            and not any(model.get(key) for key in ('pipe', 'pipeline', 'preset', 'router', 'arena', 'agent', 'owner_id'))
             and not (model.get('info') or {}).get('base_model_id'))
 
 
@@ -313,8 +313,10 @@ class Dreaming:
                     result = {key: data[key] for key in ('kind', 'scope', 'archived_at')}
                     result.update(name=path.name, rows=len(data['rows']))
                     # Fork: how far the apply and a rollback of it got, and whether the archive
-                    # records the state its apply left (archives from before that do not).
-                    result.update(status=data.get('status'), rollback=data.get('rollback'), checked=bool(data.get('after')))
+                    # records the state its apply left with kind, path and text of every row (older
+                    # archives record nothing, or the text only).
+                    result.update(status=data.get('status'), rollback=data.get('rollback'),
+                                  checked=(data.get('after') or {}).get('v') == 2)
                 if name:
                     return result
                 results.append(result)

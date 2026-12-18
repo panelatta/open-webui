@@ -40,7 +40,7 @@ from open_webui.env import (
     RESPONSES_API_BACKGROUND_RESUME_MODEL_ALLOWLIST,
     REDIS_KEY_PREFIX,
 )
-from open_webui.events import EVENTS, publish_event, publish_model_provider_request_failed
+from open_webui.events import EVENTS, publish_event, publish_model_provider_request_failed, upstream_text
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
@@ -2394,7 +2394,8 @@ async def generate_chat_completion(
                     log.error(
                         "Provider returned HTTP %d with SSE content-type: %s",
                         r.status,
-                        error_body[:1000],
+                        # Fork: not for a request whose text must stay out of logs (a dreaming task).
+                        upstream_text(request, error_body[:1000]),
                     )
                     try:
                         error_json = json.loads(error_body)
