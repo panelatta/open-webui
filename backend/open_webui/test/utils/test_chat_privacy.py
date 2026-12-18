@@ -148,6 +148,9 @@ def test_a_reply_whose_text_is_not_in_a_kept_item_still_shows_its_text():
     # A text item of a type the page reads although it is not the usual one is kept as it is.
     odd = reply([reasoning, {'type': 'message', 'id': 'm', 'role': 'assistant', 'content': [{'type': 'refusal_text', 'text': 'Declined.'}]}])
     assert odd['output'][1]['content'] == [{'type': 'refusal_text', 'text': 'Declined.'}] and len(odd['output']) == 2
+    # A text item that is there but blank does not count as text.
+    blank = reply([reasoning, {'type': 'message', 'id': 'm', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '  '}]}])
+    assert blank['output'][-1]['content'][0]['text'] == 'The plain answer.'
     # Nothing structured is kept at all: the page shows the plain text itself, nothing is added.
     assert 'output' not in reply([tool])
     # No text anywhere: nothing is made up.

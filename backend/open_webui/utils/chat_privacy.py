@@ -213,7 +213,10 @@ def shareable_message(message) -> dict | None:
         # The page renders a reply from its structured output whenever there is any, and then shows no plain
         # text. If what is kept has no text item (the reply's text sat in an item that stays private, or only
         # in the plain text), the cleaned plain text stands in, without the reasoning block it may repeat.
-        if not any(item.get('type') == 'message' for item in output) and isinstance(result['content'], str):
+        shows_text = any(
+            item.get('type') == 'message' and any(part['text'].strip() for part in item['content']) for item in output
+        )
+        if not shows_text and isinstance(result['content'], str):
             text = _REASONING_DETAILS_RE.sub('', result['content']).strip()
             if text:
                 output.append({
