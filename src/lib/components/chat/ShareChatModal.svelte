@@ -111,8 +111,9 @@
 	};
 
 	const saveAccessGrants = async () => {
-		// Nothing is shared from this conversation while a copy is being prepared.
-		if (needsCopy) return;
+		// Nothing is shared from this conversation while a copy is being prepared. Read from the values
+		// themselves: this runs in the change event of the mode, before reactive statements have caught up.
+		if (shareMode === 'continue' && chat?.meta?.collaborative !== true) return;
 		try {
 			if (!chat.share_id) {
 				await shareLocalChat();
