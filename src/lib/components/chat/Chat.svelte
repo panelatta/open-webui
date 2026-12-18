@@ -6537,7 +6537,10 @@
 				? Object.keys(history?.messages ?? {}).length === 0
 					? 'draft'
 					: null
-				: chat?.id === $chatId && (!chat?.user_id || chat.user_id === $user?.id)
+				: chat?.id === $chatId &&
+					  (!chat?.user_id || chat.user_id === $user?.id) &&
+					  // A copy others reply in is out of memory for good; there is nothing to switch.
+					  chat?.meta?.collaborative !== true
 					? 'saved'
 					: null
 	) as 'draft' | 'saved' | null;

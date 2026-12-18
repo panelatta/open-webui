@@ -690,6 +690,14 @@ async def get_builtin_tools(
 
     # Helper to check user-level feature permission (admins always pass)
     user = extra_params.get('__user__', {})
+
+    # Fork: in a conversation that is not the caller's own, or that several accounts write in, only the
+    # tool groups that read nobody's private stores are offered: no memory, past conversations, notes,
+    # knowledge, files, calendar, automations, skills, subagents.
+    from open_webui.utils.memory_system.collaboration import private_context_allowed, shared_chat_tool_gate
+
+    if not await private_context_allowed((extra_params.get('__metadata__') or {}).get('chat_id'), user.get('id')):
+        is_builtin_tool_enabled = shared_chat_tool_gate(is_builtin_tool_enabled)
     config = await Config.get_many(
         'memories.enable',
         'web.search.enable',

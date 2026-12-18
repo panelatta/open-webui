@@ -320,6 +320,22 @@ async def test_turning_it_off_is_refused(env, case):
         assert (await mfa.get_auth(uid)).mfa.secret
 
 
+@pytest.mark.anyio
+async def test_switching_the_optional_policy_off_concerns_only_ordinary_accounts_without_an_authenticator(env):
+    from open_webui.internal.db import get_async_db
+
+    await env.set_mfa('admin', ENROLLED)
+    async with get_async_db() as db:
+        assert await mfa.accounts_without_factor(db) == ['user']
+    await env.set_mfa('user', MfaData(limits={}))
+    async with get_async_db() as db:
+        assert await mfa.accounts_without_factor(db) == ['user']
+    for state in (ENROLLED, RESET):
+        await env.set_mfa('user', state)
+        async with get_async_db() as db:
+            assert await mfa.accounts_without_factor(db) == []
+
+
 def test_a_policy_key_without_a_stored_value_reads_as_its_default():
     assert mfa.mfa_config_from_values({'auth.mfa.enable': True, 'auth.mfa.optional_for_users': None}) == ON
     assert mfa.mfa_config_from_values({'auth.mfa.enable': True, 'auth.mfa.optional_for_users': True}) == OPTIONAL

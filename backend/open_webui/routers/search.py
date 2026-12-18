@@ -5,7 +5,7 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query
-from open_webui.env import ENABLE_CHAT_COLLABORATION
+from open_webui.env import ENABLE_CHAT_COLLABORATION, ENABLE_SHARED_FOLDERS
 from open_webui.internal.db import get_async_session, strip_nul_from_json
 from open_webui.models.access_grants import AccessGrant, AccessGrants
 from open_webui.models.channels import ChannelMember, Channels
@@ -22,7 +22,7 @@ from open_webui.models.users import User
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_verified_user
 from pydantic import BaseModel, Field
-from sqlalchemy import BigInteger, and_, case, cast, func, literal, or_, select, text, union_all
+from sqlalchemy import BigInteger, and_, case, cast, false, func, literal, or_, select, text, union_all
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -160,7 +160,8 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
     # UNION (not UNION ALL) terminates even if malformed folder data contains a cycle.
     folders = (
         select(Folder.id)
-        .where(or_(Folder.user_id == user.id, granted('folder', Folder.id, True)))
+        # Fork: folders of others only with shared folders switched on (see env.py).
+        .where(or_(Folder.user_id == user.id, granted('folder', Folder.id, True) if ENABLE_SHARED_FOLDERS else false()))
         .cte('search_folders', recursive=True)
     )
     folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
@@ -291,6 +292,18 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             for shared_chat in shared_chats
             if ENABLE_CHAT_COLLABORATION and shared_chat.share_mode == 'continue'
         ]
+        if continue_shared:
+            # Fork: searched live only if it is a collaborative copy; any other conversation with such a
+            # share row is searched as its snapshot, like every link share.
+            continue_shared = list(
+                (
+                    await db.execute(
+                        select(Chat.id).where(
+                            Chat.id.in_(continue_shared), Chat.meta['collaborative'].as_boolean().is_(True)
+                        )
+                    )
+                ).scalars()
+            )
         live_access = or_(Chat.user_id == user.id, Chat.folder_id.in_(folder_map), Chat.id.in_(continue_shared))
         live_ids = select(Chat.id).where(live_access)
         rank = (

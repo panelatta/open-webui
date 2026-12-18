@@ -359,13 +359,19 @@ RESET_CONFIG_ON_START = os.getenv('RESET_CONFIG_ON_START', 'False').lower() == '
 ENABLE_REALTIME_CHAT_SAVE = os.getenv('ENABLE_REALTIME_CHAT_SAVE', 'False').lower() == 'true'
 ENABLE_QUERIES_CACHE = os.getenv('ENABLE_QUERIES_CACHE', 'False').lower() == 'true'
 ENABLE_ADMIN_CHAT_ACCESS = os.getenv('ENABLE_ADMIN_CHAT_ACCESS', 'True').lower() == 'true'
-# Fork: conversations that several accounts read live or write in together (a share in 'continue' mode,
-# a shared folder, the run chat of a shared automation). Off, the default here: a conversation is read live
-# only by its owner (and by admins, read-only, when ENABLE_ADMIN_CHAT_ACCESS allows); link shares stay, as
-# snapshots. Upstream has no such switch and behaves as if it were on. Do not switch it on without first
-# keeping one account's memory context out of what another account's model is sent: a conversation's stored
-# replies carry it, and whoever continues the conversation has it replayed to their model.
+# Fork: three ways in which an account reaches a conversation that is not its own, each off by default.
+# Without them a conversation is read live only by its owner (and by admins, read-only, when
+# ENABLE_ADMIN_CHAT_ACCESS allows); link shares stay, as snapshots. Upstream has no such switches and
+# behaves as if all were on.
+# - ENABLE_CHAT_COLLABORATION: a share that others can reply in. It is given only for a collaborative
+#   copy of a conversation, which carries no private context (utils/memory_system/collaboration.py).
+# - ENABLE_SHARED_FOLDERS: folders shared with other accounts, and with them the conversations inside.
+# - ENABLE_SHARED_AUTOMATION_CHATS: the run conversations of an automation shared with other accounts.
+# The last two hand over ordinary conversations as they are stored; a stored reply carries its owner's
+# memory context. Do not switch them on before that is dealt with for them too.
 ENABLE_CHAT_COLLABORATION = os.getenv('ENABLE_CHAT_COLLABORATION', 'False').lower() == 'true'
+ENABLE_SHARED_FOLDERS = os.getenv('ENABLE_SHARED_FOLDERS', 'False').lower() == 'true'
+ENABLE_SHARED_AUTOMATION_CHATS = os.getenv('ENABLE_SHARED_AUTOMATION_CHATS', 'False').lower() == 'true'
 RAG_SYSTEM_CONTEXT = os.getenv('RAG_SYSTEM_CONTEXT', 'False').lower() == 'true'
 
 # Empty by default: chunk metadata also holds internal bookkeeping (file hashes, collection names, scores).

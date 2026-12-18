@@ -8,6 +8,17 @@ import pytest
 from open_webui.utils import post_chat_memory
 from open_webui.utils.post_chat_memory import run_post_chat_memory_extractor
 
+
+@pytest.fixture(autouse=True)
+def own_conversation(monkeypatch):
+    """The conversations in these tests are the caller's own ordinary ones (no chat table here)."""
+    from unittest.mock import AsyncMock as _AsyncMock
+
+    from open_webui.utils.memory_system import collaboration
+
+    monkeypatch.setattr(collaboration, 'private_context_allowed', _AsyncMock(return_value=True))
+
+
 MODEL_ID = 'gpt-immanuel-pastor'
 BASE_MODEL_ID = 'base-model'
 EXTRACTOR_META = {'memory_system': {'scope': 'pastor', 'extractor': {'enabled': True, 'scene': '牧养对话'}}}

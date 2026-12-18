@@ -314,6 +314,12 @@ async def run_post_chat_memory_extractor(
     chat_id = metadata.get('chat_id', '')
     if not is_saved_chat_id(chat_id):
         return {'added': 0, 'updated': 0}
+    # Fork: nothing said in someone else's conversation, or in one several accounts write in, becomes
+    # anyone's memory, an explicit "remember this" included.
+    from open_webui.utils.memory_system.collaboration import private_context_allowed
+
+    if not await private_context_allowed(chat_id, getattr(user, 'id', None)):
+        return {'added': 0, 'updated': 0}
 
     if not await Config.get('memories.enable'):
         return {'added': 0, 'updated': 0}

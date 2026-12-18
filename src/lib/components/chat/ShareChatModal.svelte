@@ -5,7 +5,9 @@
 	import { models, config, user } from '$lib/stores';
 
 	import { toast } from 'svelte-sonner';
+	import { goto } from '$app/navigation';
 	import {
+		createCollaborativeCopy,
 		deleteSharedChatById,
 		getChatById,
 		getChatByShareId,
@@ -27,6 +29,32 @@
 	let shareMode: 'continue' | null = null;
 	let accessGrants: any[] = [];
 	const i18n = getContext<Writable<i18nType>>('i18n');
+
+	// Fork: others reply in a copy of the conversation (made from what the page shows, without memory),
+	// never in the conversation itself. A copy is marked in its meta.
+	$: collaborative = chat?.meta?.collaborative === true;
+	$: needsCopy = shareMode === 'continue' && !collaborative;
+	let creatingCopy = false;
+
+	const createCopy = async () => {
+		if (creatingCopy) return;
+		creatingCopy = true;
+		try {
+			const copy = await createCollaborativeCopy(
+				localStorage.token,
+				chatId,
+				accessGrants,
+				$i18n.t('{{TITLE}} (shared copy)', { TITLE: chat?.title ?? '' })
+			);
+			toast.success($i18n.t('Shared copy created. Replies happen there.'));
+			show = false;
+			await goto(`/c/${copy.id}`);
+		} catch (e) {
+			toast.error(`${e}`);
+		} finally {
+			creatingCopy = false;
+		}
+	};
 
 	const shareLocalChat = async () => {
 		const _chat = chat;
@@ -83,6 +111,8 @@
 	};
 
 	const saveAccessGrants = async () => {
+		// Nothing is shared from this conversation while a copy is being prepared.
+		if (needsCopy) return;
 		try {
 			if (!chat.share_id) {
 				await shareLocalChat();
@@ -166,9 +196,16 @@
 				</div>
 
 				<div class="mt-3">
-					{#if shareMode === 'continue'}
+					{#if needsCopy}
+						<p class="mb-3 text-xs text-base-500">
+							{$i18n.t(
+								'Others reply in a copy of this chat, not in the chat itself. The copy holds what is visible here, and nobody’s memory is used in it. Choose who can reply, then create the copy; how this chat is shared does not change.'
+							)}
+						</p>
+					{:else if shareMode === 'continue'}
 						<p class="mb-3 text-xs text-base-500">
 							{$i18n.t('People who can reply may get access to this chat’s machine and files.')}
+							{$i18n.t('Nobody’s memory is used in this chat.')}
 						</p>
 					{/if}
 					<AccessControl
@@ -182,7 +219,7 @@
 							$user?.role === 'admin'}
 						onChange={saveAccessGrants}
 					>
-						{#if accessGrants.length > 0}
+						{#if $config?.features?.enable_chat_collaboration || shareMode === 'continue'}
 							<label class="flex w-full items-center justify-between mt-3 mb-1 text-xs">
 								<span>{$i18n.t('Sharing mode')}</span>
 								<select
@@ -199,6 +236,16 @@
 				</div>
 
 				<div class="flex justify-end gap-1 mt-3">
+					{#if needsCopy}
+						<button
+							class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
+							type="button"
+							disabled={creatingCopy || accessGrants.length === 0}
+							on:click={createCopy}
+						>
+							{$i18n.t('Create shared copy')}
+						</button>
+					{:else}
 					{#if $config?.features.enable_community_sharing}
 						<button
 							class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 bg-base-100 hover:bg-base-200 text-base-800 dark:bg-base-850 dark:text-base-0 dark:hover:bg-base-800"
@@ -258,6 +305,7 @@
 							{$i18n.t('Copy Link')}
 						{/if}
 					</button>
+					{/if}
 				</div>
 			</div>
 		{/if}

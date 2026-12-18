@@ -13,7 +13,13 @@ from typing import Any, Literal
 # local imports
 from open_webui.models.chat_views import ChatViewState
 from open_webui.models.notifications import emit_changes
-from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS, ENABLE_CHAT_COLLABORATION
+from open_webui.env import (
+    ENABLE_ADMIN_CHAT_ACCESS,
+    ENABLE_CHAT_COLLABORATION,
+    ENABLE_SHARED_AUTOMATION_CHATS,
+    ENABLE_SHARED_FOLDERS,
+)
+from open_webui.utils.memory_system.collaboration import is_collaborative
 from open_webui.models.comments import delete_resource_comments
 from open_webui.internal.db import Base, JSONField, get_async_db, get_async_db_context
 from open_webui.models.access_grants import AccessGrants
@@ -754,6 +760,9 @@ class ChatTable:
             if chat is None or chat.user_id != user_id:
                 return None
             meta = dict(chat.meta or {})
+            if not excluded and is_collaborative(meta):
+                # Fork: several accounts write here; it is nobody's memory source, for good.
+                raise PermissionError('A conversation others can reply in is always kept out of memory.')
             if excluded and meta.get('memory_excluded') is not True:
                 chat.meta = {**meta, 'memory_excluded': True}
             elif not excluded and 'memory_excluded' in meta:
@@ -890,8 +899,14 @@ class ChatTable:
                 'user_id': user_id,
                 'title': self._clean_null_bytes(form_data.chat['title'] if 'title' in form_data.chat else 'New Chat'),
                 'chat': self._clean_null_bytes(form_data.chat),
-                # Tags are stored as links, see import_chats.
-                'meta': {key: value for key, value in (form_data.meta or {}).items() if key != 'tags'},
+                # Tags are stored as links, see import_chats. Fork: the marks of a collaborative copy are
+                # given by the server alone (import_chats, collaboration_source); an import, a clone or
+                # a fork that carries them makes an ordinary conversation.
+                'meta': {
+                    key: value
+                    for key, value in (form_data.meta or {}).items()
+                    if key not in ('tags', 'collaborative', 'collaboration_source')
+                },
                 'variables': form_data.variables or {},
                 'pinned': form_data.pinned,
                 'archived': form_data.archived,
@@ -917,7 +932,11 @@ class ChatTable:
         user_id: str,
         chat_import_forms: list[ChatImportForm],
         db: AsyncSession | None = None,
+        *,
+        collaboration_source: str | None = None,
     ) -> list[ChatModel]:
+        """`collaboration_source` (fork): the conversation these are collaborative copies of. Only the
+        endpoint that makes such a copy passes it; nothing a form says can mark one."""
         await self.require_chat_creation_permission(user_id, db=db)
         async with get_async_db_context(db) as session:
             from open_webui.utils.access_control.folders import has_folder_write_access
@@ -938,6 +957,11 @@ class ChatTable:
                 log.info('Import: cleared %d dangling folder_id(s) for user %s', cleared, user_id)
 
             chats = [self._chat_import_form_to_chat_model(user_id, form_data) for form_data in chat_import_forms]
+            if collaboration_source:
+                from open_webui.utils.memory_system.collaboration import collaborative_meta
+
+                for chat in chats:
+                    chat.meta = {**(chat.meta or {}), **collaborative_meta(collaboration_source)}
             session.add_all(Chat(**{**chat.model_dump(), 'chat': self._without_history(chat.chat)}) for chat in chats)
             await session.flush()
             for chat in chats:
@@ -2090,12 +2114,15 @@ class ChatTable:
             return False
         if chat.user_id == user.id or user.role == 'admin' and permission == 'read' and ENABLE_ADMIN_CHAT_ACCESS:
             return True
-        if not ENABLE_CHAT_COLLABORATION:
-            # Fork: no account but the owner reads a conversation live or writes in it.
-            return False
+        # Fork: each way for another account into a conversation has its own switch (see env.py). A share
+        # others can reply in counts only for a collaborative copy, whatever mode a share row may hold.
         from open_webui.models.shared_chats import SharedChats
 
-        shared = await SharedChats.get_by_chat_id(id, db=db)
+        shared = (
+            await SharedChats.get_by_chat_id(id, db=db)
+            if ENABLE_CHAT_COLLABORATION and is_collaborative(chat.meta)
+            else None
+        )
         if (
             shared
             and shared.chat.get('share_mode') == 'continue'
@@ -2104,7 +2131,7 @@ class ChatTable:
             )
         ):
             return True
-        if chat.folder_id:
+        if ENABLE_SHARED_FOLDERS and chat.folder_id:
             from open_webui.utils.access_control.folders import has_folder_access
 
             folder = await Folders.get_folder_by_id(chat.folder_id, db=db)
@@ -2116,7 +2143,7 @@ class ChatTable:
                 return True
         # A run chat is readable by anyone the automation is shared with.
         automation_id = (chat.meta or {}).get('automation_id')
-        if automation_id and permission == 'read':
+        if ENABLE_SHARED_AUTOMATION_CHATS and automation_id and permission == 'read':
             from open_webui.models.automations import Automations
             from open_webui.utils.access_control.automations import has_automation_access
 

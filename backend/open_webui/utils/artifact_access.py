@@ -49,11 +49,10 @@ async def require_artifact(kind, external_id, scope, user):
     if artifact.local_file_id:
         await require_file_read(artifact.local_file_id, user)
     elif artifact.user_id != user.id:
-        # Only the original live chat ACL can delegate provider state; a copied share snapshot cannot.
-        if not artifact.chat_id or not await Chats.get_accessible_chat_by_id(
-            artifact.chat_id, user
-        ):
-            raise HTTPException(403, "Provider artifact is not accessible.")
+        # Fork: provider state (a response, a conversation, a container) holds the whole context of the turn
+        # that made it, its maker's own instructions included. Access to the conversation it was made in
+        # does not hand it over: only the account that made it may refer to it.
+        raise HTTPException(403, "Provider artifact is not accessible.")
     if artifact.model_id:
         await check_model_access(
             user, await Models.get_model_by_id(artifact.model_id), False

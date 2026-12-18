@@ -15,6 +15,10 @@ records, usage, summaries of earlier context, error bodies, parameters and varia
 
 The owner's own stored conversation is never changed: memory recall depends on finding its earlier
 results there.
+
+A conversation that several accounts write in (a collaborative copy) has no private context by
+construction; what its other participants are sent, by HTTP and as live events, is the same projection
+with the calls of the few tools such a conversation may use (``keep_calls``) left in.
 """
 
 from __future__ import annotations
@@ -84,11 +88,21 @@ def _text_parts(parts, kinds: tuple[str, ...] | None) -> list[dict]:
     return result
 
 
-def _output_item(item) -> dict | None:
-    """One item of a reply's structured output, rebuilt; None for everything that stays private."""
+def _output_item(item, kept_calls: frozenset = frozenset()) -> dict | None:
+    """One item of a reply's structured output, rebuilt; None for everything that stays private.
+
+    `kept_calls` holds the call ids of this reply whose tool may be shown (see `_kept_call_ids`).
+    """
     if not isinstance(item, dict) or item.get('hidden'):
         return None
     kind = item.get('type')
+    if kind == 'function_call' and item.get('call_id') in kept_calls:
+        return _scalars(item, ('type', 'id', 'call_id', 'name', 'arguments', 'status'))
+    if kind == 'function_call_output' and item.get('call_id') in kept_calls:
+        return {
+            **_scalars(item, ('type', 'id', 'call_id', 'status')),
+            'output': _text_parts(item.get('output'), ('input_text', 'output_text', 'text')),
+        }
     if kind == 'message':
         content = _text_parts(item.get('content'), None)
         if not content:
@@ -124,6 +138,26 @@ def _output_item(item) -> dict | None:
         return result
     # Function calls and their results, and every type not named above.
     return None
+
+
+def _kept_call_ids(output, keep_calls: frozenset) -> frozenset:
+    """Call ids in a reply's output whose every call is a visible call of a tool named in `keep_calls`.
+
+    An id used by any other call as well is left out: a result is shown only when it is certain which
+    tool it came from.
+    """
+    if not keep_calls or not isinstance(output, list):
+        return frozenset()
+    kept, refused = set(), set()
+    for item in output:
+        if not isinstance(item, dict) or item.get('type') != 'function_call':
+            continue
+        call_id = item.get('call_id')
+        if isinstance(call_id, str) and call_id and not item.get('hidden') and item.get('name') in keep_calls:
+            kept.add(call_id)
+        else:
+            refused.add(call_id)
+    return frozenset(kept - refused)
 
 
 def _file(file) -> dict | None:
@@ -181,7 +215,7 @@ def _content(content):
     return ''
 
 
-def shareable_message(message) -> dict | None:
+def shareable_message(message, keep_calls: frozenset = frozenset()) -> dict | None:
     if not isinstance(message, dict):
         return None
     result = _scalars(message, ('id', 'role', 'model', 'modelName', 'modelIdx', 'timestamp', 'done', 'user_id'))
@@ -204,8 +238,9 @@ def shareable_message(message) -> dict | None:
     )
     if sources:
         result['sources'] = sources
+    kept_calls = _kept_call_ids(message.get('output'), keep_calls)
     output = (
-        [item for item in map(_output_item, message.get('output') or []) if item]
+        [item for item in (_output_item(entry, kept_calls) for entry in message['output']) if item]
         if isinstance(message.get('output'), list)
         else []
     )
@@ -229,8 +264,11 @@ def shareable_message(message) -> dict | None:
     return result
 
 
-def shareable_chat(chat) -> dict:
-    """The part of a conversation's stored ``chat`` object that a share may hold. Returns a new object."""
+def shareable_chat(chat, keep_calls: frozenset = frozenset()) -> dict:
+    """The part of a conversation's stored ``chat`` object that a share may hold. Returns a new object.
+
+    `keep_calls`: names of tools whose calls and results stay in (none for a link share).
+    """
     chat = chat if isinstance(chat, dict) else {}
     result = {**_scalars(chat, ('title', 'timestamp')), 'models': _strings(chat.get('models'))}
     # A conversation kept only as a flat list (the oldest format) gets no empty history made up for it:
@@ -240,16 +278,91 @@ def shareable_chat(chat) -> dict:
         stored = history.get('messages') if isinstance(history.get('messages'), dict) else {}
         messages = {}
         for message_id, message in stored.items():
-            projected = shareable_message(message)
+            projected = shareable_message(message, keep_calls)
             if projected is not None and isinstance(message_id, str):
                 messages[message_id] = projected
         current = history.get('currentId')
         result['history'] = {'currentId': current if isinstance(current, str) else None, 'messages': messages}
     if isinstance(chat.get('messages'), list):
-        result['messages'] = [m for m in map(shareable_message, chat['messages']) if m is not None]
+        result['messages'] = [m for m in (shareable_message(entry, keep_calls) for entry in chat['messages']) if m is not None]
     elif 'history' not in result:
         # Neither form: an empty list, which the page can build an (empty) history from.
         result['messages'] = []
     if 'share_mode' in chat:
         result['share_mode'] = chat['share_mode'] if chat['share_mode'] == 'continue' else None
     return result
+
+
+def replay_safe_message(message, keep_calls: frozenset = frozenset()):
+    """A stored message as it may be sent to the model of whoever takes the next turn in a conversation
+    that is not theirs alone. Unlike the projection for readers this keeps the stored items whole (the
+    provider needs them as they were), and only leaves out what must not travel: hidden items, the calls
+    and results of every tool not named in `keep_calls`, tool blocks and memory contexts in the plain
+    text, and the summary of earlier context.
+    """
+    if not isinstance(message, dict):
+        return message
+    safe = {key: value for key, value in message.items() if key not in ('contextSummary', 'context_summary')}
+    if isinstance(message.get('content'), str):
+        safe['content'] = shareable_text(message['content'])
+    if isinstance(message.get('output'), list):
+        kept_calls = _kept_call_ids(message['output'], keep_calls)
+        safe['output'] = [
+            item
+            for item in message['output']
+            if isinstance(item, dict)
+            and not item.get('hidden')
+            and (item.get('type') not in ('function_call', 'function_call_output') or item.get('call_id') in kept_calls)
+        ]
+    return safe
+
+
+# Live events that say nothing but that something happened.
+_PLAIN_EVENTS = frozenset({'chat:active', 'chat:tasks:cancel'})
+
+
+def shareable_event(event, keep_calls: frozenset = frozenset()) -> dict | None:
+    """A live event of a reply as the other participants of a conversation may receive it.
+
+    The same rule as for stored messages: named event types, rebuilt field by field. None for an
+    event that is not passed on (status lines, embeds, anything unknown).
+    """
+    if not isinstance(event, dict):
+        return None
+    kind, data = event.get('type'), event.get('data')
+    if kind in _PLAIN_EVENTS:
+        return {'type': kind, 'data': _scalars(data, ('active', 'message_id', 'id'))}
+    if kind == 'chat:completion' and isinstance(data, dict):
+        payload = _scalars(data, ('done', 'finish_reason', 'selected_model_id'))
+        if isinstance(data.get('content'), str):
+            payload['content'] = shareable_text(data['content'])
+        if isinstance(data.get('output'), list):
+            kept_calls = _kept_call_ids(data['output'], keep_calls)
+            output = [item for item in (_output_item(entry, kept_calls) for entry in data['output']) if item]
+            # An empty list would still replace the text on the page; nothing kept means nothing sent.
+            if output:
+                payload['output'] = output
+        if isinstance(data.get('sources'), list):
+            payload['sources'] = [source for source in map(_source, data['sources']) if source]
+        if data.get('error'):
+            payload['error'] = {'content': ERROR_TEXT}
+        return {'type': kind, 'data': payload}
+    if kind in ('source', 'citation'):
+        source = _source(data)
+        return {'type': kind, 'data': source} if source else None
+    if kind == 'files' and isinstance(data, dict):
+        files = [file for file in map(_file, data.get('files') or []) if file] if isinstance(data.get('files'), list) else []
+        return {'type': kind, 'data': {'files': files}}
+    if kind == 'chat:messages' and isinstance(data, dict) and isinstance(data.get('messages'), dict):
+        # The messages of a new turn, for pages that have the conversation open.
+        messages = {
+            key: projected
+            for key, value in data['messages'].items()
+            if isinstance(key, str) and (projected := shareable_message(value, keep_calls)) is not None
+        }
+        return {'type': kind, 'data': {**_scalars(data, ('currentId',)), 'messages': messages}}
+    if kind == 'chat:message:error':
+        return {'type': kind, 'data': {'error': {'content': ERROR_TEXT}}}
+    if kind == 'chat:message:follow_ups' and isinstance(data, dict):
+        return {'type': kind, 'data': {'follow_ups': _strings(data.get('follow_ups'))}}
+    return None

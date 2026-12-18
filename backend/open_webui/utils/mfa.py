@@ -527,8 +527,19 @@ async def validate_mfa_configuration(config: MfaConfigForm | None = None):
                         ) from None
 
 
+async def accounts_without_factor(db) -> list[str]:
+    """Ordinary accounts that sign in without an authenticator under the optional policy."""
+    from open_webui.models.users import User
+
+    rows = (await db.execute(select(Auth.id, Auth.mfa).join(User, User.id == Auth.id).where(User.role == 'user'))).all()
+    return [user_id for user_id, value in rows if not has_factor(MfaData.model_validate(value) if value else None)]
+
+
 async def update_mfa_config(request, updates: dict) -> bool:
-    """Apply configuration and any account revocations in the same transaction."""
+    """Apply configuration and any account revocations in the same transaction.
+
+    Returns whether every session was revoked, the caller's own included.
+    """
     relevant = {field: updates[key] for field, key in MFA_CONFIG_KEYS.items() if key in updates}
     if not relevant:
         await Config.upsert(updates)
@@ -547,8 +558,25 @@ async def update_mfa_config(request, updates: dict) -> bool:
             desired = MfaConfigForm(**(current.model_dump() | relevant))
             await validate_mfa_configuration(desired)
             changed = desired != current
+            # Fork: the optional policy decides only whether ordinary accounts without an authenticator may
+            # sign in. Switching it signs out nobody it does not concern: nobody when it is switched on, and
+            # when it is switched off (with MFA on) the accounts that were signed in without one. Their
+            # tokens stop being valid at once anyway (is_optional_mfa_session); the new session stamp ends
+            # their refresh lineages too. It ends every session of those accounts, not just password ones.
+            revoke_all = any(
+                getattr(desired, field) != getattr(current, field)
+                for field in MFA_CONFIG_KEYS
+                if field != 'MFA_OPTIONAL_FOR_USERS'
+            )
             await Config.upsert(updates, db=db)
-            user_ids = await Auths.revoke_all_sessions(db=db) if changed else []
+            if revoke_all:
+                user_ids = await Auths.revoke_all_sessions(db=db)
+            elif desired.ENABLE_MFA and current.MFA_OPTIONAL_FOR_USERS and not desired.MFA_OPTIONAL_FOR_USERS:
+                user_ids = await accounts_without_factor(db)
+                for user_id in user_ids:
+                    await Auths.revoke_sessions_by_user_id(user_id, db=db)
+            else:
+                user_ids = []
             await db.commit()
     except (ValueError, ValidationError) as error:
         raise HTTPException(409, 'Unable to update MFA policy. Check configuration and retry.') from error
@@ -558,4 +586,4 @@ async def update_mfa_config(request, updates: dict) -> bool:
         for user_id in user_ids:
             await disconnect_user_sessions(user_id)
         await record_mfa_event('auth.mfa.policy_changed', getattr(request.state.user, 'id', None), request=request)
-    return changed
+    return revoke_all

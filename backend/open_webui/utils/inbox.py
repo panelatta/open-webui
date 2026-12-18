@@ -3,6 +3,7 @@
 from collections import defaultdict
 
 from open_webui.models.notifications import Notification, insert_notifications
+from open_webui.env import ENABLE_CHAT_COLLABORATION, ENABLE_SHARED_FOLDERS
 from sqlalchemy import and_, false, or_, select, true
 from sqlalchemy.orm import load_only
 
@@ -118,7 +119,8 @@ async def resource_queries(user, db):
     # UNION (not UNION ALL) terminates even if legacy folder data contains a cycle.
     folders = (
         select(Folder.id)
-        .where(or_(Folder.user_id == user.id, grant('folder', Folder.id)))
+        # Fork: folders of others only with shared folders switched on (see env.py).
+        .where(or_(Folder.user_id == user.id, grant('folder', Folder.id) if ENABLE_SHARED_FOLDERS else false()))
         .cte('inbox_folders', recursive=True)
     )
     folders = folders.union(select(Folder.id).join(folders, Folder.parent_id == folders.c.id))
@@ -136,8 +138,13 @@ async def resource_queries(user, db):
             allowed = or_(allowed, model.folder_id.in_(select(folders.c.id)))
         queries[kind] = select(model.id).where(allowed)
     chat = models['chat']
+    # Fork: a conversation others reply in is a collaborative copy, with the switch on; nothing else.
     shared = select(SharedChat.chat_id).where(
-        SharedChat.chat['share_mode'].as_string() == 'continue', grant('shared_chat', SharedChat.chat_id)
+        SharedChat.chat['share_mode'].as_string() == 'continue',
+        grant('shared_chat', SharedChat.chat_id),
+        SharedChat.chat_id.in_(select(chat.id).where(chat.meta['collaborative'].as_boolean().is_(True)))
+        if ENABLE_CHAT_COLLABORATION
+        else false(),
     )
     queries['chat'] = select(chat.id).where(
         or_(

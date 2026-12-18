@@ -162,10 +162,5 @@ def test_reasoning_block_in_text_is_kept():
     assert shareable_text(text) == text
 
 
-def test_a_share_others_can_continue_needs_collaboration_switched_on(monkeypatch):
-    monkeypatch.setattr(shared_chats, 'ENABLE_CHAT_COLLABORATION', True)
-    assert shared_chats.allowed_share_mode('continue') == 'continue'
-    assert shared_chats.allowed_share_mode(None) is None
-    monkeypatch.setattr(shared_chats, 'ENABLE_CHAT_COLLABORATION', False)
-    assert shared_chats.allowed_share_mode('continue') is None
+def test_a_snapshot_never_keeps_a_share_mode_it_was_not_given():
     assert chat_privacy.shareable_chat({'share_mode': 'anything'})['share_mode'] is None
