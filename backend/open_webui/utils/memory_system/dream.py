@@ -25,6 +25,10 @@ consolidate   Merges duplicate and overlapping memories of a scope and dates wha
               time of its oldest source.
 
 Every apply first archives the affected memory rows; ``rollback`` restores an archive.
+The archive is complete before the write is sent: it holds the rows about to change and the ids
+of the rows about to be added, so it can undo the apply even if the run ends right after the
+server committed. The write names the state it was built on and the server refuses it, whole,
+if the memories have changed since.
 
 Fork: started by the server for an account other than the admin's, the run has no API key. It
 finds a task token in ``OWUI_DREAM_TASK`` and talks to the server's task routes, which accept
@@ -44,6 +48,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from contextlib import nullcontext
 
@@ -140,6 +145,26 @@ def section_title(path):
     return _ORDER_RE.sub('', split_memory_path(path)[2])
 
 
+def state_matches(rows, expect) -> bool:
+    """Fork: whether an account's memory rows are in the state ``expect`` describes.
+
+    ``profile``: the profile rows of a scope, as their rows_hash. ``rows``: ids that must exist
+    with this content hash. ``gone``: ids that must not exist. The server runs this inside the
+    transaction of a write; this file runs it to tell whether a write reached the database.
+    """
+    expect = expect or {}
+    by_id = {row['id']: row for row in rows}
+    profile = expect.get('profile')
+    if profile:
+        mine = [row for row in rows if split_memory_path(row['path'])[:2] == (profile.get('scope'), True)]
+        if rows_hash(mine) != profile.get('hash'):
+            return False
+    for memory_id, digest in (expect.get('rows') or {}).items():
+        if memory_id not in by_id or content_hash(by_id[memory_id]['content']) != digest:
+            return False
+    return not any(memory_id in by_id for memory_id in expect.get('gone') or [])
+
+
 # ---------------------------------------------------------------------------
 # Text helpers
 # ---------------------------------------------------------------------------
@@ -212,11 +237,13 @@ class Source:
         self.path = path
         self.db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=30)
         self.db.row_factory = sqlite3.Row
-        users = self.db.execute('select id, role, timezone, settings from user').fetchall()
-        if user_id:
-            users = [row for row in users if row['id'] == user_id]
-        elif len(users) > 1:
-            users = [row for row in users if row['role'] == 'admin']
+        # Fork: only the one account's row is read; picking the account looks at ids and roles.
+        if not user_id:
+            users = self.db.execute('select id, role from user').fetchall()
+            if len(users) > 1:
+                users = [row for row in users if row['role'] == 'admin']
+            user_id = users[0]['id'] if len(users) == 1 else None
+        users = self.db.execute('select id, role, timezone, settings from user where id = ?', (user_id,)).fetchall()
         if len(users) != 1:
             raise SystemExit('Could not pick a single user; pass --user-id.')
         self.user = users[0]
@@ -260,9 +287,7 @@ class Source:
     def chat_scopes(self) -> dict[str, str]:
         """chat id -> private scope: the scope recorded on the chat, else that of a model that replied in it."""
         scopes = {}
-        owned = set()
         for row in self.db.execute('select id, meta from chat where user_id = ?', (self.user_id,)):
-            owned.add(row['id'])
             try:
                 value = str((json.loads(row['meta'] or '{}') or {}).get('memory_scope') or '').strip().lower()
             except ValueError:
@@ -273,14 +298,14 @@ class Source:
         model_scopes = self.private_model_scopes()
         if model_scopes:
             marks = ','.join('?' for _ in model_scopes)
+            # Fork: the account's own conversations only, selected in SQL.
             rows = self.db.execute(
                 f'select distinct chat_id, model_id from chat_message where model_id in ({marks}) '
-                'order by chat_id, model_id',
-                tuple(model_scopes),
+                'and chat_id in (select id from chat where user_id = ?) order by chat_id, model_id',
+                (*model_scopes, self.user_id),
             )
             for row in rows:
-                if row['chat_id'] in owned:
-                    scopes.setdefault(row['chat_id'], model_scopes[row['model_id']])
+                scopes.setdefault(row['chat_id'], model_scopes[row['model_id']])
         return scopes
 
     def chats(self, scope: str) -> list[dict]:
@@ -372,6 +397,14 @@ class TaskRefused(RuntimeError):
     """Fork: the server no longer accepts this task: it ended, or the account may not be worked on."""
 
 
+class StaleMemories(RuntimeError):
+    """Fork: the memories are not in the state this write was built on. Nothing was written."""
+
+
+class IndexPending(RuntimeError):
+    """Fork: the memory rows are written; the vector index has not caught up. A later run rebuilds it."""
+
+
 class Api:
     def __init__(self, base_url: str, api_key: str, timeout: int = 600):
         self.base_url = base_url.rstrip('/')
@@ -405,8 +438,71 @@ class Api:
                 body = response.read().decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
             detail = re.sub(r'<[^>]+>|\s+', ' ', e.read().decode('utf-8', 'replace'))[:200]
-            raise self.refusal(e) or RuntimeError(f'{method} {path} failed: HTTP {e.code} {detail.strip()}') from None
+            error = self.refusal(e) or RuntimeError(f'{method} {path} failed: HTTP {e.code} {detail.strip()}')
+            error.code = e.code
+            raise error from None
         return json.loads(body) if body else None
+
+    def write(self, path: str, payload=None):
+        """Fork: a memory write. The server answers 409 when the memories are not what the write expects."""
+        try:
+            return self.request('POST', path, payload)
+        except RuntimeError as error:
+            if getattr(error, 'code', None) == 409:
+                raise StaleMemories('the memories have changed since this was prepared; nothing was written') from None
+            raise
+
+    def restore(self, source, data: dict, force: bool = False) -> None:
+        """Put an archive's rows back exactly (ids, dates, meta) and delete what its apply added.
+
+        The memories API cannot restore ids or dates, so this path writes the database directly, in
+        one transaction. Fork: an archive that records the state its apply left (``after``) is only
+        restored while the memories are still in that state; older archives are restored as before.
+        """
+        rows = data.get('rows') or []
+        created = [value for value in data.get('created_ids') or [] if value]
+        db = sqlite3.connect(source.path, timeout=60, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                if data.get('after') and not force:
+                    current = db.execute('select id, path, content from memory where user_id = ?', (source.user_id,))
+                    if not state_matches([dict(row) for row in current], data['after']):
+                        raise StaleMemories(
+                            'The memories have changed since this apply (or it was already rolled back); '
+                            'nothing was changed.'
+                        )
+                ids = [row['id'] for row in rows] + created
+                marks = ','.join('?' for _ in ids) or "''"
+                foreign = db.execute(
+                    f'select count(*) from memory where id in ({marks}) and user_id != ?', (*ids, source.user_id)
+                ).fetchone()[0]
+                if foreign:
+                    raise SystemExit('Some of these memory ids now belong to another user; nothing was changed.')
+                for memory_id in created:
+                    db.execute('delete from memory where id = ? and user_id = ?', (memory_id, source.user_id))
+                for row in rows:
+                    db.execute(
+                        'insert or replace into memory (id, user_id, type, path, content, meta, created_at, updated_at) '
+                        'values (?, ?, ?, ?, ?, ?, ?, ?)',
+                        (
+                            row['id'],
+                            source.user_id,
+                            row['type'],
+                            row['path'],
+                            row['content'],
+                            row['meta'],
+                            row['created_at'],
+                            row['updated_at'],
+                        ),
+                    )
+                db.execute('COMMIT')
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
+        finally:
+            db.close()
 
     def stream_completion(self, payload: dict) -> str:
         """Run a chat completion as a stream and return the assembled text.
@@ -471,10 +567,13 @@ class Api:
             time.sleep(20 * (attempt + 1))  # upstream capacity errors usually clear within minutes
         raise RuntimeError(f'model call failed: {error}')
 
-    def update_memories(self, operations: list[dict]) -> list[dict]:
+    def update_memories(self, operations: list[dict], expect: dict | None = None) -> list[dict]:
         if not operations:
             return []
-        return self.request('POST', '/api/v1/memories/update', {'operations': operations, 'source': 'dreaming'})
+        payload = {'operations': operations, 'source': 'dreaming'}
+        if expect is not None:
+            payload['expect'] = expect
+        return self.write('/api/v1/memories/update', payload)
 
 
 TASK_ENV = 'OWUI_DREAM_TASK'
@@ -507,17 +606,22 @@ class TaskApi(Api):
         reason = error.headers.get(TASK_HEADER)
         if reason == 'budget_spent':
             return BudgetSpent(f'the {self.purpose} call budget of this run is spent')
-        if reason:
+        if reason and reason != 'stale':
             return TaskRefused(f'the server refused this task ({reason})')
         return None
 
     def reset_index(self) -> None:
         self.request('POST', f'{TASK_PATH}/memories/reset')
 
-    def update_memories(self, operations: list[dict]) -> list[dict]:
+    def update_memories(self, operations: list[dict], expect: dict | None = None) -> list[dict]:
         if not operations:
             return []
-        return self.request('POST', f'{TASK_PATH}/memories/update', {'operations': operations})
+        return self.write(f'{TASK_PATH}/memories/update', {'operations': operations, 'expect': expect or {}})
+
+    def restore(self, source, data: dict, force: bool = False) -> None:
+        # The server restores the archive this task was made for, in one transaction in which it
+        # also looks at the account and at the state of its memories. Nothing is sent but the call.
+        self.write(f'{TASK_PATH}/memories/rollback')
 
 
 # ---------------------------------------------------------------------------
@@ -956,7 +1060,11 @@ def run_profile(source, api, state, args, summary: dict) -> None:
     log(f'proposal written: {path} ({len(sections)} sections, {sum(len(s["content"]) for s in sections)} characters)')
     summary.update(folded=len(chat_ids), proposal=os.path.basename(path))
     if args.apply:
-        apply_proposal(source, api, state, proposal, args)
+        try:
+            apply_proposal(source, api, state, proposal, args)
+        except IndexPending:
+            summary.update(applied=True, index_pending=True)
+            raise
         summary['applied'] = True
     else:
         log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
@@ -977,25 +1085,38 @@ def apply_profile(source, api, state, proposal, args) -> None:
             'The profile has changed since this proposal was written. Build a new proposal, '
             'or pass --force to replace the current profile anyway.'
         )
-    record = archive(state, 'profile', scope, source.user_id, existing, chat_ids=proposal.get('chat_ids') or [])
-    operations = [{'action': 'remove', 'id': row['id']} for row in existing]
-    for index, section in enumerate(proposal['sections'], 1):
-        operations.append(
-            {
-                'action': 'add',
-                'type': 'context',
-                'path': profile_path(scope, index, section['title']),
-                'content': section['content'],
-            }
-        )
-    results = api.update_memories(operations)
-    created = [
-        (result.get('memory') or {}).get('id')
-        for result in results or []
-        if isinstance(result, dict) and result.get('status') == 'created'
+    # Fork: the rows this run adds get their ids here, before anything is sent, so that the archive
+    # written next already says what a rollback has to remove and what it has to put back.
+    added = [
+        {
+            'action': 'add',
+            'id': str(uuid.uuid4()),
+            'type': 'context',
+            'path': profile_path(scope, index, section['title']),
+            'content': section['content'],
+        }
+        for index, section in enumerate(proposal['sections'], 1)
     ]
-    # What this run added, so that a rollback removes exactly these rows and nothing else.
-    finish_archive(state, record, created_ids=[memory_id for memory_id in created if memory_id])
+    after = {
+        'rows': {operation['id']: content_hash(operation['content'].strip()) for operation in added},
+        'gone': [row['id'] for row in existing],
+    }
+    record = archive(
+        state,
+        'profile',
+        scope,
+        source.user_id,
+        existing,
+        chat_ids=proposal.get('chat_ids') or [],
+        created_ids=[operation['id'] for operation in added],
+        after=after,
+    )
+    operations = [{'action': 'remove', 'id': row['id']} for row in existing] + added
+    try:
+        commit_write(source, api, state, record, operations, {'profile': {'scope': scope, 'hash': rows_hash(existing)}})
+    except IndexPending:
+        state.set_folded(proposal.get('chat_ids') or [])
+        raise
     state.set_folded(proposal.get('chat_ids') or [])
     log(f'profile applied: {len(proposal["sections"])} sections written, {len(existing)} previous sections replaced')
 
@@ -1140,8 +1261,8 @@ def apply_consolidation(source, api, state, proposal, args) -> None:
         return
 
     affected = [by_id[value] for group in groups for value in group['ids']]
-    archive(state, 'consolidate', scope, source.user_id, affected)
     operations = []
+    after = {'rows': {}, 'gone': []}
     for group in groups:
         # The oldest source keeps its id and creation time and carries the merged text.
         sources = sorted((by_id[value] for value in group['ids']), key=lambda row: (row['created_at'] or 0, row['id']))
@@ -1150,7 +1271,10 @@ def apply_consolidation(source, api, state, proposal, args) -> None:
             {'action': 'replace', 'id': keep['id'], 'type': keep['type'], 'path': keep['path'], 'content': group['content']}
         )
         operations.extend({'action': 'remove', 'id': row['id']} for row in sources[1:])
-    api.update_memories(operations)
+        after['rows'][keep['id']] = content_hash(str(group['content']).strip())
+        after['gone'].extend(row['id'] for row in sources[1:])
+    record = archive(state, 'consolidate', scope, source.user_id, affected, after=after)
+    commit_write(source, api, state, record, operations, {'rows': {row['id']: content_hash(row['content']) for row in affected}})
     removed = sum(1 for operation in operations if operation['action'] == 'remove')
     log(f'consolidation applied: {len(groups)} memories rewritten, {removed} removed, {stale} stale groups skipped')
 
@@ -1160,8 +1284,17 @@ def apply_consolidation(source, api, state, proposal, args) -> None:
 # ---------------------------------------------------------------------------
 
 
-def archive(state: State, kind: str, scope: str, user_id: str, rows: list[dict], chat_ids=None) -> dict:
-    """Save the rows an apply is about to change. Returns the record, with the path it was written to."""
+def archive(state: State, kind: str, scope: str, user_id: str, rows: list[dict], chat_ids=None, *,
+            created_ids=None, after=None) -> dict:
+    """Save the rows an apply is about to change. Returns the record, with the path it was written to.
+
+    Fork: written before the write is sent, with everything a rollback needs: ``rows`` to put
+    back, ``created_ids`` to remove, and ``after``, the state the apply leaves (see state_matches),
+    by which a later rollback knows whether the memories are still what this apply made them.
+    ``status`` follows the write: pending (sent, outcome not recorded), committed (rows written,
+    vector index not known to be), done. Archives from before this have none of the three and are
+    treated as done.
+    """
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     record = {
         'kind': kind,
@@ -1169,18 +1302,95 @@ def archive(state: State, kind: str, scope: str, user_id: str, rows: list[dict],
         'user_id': user_id,
         'archived_at': int(time.time()),
         'rows': rows,
-        'created_ids': [],
+        'created_ids': list(created_ids or []),
         'chat_ids': list(chat_ids or []),
+        'status': 'pending',
+        'after': after,
     }
     record['path'] = state.write('archive', f'{kind}-{scope}-{stamp}.json', record)
     log(f'archived {len(rows)} memory rows: {record["path"]}')
     return record
 
 
-def finish_archive(state: State, record: dict, *, created_ids: list[str]) -> None:
-    record = {**record, 'created_ids': created_ids}
-    path = record.pop('path')
-    state.write('archive', os.path.basename(path), record)
+def mark_archive(record: dict, **changes) -> dict:
+    """Rewrite an archive file in place with ``changes``. ``record`` carries the file's ``path``."""
+    record.update(changes)
+    path = record['path']
+    with open(path + '.tmp', 'w', encoding='utf-8') as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        json.dump({key: value for key, value in record.items() if key != 'path'}, handle, ensure_ascii=False, indent=2)
+    os.replace(path + '.tmp', path)
+    return record
+
+
+def commit_write(source, api, state, record: dict, operations: list[dict], expect: dict) -> None:
+    """Fork: send one apply and bring its archive in step with what the database then holds.
+
+    The server checks ``expect`` and writes in one transaction, then updates the vector index.
+    If the call fails, the database itself says whether the transaction was committed: the rows
+    this apply adds have ids chosen here. Not committed: nothing happened, the archive is dropped.
+    Committed but not indexed: the index is rebuilt, which can be repeated at will; if that fails
+    too, the archive stays ``committed`` and the next run of this account rebuilds it (recover).
+    Neither state recognisable: the archive stays ``pending`` and nothing more is done.
+    """
+    try:
+        api.update_memories(operations, expect)
+    except Exception as error:
+        current = source.memories()
+        if not state_matches(current, record['after']):
+            if isinstance(error, StaleMemories) or state_matches(current, expect):
+                os.remove(record['path'])
+            raise
+        mark_archive(record, status='committed')
+        log(f'the memories are written, the vector index is not ({error}); rebuilding it')
+        try:
+            api.reset_index()
+        except Exception as second:
+            raise IndexPending(
+                f'the memories are written but the vector index is not rebuilt ({second}); the next run rebuilds it'
+            ) from None
+    mark_archive(record, status='done')
+
+
+def recover(source, api, state) -> None:
+    """Fork: finish what an earlier run on this account left half done.
+
+    A run can end between the database commit and the vector index: the embedding provider was
+    down, the run was stopped, the process died. Its archive says so, and rebuilding the index
+    from the rows is idempotent, so it is simply done again here.
+    """
+    folder = os.path.join(state.directory, 'archive')
+    waiting = []
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if not name.endswith('.json'):
+            continue
+        try:
+            with open(path, encoding='utf-8') as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get('user_id') != source.user_id:
+            continue
+        record['path'] = path
+        if record.get('rollback') == 'restored' or (record.get('status') == 'committed' and not record.get('rollback')):
+            waiting.append(record)
+        elif record.get('status') == 'pending' and record.get('after') and not record.get('rollback'):
+            if state_matches(source.memories(), record['after']):
+                waiting.append(mark_archive(record, status='committed'))
+            elif time.time() - (record.get('archived_at') or 0) > 600:
+                # Sent long ago and not in the database: that apply never happened.
+                os.remove(path)
+    if not waiting:
+        return
+    log(f'{len(waiting)} earlier writes wait for the vector index; rebuilding it')
+    api.reset_index()
+    for record in waiting:
+        if record.get('rollback') == 'restored':
+            state.set_folded(record.get('chat_ids') or [], folded=False)
+            mark_archive(record, rollback='done')
+        else:
+            mark_archive(record, status='done')
 
 
 def apply_proposal(source, api, state, proposal, args) -> None:
@@ -1197,10 +1407,29 @@ def apply_proposal(source, api, state, proposal, args) -> None:
 def command_rollback(source, api, state, args) -> None:
     """Undo one apply: put its archived rows back exactly (ids, dates, meta) and remove what it added.
 
-    The memories API cannot restore ids or dates, so the rows are written to the database
-    directly, and the vector index is rebuilt afterwards. Rows the apply did not touch are left
-    alone, including memories added or edited since.
+    The rows are restored in one transaction and the vector index is rebuilt afterwards. Rows the
+    apply did not touch are left alone, including memories added or edited since.
+
+    Fork: an archive that records the state its apply left is only rolled back while the memories
+    are still in that state; ``--force`` skips that for one's own account. The archive notes how
+    far the rollback got (``rollback``: restored, then done), so one that restored the rows but
+    could not rebuild the index is finished by running it again, or by the account's next run.
     """
+    # Counts and one word, never content: what the server records about a rollback of another account.
+    summary = {'restored': 0, 'removed': 0, 'state': 'failed'}
+    try:
+        run_rollback(source, api, state, args, summary)
+    except StaleMemories:
+        summary['state'] = 'stale'
+        raise
+    finally:
+        if getattr(args, 'summary', None):
+            with open(args.summary, 'w', encoding='utf-8') as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(summary, handle)
+
+
+def run_rollback(source, api, state, args, summary: dict) -> None:
     with open(args.archive, encoding='utf-8') as handle:
         data = json.load(handle)
     if data.get('user_id') != source.user_id:
@@ -1211,39 +1440,23 @@ def command_rollback(source, api, state, args) -> None:
         raise SystemExit(
             f'This restores {len(rows)} memory rows and removes {len(created)} in the live database. Re-run with --yes.'
         )
-
-    db = sqlite3.connect(source.path, timeout=60)
-    try:
-        with db:
-            ids = [row['id'] for row in rows] + created
-            marks = ','.join('?' for _ in ids) or "''"
-            foreign = db.execute(
-                f'select count(*) from memory where id in ({marks}) and user_id != ?', (*ids, source.user_id)
-            ).fetchone()[0]
-            if foreign:
-                raise SystemExit('Some of these memory ids now belong to another user; nothing was changed.')
-            for memory_id in created:
-                db.execute('delete from memory where id = ? and user_id = ?', (memory_id, source.user_id))
-            for row in rows:
-                db.execute(
-                    'insert or replace into memory (id, user_id, type, path, content, meta, created_at, updated_at) '
-                    'values (?, ?, ?, ?, ?, ?, ?, ?)',
-                    (
-                        row['id'],
-                        source.user_id,
-                        row['type'],
-                        row['path'],
-                        row['content'],
-                        row['meta'],
-                        row['created_at'],
-                        row['updated_at'],
-                    ),
-                )
-    finally:
-        db.close()
-    # The facts that went into a rolled-back profile are due again.
-    state.set_folded(data.get('chat_ids') or [], folded=False)
+    record = {**data, 'path': args.archive}
+    summary.update(restored=len(rows), removed=len(created))
+    if data.get('after') and data.get('rollback') == 'done':
+        summary['state'] = 'done'
+        log('this archive is already rolled back')
+        return
+    if data.get('rollback') == 'restored':
+        log('the rows of this archive are already restored; rebuilding the vector index')
+    else:
+        api.restore(source, data, force=args.force)
+        mark_archive(record, rollback='restored')
+        # The facts that went into a rolled-back profile are due again.
+        state.set_folded(data.get('chat_ids') or [], folded=False)
+    summary['state'] = 'index_pending'
     api.reset_index()
+    mark_archive(record, rollback='done')
+    summary['state'] = 'done'
     log(f'restored {len(rows)} rows, removed {len(created)}, and rebuilt the memory vector index')
 
 
@@ -1279,7 +1492,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--batch-chars', type=int, default=30000)
     parser.add_argument('--fold-chars', type=int, default=24000)
     parser.add_argument('--fold-chunks', type=int, default=None, help='fold at most N chunks of facts, oldest first')
-    parser.add_argument('--summary', default=None, help='write the counts of a profile run to this file')
+    parser.add_argument('--summary', default=None, help='write the counts of a profile run or rollback to this file')
     parser.add_argument('--profile-chars', type=int, default=10000)
     parser.add_argument('--type', choices=['context', 'user'], default='context', help='consolidate: which memories')
     parser.add_argument('--merge-chars', type=int, default=400, help='longest text a merged memory may have')
@@ -1288,7 +1501,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--proposal', default=None)
     parser.add_argument('--archive', default=None)
     parser.add_argument('--yes', action='store_true')
-    parser.add_argument('--force', action='store_true', help='apply a profile proposal although the profile changed')
+    parser.add_argument(
+        '--force',
+        action='store_true',
+        help='apply a profile proposal although the profile changed; roll back although the memories changed',
+    )
     parser.add_argument('--reject-stale', action='store_true', help='reject a consolidation if any group is stale')
     return parser
 
@@ -1336,6 +1553,11 @@ def run_command(args, directory):
         if not api_key:
             raise SystemExit('No API key: set OWUI_API_KEY or create one for the user in Open WebUI.')
         api = Api(pick_base_url(args.base_url, api_key), api_key)
+
+    try:
+        recover(source, api, state)
+    except Exception as error:
+        log(f'earlier writes still wait for the vector index ({error})')
 
     if args.command == 'profile':
         command_profile(source, api, state, args)

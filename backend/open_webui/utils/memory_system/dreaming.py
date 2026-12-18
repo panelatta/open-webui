@@ -48,8 +48,10 @@ class Task:
     make, and when it ends. Nothing in it is a general identity: no session, no API key.
     """
 
-    def __init__(self, user_id, actions, *, models=None, budgets=None, rollback=False, ttl=TASK_TTL):
+    def __init__(self, user_id, actions, *, models=None, budgets=None, rollback=False, archive=None, ttl=TASK_TTL):
         self.user_id, self.actions, self.rollback = user_id, frozenset(actions), rollback
+        # A rollback task is good for one archive, named here by the server, never by the child.
+        self.archive = archive
         self.models = {purpose: frozenset(ids) - {''} for purpose, ids in (models or {}).items()}
         self.budgets = dict(budgets or {})
         self.used = dict.fromkeys(self.budgets, 0)
@@ -90,6 +92,28 @@ async def eligible_user(user_id, *, rollback=False):
     return user
 
 
+def account_active(user, *, rollback=False):
+    """Fork: the part of eligible_user that is read from the account's own row. The memory routes of
+    a task look at the row again with this, inside the transaction that writes."""
+    if not user or user.role not in ('user', 'admin'):
+        return False
+    settings = user.settings.model_dump() if hasattr(user.settings, 'model_dump') else user.settings
+    return rollback or ((settings or {}).get('ui') or {}).get('memory') is not False
+
+
+def direct_model(model):
+    """Fork: a model of the shared list that is one provider connection and nothing more.
+
+    A run on another account may call only these. A router picks another model, a pipe or an
+    agent runs code, a preset brings its own tools and parameters, and a connection an account
+    added itself is not the instance's: none of them is a call whose content stays where the
+    admin put it.
+    """
+    return (isinstance(model, dict) and model.get('owned_by') == 'openai' and model.get('urlIdx') is not None
+            and not any(model.get(key) for key in ('pipe', 'preset', 'router', 'arena', 'agent', 'owner_id'))
+            and not (model.get('info') or {}).get('base_model_id'))
+
+
 def account_summary(schedule):
     """Counts of the last daily run over the other accounts, for the admin page. No ids, no content."""
     users = schedule.get('users')
@@ -124,8 +148,9 @@ def arguments(db, root, port, user_id, config, command, scope, *, memory_type='c
             '--state-dir', str(root), '--user-id', user_id, '--base-url', f'http://127.0.0.1:{int(port)}']
     if command in ('apply', 'rollback'):
         directory = 'proposals' if command == 'apply' else 'archive'
-        return args + (['--proposal', str(artifact_path(root, directory, name)), '--reject-stale'] if command == 'apply'
-                       else ['--archive', str(artifact_path(root, directory, name)), '--yes'])
+        args += (['--proposal', str(artifact_path(root, directory, name)), '--reject-stale'] if command == 'apply'
+                 else ['--archive', str(artifact_path(root, directory, name)), '--yes'])
+        return args + (['--summary', str(summary)] if summary is not None and command == 'rollback' else [])
     if command != 'plan':
         args += ['--model', config['dream_model'], '--digest-model', config['dream_digest_model'],
                  '--fallback-model', config['dream_fallback_model'], '--profile-chars', str(config['dream_profile_chars'])]
@@ -287,10 +312,23 @@ class Dreaming:
                 else:
                     result = {key: data[key] for key in ('kind', 'scope', 'archived_at')}
                     result.update(name=path.name, rows=len(data['rows']))
+                    # Fork: how far the apply and a rollback of it got, and whether the archive
+                    # records the state its apply left (archives from before that do not).
+                    result.update(status=data.get('status'), rollback=data.get('rollback'), checked=bool(data.get('after')))
                 if name:
                     return result
                 results.append(result)
         return sorted(results, key=lambda item: (item.get('created_at') or item.get('archived_at'), item['name']), reverse=True)
+
+    def archive_record(self, user_id, name):
+        data = read_json(artifact_path(self.root, 'archive', name))
+        if not data or data.get('user_id') != user_id:
+            raise FileNotFoundError('Artifact not found')
+        return data
+
+    def mark_archive(self, name, **changes):
+        path = artifact_path(self.root, 'archive', name)
+        dream.mark_archive({**read_json(path), 'path': str(path)}, **changes)
 
     def discard(self, user_id, name):
         with dream.run_lock(self.root):
@@ -305,9 +343,8 @@ class Dreaming:
             if active.get('user_id') != user_id:
                 return {'external': True}
             public = {key: active[key] for key in ('command', 'scope', 'started_at', 'id')}
-            # Fork: the admin sees that another account's profile run is going on, not its log.
-            hidden = active.get('account') and active['command'] == 'profile'
-            public['lines'] = [] if hidden else log_tail(self.root / 'runs' / active['log'])
+            # Fork: the admin sees that a run on another account is going on, not its log.
+            public['lines'] = [] if active.get('account') else log_tail(self.root / 'runs' / active['log'])
             return public
 
     async def status(self, user_id, since_days=None):
@@ -368,6 +405,10 @@ class Dreaming:
                 artifact = await asyncio.to_thread(self.artifacts, user_id, 'proposals' if command == 'apply' else 'archive', options['name'])
                 if artifact.get('stale'):
                     raise ValueError('Proposal is stale')
+                if owner and not artifact.get('checked'):
+                    # Without the state its apply left, nothing can tell whether the memories are still
+                    # what that apply made them. Such an archive is rolled back by its own account only.
+                    raise ValueError('This archive does not record the state it left; only its own account can roll it back')
                 jobs = [(command, artifact['scope'], options)]
             ready = asyncio.get_running_loop().create_future()
             self.task = asyncio.create_task(self.batch(lock, user_id, jobs, config, scheduled_date, ready,
@@ -386,16 +427,20 @@ class Dreaming:
             runs = self.root / 'runs'
             runs.mkdir(mode=0o700, exist_ok=True)
             for command, scope, options in jobs:
-                args = arguments(self.db, self.root, self.port, user_id, config, command, scope, **options)
+                # Fork: counts of a rollback of another account, in place of its log (owner only).
+                outcome = runs / f'{time.time_ns()}-summary.json' if owner else None
+                args = arguments(self.db, self.root, self.port, user_id, config, command, scope, **options,
+                                 **({'summary': outcome} if owner else {}))
                 token = uuid4().hex
                 filename = f'{time.time_ns()}-{command}-{scope}.log'
                 record = dict(command=command, scope=scope, started_at=time.time(), id=token, log=filename, user_id=user_id)
                 env = child_env(OWUI_DREAM_LOCK_FD=str(lock.fileno()), OWUI_DB=str(self.db))
                 if owner:
-                    # Fork: a rollback of someone else's account. The admin sees and can stop it; the
-                    # child may ask for that account's vector index to be rebuilt and for nothing else.
+                    # Fork: a rollback of someone else's account. The admin sees and can stop it. The
+                    # child may ask the server to restore this one archive and to rebuild that
+                    # account's vector index, and nothing else.
                     record.update(user_id=owner, account=user_id)
-                    task = Task(user_id, ('reset',), rollback=True)
+                    task = Task(user_id, ('rollback', 'reset'), rollback=True, archive=options['name'])
                     env[TASK_ENV] = self.issue(task)
                 with (runs / filename).open('ab') as output:
                     self.process = await asyncio.create_subprocess_exec(*args, env=env, pass_fds=(lock.fileno(),),
@@ -414,8 +459,12 @@ class Dreaming:
                         await asyncio.wait_for(self.process.wait(), 0.5)
                     except asyncio.TimeoutError:
                         continue
-                write_json(self.root / 'last.json', {**record, 'exit_code': self.process.returncode,
-                                                     'finished_at': time.time(), 'lines': log_tail(runs / filename)})
+                last = {**record, 'exit_code': self.process.returncode, 'finished_at': time.time(),
+                        'lines': log_tail(runs / filename)}
+                if owner:
+                    last.update(lines=[], outcome=read_json(outcome, {}) or {})
+                    outcome.unlink(missing_ok=True)
+                write_json(self.root / 'last.json', last)
                 if command == 'apply' and self.process.returncode == 0:
                     # An applied proposal is spent: its record is the archive it left behind.
                     applied = artifact_path(self.root, 'proposals', options['name'])
@@ -480,7 +529,9 @@ class Dreaming:
         only until the child exits.
         """
         calls = config['schedule_user_max_calls']
-        task = Task(user_id, ('model', 'update'), budgets={'digest': calls, 'fold': FOLD_CALLS}, models={
+        # 'reset' rebuilds the account's own vector index: what a run does when the rows of an apply are
+        # written and the index did not follow.
+        task = Task(user_id, ('model', 'update', 'reset'), budgets={'digest': calls, 'fold': FOLD_CALLS}, models={
             'digest': {config['dream_digest_model'] or config['dream_model'], config['dream_fallback_model']},
             'fold': {config['dream_model']},
         })
@@ -509,6 +560,8 @@ class Dreaming:
             counts = read_json(summary, {}) or {}
             entry.update(ok=self.process.returncode == 0, exit_code=self.process.returncode,
                          chats=int(counts.get('digested') or 0), applied=bool(counts.get('applied')))
+            if counts.get('index_pending'):
+                entry['index_pending'] = True
             if counts.get('proposal'):
                 # Nobody reviews the proposal of another account; its record is the archive.
                 written = artifact_path(self.root, 'proposals', counts['proposal'])
