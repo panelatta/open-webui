@@ -237,20 +237,27 @@ def test_a_turn_in_a_shared_conversation_takes_nothing_of_the_callers_own():
 
 def test_the_model_is_sent_a_shared_conversation_as_its_readers_see_it():
     reasoning = {'type': 'reasoning', 'id': 'r', 'encrypted_content': 'opaque-but-needed', 'summary': []}
+    checkpoint = {'type': 'open_webui:context_compaction', 'call_id': 'k', 'summary': 'what was said so far', 'status': 'completed'}
     stored = {
         'id': 'a', 'role': 'assistant', 'model': 'public', 'usage': {'total': 3}, 'meta': {'task_id': 't'},
-        'content': f'answer <memory_context>{CANARY}</memory_context>', 'contextSummary': CANARY, 'context_summary': CANARY,
+        'content': f'answer <memory_context>{CANARY}</memory_context>', 'contextSummary': 'what was said so far',
         'output': [*call('h', 'recall_memories', hidden=True), *call('b', 'bio'), *call('c', 'execute_code', text='2'), reasoning,
-                   {'type': 'function_call_output', 'call_id': 'orphan', 'output': [{'type': 'input_text', 'text': CANARY}]}, 'junk'],
+                   {'type': 'function_call_output', 'call_id': 'orphan', 'output': [{'type': 'input_text', 'text': CANARY}]},
+                   {'type': 'mcp_call', 'id': 'm', 'output': CANARY}, {'type': 'file_search_call', 'results': [CANARY]},
+                   {'type': 'something_new', 'text': CANARY}, checkpoint, 'junk'],
     }
     before = json.dumps(stored)
     safe = chat_privacy.replay_safe_message(stored, SHARED_CHAT_TOOL_NAMES)
     assert json.dumps(stored) == before
-    assert set(safe) == {'id', 'role', 'model', 'usage', 'meta', 'content', 'output'}
-    # Kept items are the stored ones, whole: the provider needs them as they were.
-    assert safe['output'] == [stored['output'][4], stored['output'][5], reasoning]
+    # The summary of earlier context stays: it is made from this same view, and a copy is never compacted by hand.
+    assert set(safe) == {'id', 'role', 'model', 'usage', 'meta', 'content', 'output', 'contextSummary'}
+    # Kept items are the stored ones, whole (the provider needs them as they were); every other type goes.
+    assert safe['output'] == [stored['output'][4], stored['output'][5], reasoning, checkpoint]
     assert CANARY not in safe['content'] and safe['content'].startswith('answer ')
-    assert [i.get('call_id') for i in chat_privacy.replay_safe_message(stored)['output']] == [None]  # no tool calls at all
+    assert [i['type'] for i in chat_privacy.replay_safe_message(stored)['output']] == ['reasoning', 'open_webui:context_compaction']
+    parts = chat_privacy.replay_safe_message({'role': 'user', 'content': [
+        {'type': 'text', 'text': f'see <memory_context>{CANARY}</memory_context>'}, {'type': 'image_url', 'image_url': {'url': 'data:x'}}]})
+    assert CANARY not in json.dumps(parts) and parts['content'][1] == {'type': 'image_url', 'image_url': {'url': 'data:x'}}
     assert chat_privacy.replay_safe_message('text') == 'text'
 
 

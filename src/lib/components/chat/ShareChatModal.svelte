@@ -35,6 +35,20 @@
 	$: collaborative = chat?.meta?.collaborative === true;
 	$: needsCopy = shareMode === 'continue' && !collaborative;
 	let creatingCopy = false;
+	// While a copy is being prepared, the list of people is a draft for the copy. What this chat is
+	// shared with is kept aside and comes back, unsaved, when the mode is switched back.
+	let ownGrants: any[] | null = null;
+
+	const changeShareMode = async () => {
+		if (chat?.meta?.collaborative === true) return saveAccessGrants();
+		if (shareMode === 'continue') {
+			ownGrants = accessGrants;
+			accessGrants = [...accessGrants];
+		} else if (ownGrants) {
+			accessGrants = ownGrants;
+			ownGrants = null;
+		}
+	};
 
 	const createCopy = async () => {
 		if (creatingCopy) return;
@@ -150,6 +164,7 @@
 				chat = null;
 				accessGrants = [];
 			}
+			ownGrants = null;
 		})();
 	}
 </script>
@@ -226,7 +241,7 @@
 								<select
 									class="bg-transparent text-xs outline-none pr-5"
 									bind:value={shareMode}
-									on:change={saveAccessGrants}
+									on:change={changeShareMode}
 								>
 									<option value={null}>{$i18n.t('Clone only')}</option>
 									<option value="continue">{$i18n.t('Allow replies')}</option>

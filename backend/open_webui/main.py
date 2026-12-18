@@ -1378,6 +1378,14 @@ async def chat_completion(
         if not isinstance(model_controls, dict):
             raise HTTPException(400, 'Model control options must be keyed by model.')
         model_controls = {} if form_data.get('automation_id') else model_controls
+        if request_params:
+            # Fork: parameters the caller set for themselves (a system prompt of their own, tool definitions,
+            # provider options) are not taken into a conversation others read and take turns in. The
+            # model's own parameters apply; so does the choice among its control options, kept above.
+            from open_webui.utils.memory_system.collaboration import private_context_allowed
+
+            if not await private_context_allowed(form_data.get('chat_id'), user.id):
+                request_params = {}
         if missing_base_model and model_controls.get(model_id):
             raise HTTPException(400, 'Model control options cannot be applied to the fallback model.')
         if model_info_params or request_params:
@@ -1977,6 +1985,14 @@ async def chat_completion(
                         request, user, metadata, form_data.get('machine_id'), requested_directory
                     )
                 if model.get('agent'):
+                    # Fork: an agent run keeps and resumes a history of its own, outside the path that
+                    # holds a shared conversation to its rules.
+                    from open_webui.utils.memory_system.collaboration import private_context_allowed
+
+                    if not await private_context_allowed(metadata.get('chat_id'), user.id):
+                        raise HTTPException(
+                            status_code=400, detail='Agents are not available in a conversation others can reply in.'
+                        )
                     from open_webui.utils.agents.runner import run as run_agent
 
                     response = await run_agent(request, form_data, user, metadata, model)
