@@ -293,6 +293,30 @@ def shareable_chat(chat, keep_calls: frozenset = frozenset()) -> dict:
     return result
 
 
+def replay_safe_message(message, keep_calls: frozenset = frozenset()):
+    """A stored message as it may be sent to the model of whoever takes the next turn in a conversation
+    that is not theirs alone. Unlike the projection for readers this keeps the stored items whole (the
+    provider needs them as they were), and only leaves out what must not travel: hidden items, the calls
+    and results of every tool not named in `keep_calls`, tool blocks and memory contexts in the plain
+    text, and the summary of earlier context.
+    """
+    if not isinstance(message, dict):
+        return message
+    safe = {key: value for key, value in message.items() if key not in ('contextSummary', 'context_summary')}
+    if isinstance(message.get('content'), str):
+        safe['content'] = shareable_text(message['content'])
+    if isinstance(message.get('output'), list):
+        kept_calls = _kept_call_ids(message['output'], keep_calls)
+        safe['output'] = [
+            item
+            for item in message['output']
+            if isinstance(item, dict)
+            and not item.get('hidden')
+            and (item.get('type') not in ('function_call', 'function_call_output') or item.get('call_id') in kept_calls)
+        ]
+    return safe
+
+
 # Live events that say nothing but that something happened.
 _PLAIN_EVENTS = frozenset({'chat:active', 'chat:tasks:cancel'})
 
@@ -314,7 +338,10 @@ def shareable_event(event, keep_calls: frozenset = frozenset()) -> dict | None:
             payload['content'] = shareable_text(data['content'])
         if isinstance(data.get('output'), list):
             kept_calls = _kept_call_ids(data['output'], keep_calls)
-            payload['output'] = [item for item in (_output_item(entry, kept_calls) for entry in data['output']) if item]
+            output = [item for item in (_output_item(entry, kept_calls) for entry in data['output']) if item]
+            # An empty list would still replace the text on the page; nothing kept means nothing sent.
+            if output:
+                payload['output'] = output
         if isinstance(data.get('sources'), list):
             payload['sources'] = [source for source in map(_source, data['sources']) if source]
         if data.get('error'):
@@ -335,7 +362,7 @@ def shareable_event(event, keep_calls: frozenset = frozenset()) -> dict | None:
         }
         return {'type': kind, 'data': {**_scalars(data, ('currentId',)), 'messages': messages}}
     if kind == 'chat:message:error':
-        return {'type': kind, 'data': {'content': ERROR_TEXT}}
+        return {'type': kind, 'data': {'error': {'content': ERROR_TEXT}}}
     if kind == 'chat:message:follow_ups' and isinstance(data, dict):
         return {'type': kind, 'data': {'follow_ups': _strings(data.get('follow_ups'))}}
     return None

@@ -292,6 +292,18 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             for shared_chat in shared_chats
             if ENABLE_CHAT_COLLABORATION and shared_chat.share_mode == 'continue'
         ]
+        if continue_shared:
+            # Fork: searched live only if it is a collaborative copy; any other conversation with such a
+            # share row is searched as its snapshot, like every link share.
+            continue_shared = list(
+                (
+                    await db.execute(
+                        select(Chat.id).where(
+                            Chat.id.in_(continue_shared), Chat.meta['collaborative'].as_boolean().is_(True)
+                        )
+                    )
+                ).scalars()
+            )
         live_access = or_(Chat.user_id == user.id, Chat.folder_id.in_(folder_map), Chat.id.in_(continue_shared))
         live_ids = select(Chat.id).where(live_access)
         rank = (

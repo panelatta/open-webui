@@ -3498,6 +3498,21 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if not isinstance(metadata.get('chat_id'), str):
         metadata['chat_id'] = ''
 
+    # Fork: a turn in a conversation that is not the caller's own, or that several accounts write in, takes
+    # nothing of the caller's own with it and is shown nothing private that the conversation may hold.
+    # Settled here, before anything is resolved; see utils/memory_system/collaboration.py.
+    from open_webui.utils.chat_privacy import replay_safe_message
+    from open_webui.utils.memory_system.collaboration import (
+        SHARED_CHAT_TOOL_NAMES,
+        private_context_allowed,
+        without_personal_request_parts,
+    )
+
+    private_context = await private_context_allowed(metadata['chat_id'], getattr(user, 'id', None))
+    if not private_context:
+        payload_tools = None
+        without_personal_request_parts(form_data, metadata)
+
     # Pipeline Inlet -> Filter Inlet -> Chat Memory -> Chat Web Search -> Chat Image Generation
     # -> Chat Code Interpreter (Form Data Update) -> (Default) Chat Tools Function Calling
     # -> Chat Files
@@ -3583,6 +3598,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 if regenerated_message and (regenerated_message.get('content') or regenerated_message.get('output')):
                     db_messages.append({k: v for k, v in regenerated_message.items() if k in MESSAGE_REPLAY_KEYS})
 
+            if not private_context:
+                # Fork: whatever the stored conversation holds, the model gets it as its readers do.
+                db_messages = [replay_safe_message(message, SHARED_CHAT_TOOL_NAMES) for message in db_messages]
             system_message = get_system_message(form_data.get('messages', []))
             form_data['messages'] = [system_message, *db_messages] if system_message else db_messages
 
@@ -3752,11 +3770,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # Uses lightweight column query — only fetches folder_id, not the full chat JSON blob
     chat_id = metadata.get('chat_id', None)
     folder_id = None
-    if user and is_saved_chat_id(chat_id):
+    # Fork: a folder's prompt and files are its owner's; not in a conversation others take turns in.
+    if user and private_context and is_saved_chat_id(chat_id):
         folder_id = await Chats.get_chat_folder_id(chat_id, user.id)
 
     # Fallback: use folder_id from metadata (temporary chats have no DB record)
-    if not folder_id:
+    if not folder_id and private_context:
         folder_id = metadata.get('folder_id', None)
 
     if folder_id and user:
@@ -3966,6 +3985,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         [message for message in form_data.get('messages', []) if message.get('role') == 'user']
     )
     activated_skill_ids = set(form_data.pop('skill_ids', None) or []) | mentioned_skill_ids
+    if not private_context:
+        # Fork: only the skills the model itself is configured with; none the caller picked or named.
+        mentioned_skill_ids = activated_skill_ids = set()
     skill_ids = sorted(activated_skill_ids | set(model.get('info', {}).get('meta', {}).get('skillIds', [])))
     if payload_tools is None and await Config.get('skills.lazy_loading.enable', False):
         activated_skill_ids = mentioned_skill_ids
@@ -4490,9 +4512,6 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         initial_output.extend(await preload_memory(request, form_data['messages'], user, model))
     # Fork: hidden context about the caller (which skills and knowledge they have) stays out of a
     # conversation that others read.
-    from open_webui.utils.memory_system.collaboration import private_context_allowed
-
-    private_context = await private_context_allowed(metadata.get('chat_id'), getattr(user, 'id', None))
     for name, manifest in manifests.items() if private_context else ():
         if get_last_tool_result(form_data['messages'], name) != manifest:
             initial_output.extend(hidden_tool_result(name, manifest))

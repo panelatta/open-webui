@@ -35,11 +35,6 @@
 	$: collaborative = chat?.meta?.collaborative === true;
 	$: needsCopy = shareMode === 'continue' && !collaborative;
 	let creatingCopy = false;
-	// Choosing people saves a link share of this chat at once. If that happened only on the way to a copy,
-	// it is taken back when the copy is made, so that this chat is left as it was found.
-	let sharedBeforeOpen = false;
-	let openedFor: string | null = null;
-	$: if (!show) openedFor = null;
 
 	const createCopy = async () => {
 		if (creatingCopy) return;
@@ -51,9 +46,6 @@
 				accessGrants,
 				$i18n.t('{{TITLE}} (shared copy)', { TITLE: chat?.title ?? '' })
 			);
-			if (!sharedBeforeOpen && chat?.share_id) {
-				await deleteSharedChatById(localStorage.token, chatId).catch(() => null);
-			}
 			toast.success($i18n.t('Shared copy created. Replies happen there.'));
 			show = false;
 			await goto(`/c/${copy.id}`);
@@ -149,10 +141,6 @@
 		(async () => {
 			if (chatId) {
 				const _chat = await getChatById(localStorage.token, chatId);
-				if (openedFor !== chatId) {
-					openedFor = chatId;
-					sharedBeforeOpen = !!_chat?.share_id;
-				}
 				if (isDifferentChat(_chat)) {
 					chat = _chat;
 				}
@@ -211,7 +199,7 @@
 					{#if needsCopy}
 						<p class="mb-3 text-xs text-base-500">
 							{$i18n.t(
-								'Others reply in a copy of this chat, not in the chat itself. The copy holds what is visible here, and nobody’s memory is used in it.'
+								'Others reply in a copy of this chat, not in the chat itself. The copy holds what is visible here, and nobody’s memory is used in it. Choose who can reply, then create the copy; how this chat is shared does not change.'
 							)}
 						</p>
 					{:else if shareMode === 'continue'}
@@ -231,7 +219,7 @@
 							$user?.role === 'admin'}
 						onChange={saveAccessGrants}
 					>
-						{#if accessGrants.length > 0}
+						{#if $config?.features?.enable_chat_collaboration || shareMode === 'continue'}
 							<label class="flex w-full items-center justify-between mt-3 mb-1 text-xs">
 								<span>{$i18n.t('Sharing mode')}</span>
 								<select

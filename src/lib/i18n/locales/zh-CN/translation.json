@@ -16,7 +16,7 @@
 	"Let users decide whether to use an authenticator": "普通用户可自行决定是否使用验证器",
 	"Nobody’s memory is used in this chat.": "这个对话不使用任何人的记忆。",
 	"Optional. Once it is set up, signing in with your password also asks for a code.": "可选。设置后，用密码登录时还需要输入验证码。",
-	"Others reply in a copy of this chat, not in the chat itself. The copy holds what is visible here, and nobody’s memory is used in it.": "别人是在这个对话的副本里回复，而不是在这个对话里。副本只包含这里看得到的内容，其中不使用任何人的记忆。",
+	"Others reply in a copy of this chat, not in the chat itself. The copy holds what is visible here, and nobody’s memory is used in it. Choose who can reply, then create the copy; how this chat is shared does not change.": "别人是在这个对话的副本里回复，而不是在这个对话里。副本只包含这里看得到的内容，其中不使用任何人的记忆。先选好谁可以回复，再创建副本；这个对话本身的分享状态不变。",
 	"Safety-check fallback models": "安全检查兜底模型",
 	"Set up": "设置",
 	"Shared copy created. Replies happen there.": "已创建协作副本，之后的回复都在副本里进行。",

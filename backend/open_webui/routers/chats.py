@@ -49,14 +49,8 @@ from open_webui.models.chats import (
 )
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
-from open_webui.models.shared_chats import (
-    ChatShareMode,
-    ShareChatForm,
-    SharedChatResponse,
-    SharedChats,
-    effective_share_mode,
-)
-from open_webui.utils.memory_system.collaboration import SHARED_CHAT_TOOL_NAMES, collaborative_meta, is_collaborative
+from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
+from open_webui.utils.memory_system.collaboration import SHARED_CHAT_TOOL_NAMES, is_collaborative, is_collaborative_copy
 from open_webui.utils.memory_system.history import invalidate_corpus
 from open_webui.utils.memory_system.scope import is_memory_excluded
 from open_webui.models.tags import TagModel, Tags, get_tag_id
@@ -1478,10 +1472,13 @@ async def get_shared_chat_by_id(
         if await is_open_shared_chat(shared, db=db) or (
             user is not None and await can_read_shared_chat(user, shared, db=db)
         ):
+            # Fork: live only for a collaborative copy; a share row in continue mode on any other
+            # conversation is a snapshot like the rest, for its owner too.
             live = (
                 ENABLE_CHAT_COLLABORATION
                 and shared.chat.get('share_mode') == 'continue'
                 and user is not None
+                and await is_collaborative_copy(shared.chat_id)
                 and await Chats.has_chat_access(shared.chat_id, user, db=db, permission='write')
             )
             chat = (
@@ -1492,7 +1489,7 @@ async def get_shared_chat_by_id(
             if chat:
                 data = await shared_chat_response(chat, user, db=db)
                 data['write_access'] = live
-                data['chat']['share_mode'] = effective_share_mode(shared.chat.get('share_mode'))
+                data['chat']['share_mode'] = 'continue' if live else None
                 return data
 
         raise HTTPException(
@@ -2329,6 +2326,7 @@ async def clone_shared_chat_by_id(
         ENABLE_CHAT_COLLABORATION
         and shared
         and shared.chat.get('share_mode') == 'continue'
+        and await is_collaborative_copy(shared.chat_id)
         and await can_read_shared_chat(user, shared, db=db)
     ):
         chat = await Chats.get_chat_by_id(shared.chat_id, db=db)
@@ -2522,41 +2520,49 @@ async def create_collaborative_copy(
     copied['title'] = (form_data.title or '').strip() or f'Copy of {chat.title}'
     chats = await Chats.import_chats(
         user.id,
-        [
-            ChatImportForm(
-                **{
-                    'chat': copied,
-                    'meta': collaborative_meta(chat.id),
-                    'variables': {},
-                    'pinned': False,
-                    'folder_id': None,
-                }
-            )
-        ],
+        [ChatImportForm(**{'chat': copied, 'meta': {}, 'variables': {}, 'pinned': False, 'folder_id': None})],
         db=db,
+        collaboration_source=chat.id,
     )
     if not chats or not is_collaborative(chats[0].meta):
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
-    copy = chats[0]
-    shared = await SharedChats.create(copy.id, user.id, db=db, share_mode='continue')
-    if not shared:
+    copy_id = chats[0].id
+    # The steps below each commit on their own (the helpers open their own sessions). They are ordered so
+    # that the copy opens to others only with the last write, and a failure before that takes the
+    # copy back whole: nobody else has seen it. Should even that fail, what is left is a conversation
+    # of the owner's own that no one else can reach.
+    try:
+        shared = await SharedChats.create(copy_id, user.id, db=db, share_mode='continue')
+        if not shared or shared.chat.get('share_mode') != 'continue':
+            raise RuntimeError('the share of the copy was not created in continue mode')
+        if not await Chats.update_chat_share_id_by_id(copy_id, shared.id, db=db):
+            raise RuntimeError('the copy could not be linked to its share')
+        await AccessGrants.set_access_grants('shared_chat', copy_id, grants, db=db)
+    except Exception:
+        log.exception('Could not share the collaborative copy %s of %s; removing it', copy_id, chat.id)
+        try:
+            await AccessGrants.set_access_grants('shared_chat', copy_id, [])
+            await SharedChats.delete_by_chat_id(copy_id)
+            await Chats.delete_chat_by_id(copy_id)
+        except Exception:
+            log.exception('Could not remove the unshared collaborative copy %s', copy_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
-    copy = await Chats.update_chat_share_id_by_id(copy.id, shared.id, db=db)
-    if not copy:
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
-    await AccessGrants.set_access_grants('shared_chat', copy.id, grants, db=db)
-    from open_webui.socket.main import refresh_chat_access
+    # Done and committed; telling others about it must not turn that into a failure.
+    try:
+        from open_webui.socket.main import refresh_chat_access
 
-    await refresh_chat_access(copy.id)
-    await publish_event(
-        request,
-        EVENTS.CHAT_SHARED,
-        actor=user,
-        subject_id=copy.id,
-        data={'share_id': shared.id, 'collaborative_copy_of': chat.id},
-    )
-    invalidate_corpus(user.id)
-    return await chat_response(copy, db=db)
+        await refresh_chat_access(copy_id)
+        await publish_event(
+            request,
+            EVENTS.CHAT_SHARED,
+            actor=user,
+            subject_id=copy_id,
+            data={'share_id': shared.id, 'collaborative_copy_of': chat.id},
+        )
+        invalidate_corpus(user.id)
+    except Exception:
+        log.exception('The collaborative copy %s was made; announcing it failed', copy_id)
+    return await chat_response(await Chats.get_chat_by_id(copy_id, db=db), db=db)
 
 
 # Delete shared chat

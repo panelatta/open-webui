@@ -16,7 +16,7 @@
 	"Let users decide whether to use an authenticator": "",
 	"Nobody’s memory is used in this chat.": "",
 	"Optional. Once it is set up, signing in with your password also asks for a code.": "",
-	"Others reply in a copy of this chat, not in the chat itself. The copy holds what is visible here, and nobody’s memory is used in it.": "",
+	"Others reply in a copy of this chat, not in the chat itself. The copy holds what is visible here, and nobody’s memory is used in it. Choose who can reply, then create the copy; how this chat is shared does not change.": "",
 	"Safety-check fallback models": "",
 	"Set up": "",
 	"Shared copy created. Replies happen there.": "",

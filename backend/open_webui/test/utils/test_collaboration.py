@@ -69,6 +69,14 @@ async def test_private_context_is_refused_when_ownership_cannot_be_read(monkeypa
     monkeypatch.setattr(db_module, 'AsyncSessionLocal', lambda: (_ for _ in ()).throw(RuntimeError('database is locked')))
     assert await collaboration.private_context_allowed('own', 'owner') is False
     assert await collaboration.chat_is_collaborative('own') is True
+    assert await collaboration.is_collaborative_copy('copy') is False
+
+
+@pytest.mark.anyio
+async def test_two_questions_about_a_copy_err_on_opposite_sides(chats):
+    # Whether to send others a projection: yes when unsure. Whether it is open to others: no when unsure.
+    assert [await collaboration.chat_is_collaborative(c) for c in ('own', 'copy', 'no-such-chat')] == [False, True, True]
+    assert [await collaboration.is_collaborative_copy(c) for c in ('own', 'copy', 'no-such-chat')] == [False, True, False]
 
 
 @pytest.mark.anyio
@@ -134,10 +142,8 @@ def test_a_share_others_can_reply_in_needs_a_collaborative_copy_and_the_switch(m
     assert shared_chats.allowed_share_mode('continue', {}) is None
     assert shared_chats.allowed_share_mode('continue', None) is None
     assert shared_chats.allowed_share_mode(None, collaborative_meta()) is None
-    assert shared_chats.effective_share_mode('continue') == 'continue'
     monkeypatch.setattr(shared_chats, 'ENABLE_CHAT_COLLABORATION', False)
     assert shared_chats.allowed_share_mode('continue', collaborative_meta()) is None
-    assert shared_chats.effective_share_mode('continue') is None
 
 
 def call(call_id, name, text=CANARY, hidden=False):
@@ -195,7 +201,12 @@ def test_live_events_for_others_are_the_same_projection():
     assert CANARY not in json.dumps(shared) and shared['data']['currentId'] == 'a1' and set(shared['data']['messages']) == {'u1', 'a1'}
 
     assert chat_privacy.shareable_event({'type': 'chat:active', 'data': {'active': False, 'x': CANARY}}, keep) == {'type': 'chat:active', 'data': {'active': False}}
-    assert chat_privacy.shareable_event({'type': 'chat:message:error', 'data': {'error': {'content': CANARY}}}, keep)['data'] == {'content': chat_privacy.ERROR_TEXT}
+    assert chat_privacy.shareable_event({'type': 'chat:message:error', 'data': {'error': {'content': CANARY}}}, keep)['data'] == {
+        'error': {'content': chat_privacy.ERROR_TEXT}
+    }
+    # Nothing kept of the output: no empty list is sent, which the page would take for "no text".
+    only_private = {'type': 'chat:completion', 'data': {'content': 'text so far', 'output': call('z', 'bio')}}
+    assert chat_privacy.shareable_event(only_private, keep)['data'] == {'content': 'text so far'}
     assert chat_privacy.shareable_event({'type': 'source', 'data': {'source': {'name': 'n'}, 'document': [CANARY], 'metadata': [{'source': 'memory'}]}}, keep) is None
     for dropped in ('status', 'embeds', 'chat:title', 'something:new'):
         assert chat_privacy.shareable_event({'type': dropped, 'data': {'description': CANARY}}, keep) is None
@@ -206,3 +217,49 @@ def test_meta_of_a_copy_marks_it_for_good():
     meta = collaborative_meta('source')
     assert collaboration.is_collaborative(meta) and meta['memory_excluded'] is True and meta['collaboration_source'] == 'source'
     assert not collaboration.is_collaborative({'collaborative': 'true'}) and not collaboration.is_collaborative(None)
+
+
+def test_a_turn_in_a_shared_conversation_takes_nothing_of_the_callers_own():
+    form = {
+        'model': 'public', 'tools': [{'type': 'function', 'name': 'mine'}], 'tool_ids': ['my-tool', 'server:mcp:mine'],
+        'tool_servers': [{'url': 'http://mine'}], 'machine_id': 'my-machine', 'terminal_id': 'old', 'skill_ids': ['my-skill'],
+        'files': [{'id': 'attached-on-purpose'}],
+        'messages': [{'role': 'system', 'content': CANARY}, {'role': 'user', 'content': 'hello'}, 'not a message'],
+    }
+    metadata = {'tool_ids': ['my-tool'], 'tool_servers': [{'url': 'http://mine'}], 'filter_ids': ['my-filter'], 'machine_id': 'my-machine',
+                'chat_context': {'mentioned_skill_ids': ['my-skill'], 'other': 1}, 'chat_id': 'copy', 'features': {'memory': True}}
+    collaboration.without_personal_request_parts(form, metadata)
+    assert form == {'model': 'public', 'files': [{'id': 'attached-on-purpose'}], 'messages': [{'role': 'user', 'content': 'hello'}, 'not a message']}
+    assert metadata == {'tool_ids': [], 'tool_servers': [], 'filter_ids': [], 'machine_id': None,
+                        'chat_context': {'mentioned_skill_ids': [], 'other': 1}, 'chat_id': 'copy', 'features': {'memory': True}}
+    collaboration.without_personal_request_parts({}, {})  # nothing to take out is fine
+
+
+def test_the_model_is_sent_a_shared_conversation_as_its_readers_see_it():
+    reasoning = {'type': 'reasoning', 'id': 'r', 'encrypted_content': 'opaque-but-needed', 'summary': []}
+    stored = {
+        'id': 'a', 'role': 'assistant', 'model': 'public', 'usage': {'total': 3}, 'meta': {'task_id': 't'},
+        'content': f'answer <memory_context>{CANARY}</memory_context>', 'contextSummary': CANARY, 'context_summary': CANARY,
+        'output': [*call('h', 'recall_memories', hidden=True), *call('b', 'bio'), *call('c', 'execute_code', text='2'), reasoning,
+                   {'type': 'function_call_output', 'call_id': 'orphan', 'output': [{'type': 'input_text', 'text': CANARY}]}, 'junk'],
+    }
+    before = json.dumps(stored)
+    safe = chat_privacy.replay_safe_message(stored, SHARED_CHAT_TOOL_NAMES)
+    assert json.dumps(stored) == before
+    assert set(safe) == {'id', 'role', 'model', 'usage', 'meta', 'content', 'output'}
+    # Kept items are the stored ones, whole: the provider needs them as they were.
+    assert safe['output'] == [stored['output'][4], stored['output'][5], reasoning]
+    assert CANARY not in safe['content'] and safe['content'].startswith('answer ')
+    assert [i.get('call_id') for i in chat_privacy.replay_safe_message(stored)['output']] == [None]  # no tool calls at all
+    assert chat_privacy.replay_safe_message('text') == 'text'
+
+
+def test_only_the_server_marks_a_copy(monkeypatch):
+    from open_webui.models.chats import ChatImportForm
+
+    form = ChatImportForm(chat={'title': 't', 'history': {'messages': {}}},
+                          meta={'collaborative': True, 'collaboration_source': 'x', 'memory_excluded': True, 'tags': ['a'], 'other': 1})
+    model = Chats._chat_import_form_to_chat_model('owner', form)
+    # An import, a clone or a fork that carries the marks makes an ordinary conversation; its other meta stays.
+    assert model.meta == {'memory_excluded': True, 'other': 1}
+    assert not collaboration.is_collaborative(model.meta)

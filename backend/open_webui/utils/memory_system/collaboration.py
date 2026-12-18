@@ -104,16 +104,58 @@ async def private_context_allowed(chat_id: str | None, user_id: str | None) -> b
     return row is not None and row.user_id == user_id and not is_collaborative(row.meta)
 
 
-async def chat_is_collaborative(chat_id: str | None) -> bool:
-    """Whether a stored conversation is a collaborative copy. Yes when that cannot be established: the
-    callers use the answer to decide whether to send others a projection instead of raw data."""
-    try:
-        from open_webui.internal.db import get_async_db_context
-        from open_webui.models.chats import Chat
-        from sqlalchemy import select
+async def _stored_meta(chat_id):
+    """(found, meta) of a stored conversation."""
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.chats import Chat
+    from sqlalchemy import select
 
-        async with get_async_db_context() as db:
-            return is_collaborative(await db.scalar(select(Chat.meta).where(Chat.id == chat_id)))
+    async with get_async_db_context() as db:
+        row = (await db.execute(select(Chat.meta).where(Chat.id == chat_id))).first()
+    return row is not None, row.meta if row is not None else None
+
+
+async def chat_is_collaborative(chat_id: str | None) -> bool:
+    """Whether others are to be sent a projection of this conversation instead of raw data: yes for a
+    collaborative copy, and yes whenever that cannot be established (no such row, a database error)."""
+    try:
+        found, meta = await _stored_meta(chat_id)
+        return not found or is_collaborative(meta)
     except Exception:
         log.exception('Could not read whether %r is a collaborative conversation', chat_id)
         return True
+
+
+async def is_collaborative_copy(chat_id: str | None) -> bool:
+    """Whether this stored conversation is certainly a collaborative copy: the answer that opens it to
+    others, so no when in doubt."""
+    try:
+        found, meta = await _stored_meta(chat_id)
+        return found and is_collaborative(meta)
+    except Exception:
+        log.exception('Could not read whether %r is a collaborative conversation', chat_id)
+        return False
+
+
+def without_personal_request_parts(form_data: dict, metadata: dict) -> None:
+    """Take out of a turn's request everything that is the caller's own and was not put there for this
+    conversation: tools, tool servers, machines, skills and filters they picked, tool definitions they
+    sent, and their personal system prompt (the page sends it as a system message). What the model itself
+    is configured with is added later and is not touched. Attachments of the message stay: they were
+    put into this conversation on purpose.
+    """
+    for key in ('tools', 'tool_ids', 'tool_servers', 'machine_id', 'terminal_id', 'skill_ids'):
+        form_data.pop(key, None)
+    for key in ('tool_ids', 'tool_servers', 'filter_ids', 'skill_ids'):
+        if metadata.get(key):
+            metadata[key] = []
+    metadata['machine_id'] = None
+    context = metadata.get('chat_context')
+    if isinstance(context, dict) and context.get('mentioned_skill_ids'):
+        context['mentioned_skill_ids'] = []
+    if isinstance(form_data.get('messages'), list):
+        form_data['messages'] = [
+            message
+            for message in form_data['messages']
+            if not (isinstance(message, dict) and message.get('role') == 'system')
+        ]

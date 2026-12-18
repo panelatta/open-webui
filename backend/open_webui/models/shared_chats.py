@@ -22,10 +22,6 @@ def allowed_share_mode(share_mode, meta=None):
     return share_mode if share_mode == 'continue' and ENABLE_CHAT_COLLABORATION and is_collaborative(meta) else None
 
 
-def effective_share_mode(stored):
-    """A stored share mode as it is in force now."""
-    return stored if stored == 'continue' and ENABLE_CHAT_COLLABORATION else None
-
 
 class ShareChatForm(BaseModel):
     share_mode: ChatShareMode = None

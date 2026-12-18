@@ -956,6 +956,7 @@ app.include_router(retrieval.router, prefix='/api/v1/retrieval', tags=['retrieva
 app.include_router(configs.router, prefix='/api/v1/configs', tags=['configs'])
 
 from open_webui.env import UVICORN_WORKERS, REDIS_URL
+from open_webui.env import ENABLE_CHAT_COLLABORATION  # Fork: whether the page offers replies by others
 from open_webui.routers import tether
 
 app.include_router(tether.router, prefix='/api/v1/tether', tags=['tether'])
@@ -2807,6 +2808,7 @@ async def get_app_config(request: Request):
                     'enable_tool_permissions_auto': bool(
                         config.get('chat.tool_permissions.enable') and config.get('chat.tool_permissions.auto.enable')
                     ),
+                    'enable_chat_collaboration': ENABLE_CHAT_COLLABORATION,
                     'enable_web_search': config.get('web.search.enable'),
                     'enable_web_search_confirmation': config.get('web.search.confirmation.enable'),
                     'web_search_confirmation_content': config.get('web.search.confirmation.content'),

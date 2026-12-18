@@ -899,8 +899,14 @@ class ChatTable:
                 'user_id': user_id,
                 'title': self._clean_null_bytes(form_data.chat['title'] if 'title' in form_data.chat else 'New Chat'),
                 'chat': self._clean_null_bytes(form_data.chat),
-                # Tags are stored as links, see import_chats.
-                'meta': {key: value for key, value in (form_data.meta or {}).items() if key != 'tags'},
+                # Tags are stored as links, see import_chats. Fork: the marks of a collaborative copy are
+                # given by the server alone (import_chats, collaboration_source); an import, a clone or
+                # a fork that carries them makes an ordinary conversation.
+                'meta': {
+                    key: value
+                    for key, value in (form_data.meta or {}).items()
+                    if key not in ('tags', 'collaborative', 'collaboration_source')
+                },
                 'variables': form_data.variables or {},
                 'pinned': form_data.pinned,
                 'archived': form_data.archived,
@@ -926,7 +932,11 @@ class ChatTable:
         user_id: str,
         chat_import_forms: list[ChatImportForm],
         db: AsyncSession | None = None,
+        *,
+        collaboration_source: str | None = None,
     ) -> list[ChatModel]:
+        """`collaboration_source` (fork): the conversation these are collaborative copies of. Only the
+        endpoint that makes such a copy passes it; nothing a form says can mark one."""
         await self.require_chat_creation_permission(user_id, db=db)
         async with get_async_db_context(db) as session:
             from open_webui.utils.access_control.folders import has_folder_write_access
@@ -947,6 +957,11 @@ class ChatTable:
                 log.info('Import: cleared %d dangling folder_id(s) for user %s', cleared, user_id)
 
             chats = [self._chat_import_form_to_chat_model(user_id, form_data) for form_data in chat_import_forms]
+            if collaboration_source:
+                from open_webui.utils.memory_system.collaboration import collaborative_meta
+
+                for chat in chats:
+                    chat.meta = {**(chat.meta or {}), **collaborative_meta(collaboration_source)}
             session.add_all(Chat(**{**chat.model_dump(), 'chat': self._without_history(chat.chat)}) for chat in chats)
             await session.flush()
             for chat in chats:
