@@ -7,6 +7,9 @@ ENABLE_KEY = 'memories.personal_context.enable'
 # Fork: conversations of the current folder come first in recent content and in history search.
 FOLDER_PRIORITY_KEY = 'memories.personal_context.folder_priority.enable'
 GUIDANCE_CHAR_LIMIT = 2000
+# Fork: each account may write its own memory guidance. It is kept with the account's other settings,
+# at settings.ui[USER_GUIDANCE_KEY], and replaces the instance guidance for that account.
+USER_GUIDANCE_KEY = 'memoryGuidance'
 
 SYSTEM_KEYS = {
     'enabled': ENABLE_KEY,
@@ -48,6 +51,18 @@ LIMITS = {
     'user_char_limit': (250, 100000),
     'context_char_limit': (250, 20000),
 }
+
+
+def user_guidance_update(value):
+    """What to store for an account's own guidance: the text as written, or None, which clears it."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('Memory guidance must be text')
+    if len(value) > GUIDANCE_CHAR_LIMIT:
+        raise ValueError(f'Memory guidance is limited to {GUIDANCE_CHAR_LIMIT} characters')
+    # A blank text says nothing; stored as absent, so the account is back on the instance guidance.
+    return value if value.strip() else None
 
 
 def system_config_updates(fields: dict) -> dict:

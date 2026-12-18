@@ -13,6 +13,7 @@
 	import MemoryModal from './Personalization/MemoryModal.svelte';
 	import { deleteMemoriesByUserId, deleteMemoryById, getMemories } from '$lib/apis/memories';
 	import { toast } from 'svelte-sonner';
+	import UserSettingField from './UserSettingField.svelte';
 	import UserSettingRow from './UserSettingRow.svelte';
 	import UserSettingSection from './UserSettingSection.svelte';
 	import ChevronDown from '$lib/components/icons/ChevronDown.svelte';
@@ -39,6 +40,28 @@
 	let query = '';
 	const actionButtonClass =
 		'shrink-0 text-xs text-base-500 transition-colors hover:text-base-900 dark:text-base-500 dark:hover:text-base-0';
+
+	// Fork: what this account wants saved to memory without asking; empty means the instance default.
+	// The limit is GUIDANCE_CHAR_LIMIT on the server, which refuses a longer text.
+	const GUIDANCE_LIMIT = 2000;
+	const guidanceTextareaClass =
+		'w-full resize-y rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs text-base-700 outline-hidden transition-colors placeholder:text-base-300 focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:placeholder:text-base-700 dark:focus:border-blue-500';
+	let memoryGuidance = '';
+	let savedMemoryGuidance = '';
+	let guidanceSaving: Promise<void> | null = null;
+
+	const saveMemoryGuidance = () => {
+		// Leaving the box and pressing Save can both ask for the same save; the second waits for the first.
+		guidanceSaving ??= (async () => {
+			const value = memoryGuidance;
+			if (value === savedMemoryGuidance) return;
+			await saveSettings({ memoryGuidance: value.trim() ? value : null });
+			savedMemoryGuidance = value;
+		})().finally(() => {
+			guidanceSaving = null;
+		});
+		return guidanceSaving;
+	};
 
 	type Memory = {
 		id: string;
@@ -98,6 +121,8 @@
 
 	onMount(async () => {
 		enableMemory = $settings?.memory ?? $config?.features?.enable_memories ?? false;
+		memoryGuidance = savedMemoryGuidance =
+			typeof $settings?.memoryGuidance === 'string' ? $settings.memoryGuidance : '';
 		await loadMemories();
 	});
 </script>
@@ -105,8 +130,13 @@
 <form
 	id="tab-personalization"
 	class="flex flex-col h-full justify-between text-sm"
-	on:submit|preventDefault={() => {
-		dispatch('save');
+	on:submit|preventDefault={async () => {
+		try {
+			await saveMemoryGuidance();
+			dispatch('save');
+		} catch {
+			// The settings modal displays the save error; do not report success.
+		}
 	}}
 >
 	<h2 class="text-sm font-medium text-base-900 dark:text-base-0 mb-4">
@@ -142,6 +172,24 @@
 			</UserSettingRow>
 
 			{#if enableMemory}
+				<UserSettingField
+					label={$i18n.t('settings.personal.personalization.memoryGuidance.label')}
+					description={$i18n.t('settings.personal.personalization.memoryGuidance.description')}
+					forId="personal-memory-guidance"
+				>
+					<textarea
+						id="personal-memory-guidance"
+						class={guidanceTextareaClass}
+						rows="4"
+						maxlength={GUIDANCE_LIMIT}
+						bind:value={memoryGuidance}
+						on:blur={() => {
+							// The settings modal displays a save error.
+							saveMemoryGuidance().catch(() => {});
+						}}
+					></textarea>
+				</UserSettingField>
+
 				<div>
 					<div class="mb-1 flex items-center">
 						<div class="text-xs text-base-600 dark:text-base-400">
