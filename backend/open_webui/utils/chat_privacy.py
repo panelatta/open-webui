@@ -139,16 +139,24 @@ def _source(source) -> dict | None:
         return None
     documents = source.get('document') if isinstance(source.get('document'), list) else []
     metadata = source.get('metadata') if isinstance(source.get('metadata'), list) else []
-    kept_documents, kept_metadata = [], []
+    # The numbers a reply cites its documents by run across the whole conversation and are saved per
+    # document; they stay with the documents that are kept (0 where none was saved: the page numbers it itself).
+    numbers = source.get('citation_ids') if isinstance(source.get('citation_ids'), list) else None
+    kept_documents, kept_metadata, kept_numbers = [], [], []
     for index, meta in enumerate(metadata):
         if not isinstance(meta, dict) or not (_is_web(meta.get('source')) or _is_web(meta.get('url'))):
             continue
         document = documents[index] if index < len(documents) else ''
         kept_documents.append(document if isinstance(document, str) else '')
         kept_metadata.append(_scalars(meta, ('source', 'url', 'name', 'title')))
+        number = numbers[index] if numbers is not None and index < len(numbers) else 0
+        kept_numbers.append(number if type(number) is int and number > 0 else 0)
     if not kept_metadata:
         return None
-    return {'source': _scalars(origin, ('name', 'url', 'id', 'type')), 'document': kept_documents, 'metadata': kept_metadata}
+    result = {'source': _scalars(origin, ('name', 'url', 'id', 'type')), 'document': kept_documents, 'metadata': kept_metadata}
+    if numbers is not None:
+        result['citation_ids'] = kept_numbers
+    return result
 
 
 def _content(content):
@@ -207,19 +215,19 @@ def shareable_message(message) -> dict | None:
 def shareable_chat(chat) -> dict:
     """The part of a conversation's stored ``chat`` object that a share may hold. Returns a new object."""
     chat = chat if isinstance(chat, dict) else {}
-    history = chat.get('history') if isinstance(chat.get('history'), dict) else {}
-    stored = history.get('messages') if isinstance(history.get('messages'), dict) else {}
-    messages = {}
-    for message_id, message in stored.items():
-        projected = shareable_message(message)
-        if projected is not None and isinstance(message_id, str):
-            messages[message_id] = projected
-    current = history.get('currentId')
-    result = {
-        **_scalars(chat, ('title', 'timestamp')),
-        'models': _strings(chat.get('models')),
-        'history': {'currentId': current if isinstance(current, str) else None, 'messages': messages},
-    }
+    result = {**_scalars(chat, ('title', 'timestamp')), 'models': _strings(chat.get('models'))}
+    # A conversation kept only as a flat list (the oldest format) gets no empty history made up for it:
+    # the page builds the history from the list when there is none.
+    if isinstance(chat.get('history'), dict):
+        history = chat['history']
+        stored = history.get('messages') if isinstance(history.get('messages'), dict) else {}
+        messages = {}
+        for message_id, message in stored.items():
+            projected = shareable_message(message)
+            if projected is not None and isinstance(message_id, str):
+                messages[message_id] = projected
+        current = history.get('currentId')
+        result['history'] = {'currentId': current if isinstance(current, str) else None, 'messages': messages}
     if isinstance(chat.get('messages'), list):
         result['messages'] = [m for m in map(shareable_message, chat['messages']) if m is not None]
     if 'share_mode' in chat:

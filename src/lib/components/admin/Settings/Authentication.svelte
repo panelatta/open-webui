@@ -384,7 +384,7 @@
 					>
 					<p class="-mt-1 text-[0.6875rem] leading-4 text-base-400 dark:text-base-600">
 						{$i18n.t(
-							'Admins always need one. A user who has set one up is always asked for it.'
+							'Admins cannot turn theirs off. An account that has one is asked for it when signing in with a password.'
 						)}
 					</p>
 					<AdminSettingRow

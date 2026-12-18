@@ -9,7 +9,7 @@
 	"[Yesterday at] h:mm A": "[昨天] h:mm A",
 	"Add fallback model": "添加兜底模型",
 	"Add safety-check fallback model": "添加安全检查兜底模型",
-	"Admins always need one. A user who has set one up is always asked for it.": "管理员始终需要验证器。已设置验证器的用户登录时始终需要验证。",
+	"Admins cannot turn theirs off. An account that has one is asked for it when signing in with a password.": "管理员不能关闭自己的验证器。已设置验证器的账号用密码登录时都需要验证。",
 	"Bare model: replaces the base only": "裸模：只替换底座",
 	"Fallback models": "兜底模型",
 	"Let users decide whether to use an authenticator": "普通用户可自行决定是否使用验证器",

@@ -49,7 +49,13 @@ from open_webui.models.chats import (
 )
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
-from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
+from open_webui.models.shared_chats import (
+    ChatShareMode,
+    ShareChatForm,
+    SharedChatResponse,
+    SharedChats,
+    allowed_share_mode,
+)
 from open_webui.utils.memory_system.history import invalidate_corpus
 from open_webui.utils.memory_system.scope import is_memory_excluded
 from open_webui.models.tags import TagModel, Tags, get_tag_id
@@ -1471,7 +1477,7 @@ async def get_shared_chat_by_id(
             if chat:
                 data = await shared_chat_response(chat, user, db=db)
                 data['write_access'] = live
-                data['chat']['share_mode'] = shared.chat.get('share_mode')
+                data['chat']['share_mode'] = allowed_share_mode(shared.chat.get('share_mode'))
                 return data
 
         raise HTTPException(

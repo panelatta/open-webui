@@ -9,7 +9,7 @@
 	"[Yesterday at] h:mm A": "",
 	"Add fallback model": "",
 	"Add safety-check fallback model": "",
-	"Admins always need one. A user who has set one up is always asked for it.": "",
+	"Admins cannot turn theirs off. An account that has one is asked for it when signing in with a password.": "",
 	"Bare model: replaces the base only": "",
 	"Fallback models": "",
 	"Let users decide whether to use an authenticator": "",

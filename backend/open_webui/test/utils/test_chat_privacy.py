@@ -57,8 +57,10 @@ def chat():
                'content': details + f'The answer.\n<memory_context>{CANARY}</memory_context>',
                'output': assistant_output,
                'sources': [
-                   {'source': {'name': 'A', 'url': 'https://example.com/a'}, 'document': ['page text', CANARY],
-                    'metadata': [{'source': 'https://example.com/a', 'name': 'A'}, {'source': 'memory', 'name': CANARY}]},
+                   {'source': {'name': 'A', 'url': 'https://example.com/a'}, 'document': [CANARY, 'page text', 'second page'],
+                    'metadata': [{'source': 'memory', 'name': CANARY}, {'source': 'https://example.com/a', 'name': 'A'},
+                                 {'source': 'https://example.com/b', 'name': 'B'}],
+                    'citation_ids': [4, 5, 'x']},
                    {'source': {'name': 'notes'}, 'document': [CANARY], 'metadata': [{'source': 'note-1', 'name': 'private'}]},
                ],
                'statusHistory': [{'action': 'memory', 'description': CANARY, 'base_model': 'gpt-6.2-sol'}],
@@ -95,8 +97,11 @@ def test_nothing_private_survives_and_the_page_still_has_what_it_shows():
     assert reply['output'][3]['content'][0]['annotations'] == [
         {'type': 'url_citation', 'url': 'https://example.com/a', 'title': 'A', 'start_index': 0, 'end_index': 3}
     ]
+    # The cited pages keep the numbers the reply cites them by; the private document between them is gone.
     assert reply['sources'] == [
-        {'source': {'name': 'A', 'url': 'https://example.com/a'}, 'document': ['page text'], 'metadata': [{'source': 'https://example.com/a', 'name': 'A'}]}
+        {'source': {'name': 'A', 'url': 'https://example.com/a'}, 'document': ['page text', 'second page'],
+         'metadata': [{'source': 'https://example.com/a', 'name': 'A'}, {'source': 'https://example.com/b', 'name': 'B'}],
+         'citation_ids': [5, 0]}
     ]
     assert len(shared['messages']) == 2 and shared['messages'][1]['output'] == reply['output']
 
@@ -104,7 +109,10 @@ def test_nothing_private_survives_and_the_page_still_has_what_it_shows():
 def test_projection_is_stable_and_takes_any_input():
     once = shareable_chat(chat())
     assert shareable_chat(once) == once
-    assert shareable_chat(None) == {'models': [], 'history': {'currentId': None, 'messages': {}}}
+    assert shareable_chat(None) == {'models': []}
+    # A conversation kept only as a flat list gets no history made up: the page builds it from the list.
+    legacy = shareable_chat({'title': 'old', 'messages': [{'id': 'm', 'role': 'user', 'content': 'hi', 'output': [{'type': 'function_call', 'name': 'bio'}]}]})
+    assert 'history' not in legacy and legacy['messages'] == [{'id': 'm', 'role': 'user', 'parentId': None, 'childrenIds': [], 'content': 'hi'}]
     assert shareable_chat({'history': {'messages': {'x': 'not a message', 'y': {'role': 'user', 'content': ['bad', {'type': 'text', 'text': 'hi'}]}}}})[
         'history'
     ]['messages'] == {'y': {'role': 'user', 'parentId': None, 'childrenIds': [], 'content': [{'type': 'text', 'text': 'hi'}]}}

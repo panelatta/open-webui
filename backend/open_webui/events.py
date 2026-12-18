@@ -112,6 +112,9 @@ class EventDefinitions(BaseModel):
     AUTH_MFA_ENROLLED: EventDefinition = EventDefinition(
         name='auth.mfa.enrolled', description='MFA enrolled.', message='MFA enrolled'
     )
+    AUTH_MFA_DISABLED: EventDefinition = EventDefinition(
+        name='auth.mfa.disabled', description='MFA removed by the user.', message='MFA removed'
+    )
     AUTH_MFA_REPLACED: EventDefinition = EventDefinition(
         name='auth.mfa.replaced', description='MFA replaced.', message='MFA replaced'
     )

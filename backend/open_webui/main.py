@@ -1435,6 +1435,18 @@ async def chat_completion(
             # Single-model fallback
             message_ids = [{'model_id': model_id, 'message_id': form_data.pop('id', None)}]
 
+        # Fork: a request can name several models. The one in `model` was checked above; the others
+        # used to be checked only when their turn was dispatched, after their prompt, tools and memory had
+        # been prepared. Each is now checked before any work is done for the request.
+        if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
+            for target_id in {
+                entry.get('model_id') for entry in message_ids if isinstance(entry, dict)
+            } - {model_id, form_data.get('model')}:
+                target = request.app.state.MODELS.get(target_id) if isinstance(target_id, str) else None
+                if target is None:
+                    raise Exception('Model not found')
+                await check_model_access(user, target)
+
         user_message = form_data.pop('user_message', None) or form_data.pop('parent_message', None)
         if any(str(assistant_message.get('model_id', '')).startswith('agent:') for assistant_message in message_ids):
             if agent_model is None or len(message_ids) != 1 or message_ids[0]['model_id'] != model_id:
