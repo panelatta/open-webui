@@ -5,9 +5,12 @@ import logging
 import os
 from typing import Optional
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import AUDIT_LOG_LEVEL
 from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_session
 from open_webui.models.config import Config
@@ -15,7 +18,9 @@ from open_webui.models.memories import Memories, MemoryModel
 from open_webui.models.users import Users
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.utils.access_control import has_permission
+from open_webui.utils.audit import log_model_usage
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.memory import (
     clean_memory_content,
     clean_memory_path,
@@ -28,6 +33,7 @@ from open_webui.utils.memory import (
 from open_webui.utils.memory_system.context import personal_context_config, personal_context_enabled
 from open_webui.utils.memory_system import dreaming
 from open_webui.utils.memory_system.settings import DREAM_KEYS, ENABLE_KEY, SYSTEM_KEYS, SCOPE_PATTERN, system_config_updates
+from open_webui.utils.response import convert_responses_stream_to_chat_completions, get_response_usage
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -181,15 +187,25 @@ async def dream_discard(request: Request, name: str, user=Depends(get_admin_user
     return await dream_result(asyncio.to_thread(request.app.state.dreaming.discard, user.id, name))
 
 
+# Fork: `user_id` lets an admin list and roll back what the daily run applied to another account.
+# Without it both routes work on the admin's own account, as before.
 @router.get('/system/dream/archives')
-async def dream_archives(request: Request, user=Depends(get_admin_user)):
-    return await dream_result(asyncio.to_thread(request.app.state.dreaming.artifacts, user.id, 'archive'))
+async def dream_archives(request: Request, user_id: str | None = None, user=Depends(get_admin_user)):
+    return await dream_result(asyncio.to_thread(request.app.state.dreaming.artifacts, user_id or user.id, 'archive'))
 
 
 @router.post('/system/dream/archives/{name}/rollback', status_code=202)
-async def dream_rollback(request: Request, name: str, user=Depends(get_admin_user)):
+async def dream_rollback(request: Request, name: str, user_id: str | None = None, user=Depends(get_admin_user)):
     jobs = [('rollback', None, {'name': name})]
-    return await dream_result(request.app.state.dreaming.start(user.id, jobs, await dreaming.configuration()))
+    owner = user.id if user_id and user_id != user.id else None
+    return await dream_result(
+        request.app.state.dreaming.start(user_id or user.id, jobs, await dreaming.configuration(), owner=owner)
+    )
+
+
+@router.get('/system/dream/schedule')
+async def dream_schedule(request: Request, user=Depends(get_admin_user)):
+    return await asyncio.to_thread(request.app.state.dreaming.schedule_record)
 
 
 # Get Memories
@@ -616,6 +632,146 @@ async def reset_memory_from_vector_db(
 
     count = await reindex_memory_vectors_for_user(request, user.id, user=user)
 
+    await publish_event(
+        request,
+        EVENTS.MEMORY_RESET,
+        actor=user,
+        subject_id=user.id,
+        subject_type='user',
+        data={'count': count, 'reindex': True},
+    )
+    return True
+
+
+# Fork: the routes a dreaming run on another account comes through. The caller is the server's own
+# child process. It has no session and no API key; it shows the token the server made for this one
+# run, and the server decides from its own record of that token whose account this is, which models
+# may be called and how often. Nothing in a request can name another account.
+
+
+class DreamTaskMessage(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    role: Literal['user']
+    content: str
+
+
+class DreamTaskCompletionForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    model: str
+    messages: list[DreamTaskMessage] = Field(min_length=1, max_length=4)
+    reasoning_effort: str | None = Field(default=None, pattern='^[a-z]{1,16}$')
+    purpose: Literal['digest', 'fold']
+
+
+class DreamTaskMemoriesForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    operations: list[MemoryOperationModel]
+
+
+def dream_task_refusal(reason: str, code: int = status.HTTP_403_FORBIDDEN) -> HTTPException:
+    return HTTPException(code, detail=f'dream_task_{reason}', headers={dreaming.TASK_HEADER: reason})
+
+
+async def dream_task(request: Request, action: str):
+    """The task behind the request's token and its account, checked again on every call."""
+    service = request.app.state.dreaming
+    # The child calls 127.0.0.1; nothing that arrives from elsewhere is a dreaming run.
+    local = request.client is not None and request.client.host in ('127.0.0.1', '::1')
+    task = service.task_for(request.headers.get(dreaming.TASK_HEADER)) if local else None
+    if task is None or action not in task.actions:
+        raise dream_task_refusal('refused')
+    user = await dreaming.eligible_user(task.user_id, rollback=task.rollback)
+    if user is None:
+        # Deleted, pending, without the memory permission, or memory switched off: the run is over.
+        service.revoke(task)
+        raise dream_task_refusal('refused')
+    return task, user
+
+
+async def dream_task_stream(request: Request, user, model_id: str, response: StreamingResponse):
+    usage = None
+    try:
+        async for line in convert_responses_stream_to_chat_completions(response.body_iterator):
+            if getattr(request.state, 'audit_request_id', None):
+                text = line.decode('utf-8', 'replace') if isinstance(line, bytes) else line
+                if isinstance(text, str) and text.startswith('data:') and '"usage"' in text:
+                    try:
+                        usage = get_response_usage(JSONCodec.loads(text.removeprefix('data:').strip())) or usage
+                    except Exception:
+                        pass
+            yield line
+    finally:
+        log_model_usage(request, user, model_id, usage, task='dreaming')
+
+
+@router.post('/system/dream/task/completions')
+async def dream_task_completion(request: Request, form: DreamTaskCompletionForm):
+    """One model call of a dreaming run, made by the server as the task's account.
+
+    The call has no chat, no tools, no memory or personal context and no model system prompt, and
+    it starts no title, tag or memory extraction. Nothing is stored for it but usage.
+    """
+    from open_webui.utils.chat import generate_chat_completion
+    from open_webui.utils.models import get_all_models
+
+    task, user = await dream_task(request, 'model')
+    if form.model not in task.models.get(form.purpose, ()):
+        raise dream_task_refusal('model_not_allowed')
+    if not request.app.state.MODELS:
+        await get_all_models(request, user=user)
+    model = request.app.state.MODELS.get(form.model)
+    if model is None:
+        # Only a model of the shared list: never a connection the account itself brought along.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail='Model not found')
+    # Every request that goes to a provider is charged here, whatever made the child send it: a first
+    # try, a retry, half of a split batch, the fallback model.
+    if not task.spend(form.purpose):
+        raise dream_task_refusal('budget_spent', status.HTTP_429_TOO_MANY_REQUESTS)
+
+    if AUDIT_LOG_LEVEL != 'NONE' and not getattr(request.state, 'audit_request_id', None):
+        # The audit log skips this route (no session). Usage is still written, under the account.
+        request.state.audit_request_id = str(uuid4())
+        request.state.audit_level = AUDIT_LOG_LEVEL
+    payload = {
+        'model': form.model,
+        'messages': [message.model_dump() for message in form.messages],
+        'stream': True,
+        'metadata': {'task': 'dreaming'},
+    }
+    if form.reasoning_effort:
+        payload['reasoning_effort'] = form.reasoning_effort
+    if (((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}).get('usage'):
+        payload['stream_options'] = {'include_usage': True}
+    try:
+        response = await generate_chat_completion(
+            request, form_data=payload, user=user, bypass_filter=True, bypass_system_prompt=True
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if isinstance(response, StreamingResponse):
+        return StreamingResponse(
+            dream_task_stream(request, user, form.model, response),
+            status_code=response.status_code,
+            media_type='text/event-stream',
+            background=response.background,
+        )
+    return response
+
+
+@router.post('/system/dream/task/memories/update', response_model=list[dict])
+async def dream_task_update_memories(request: Request, form: DreamTaskMemoriesForm):
+    """What POST /update does with source 'dreaming', for the task's account and no other."""
+    _, user = await dream_task(request, 'update')
+    return await update_memories(request, UpdateMemoriesForm(operations=form.operations, source='dreaming'), user=user)
+
+
+@router.post('/system/dream/task/memories/reset', response_model=bool)
+async def dream_task_reset_memories(request: Request):
+    """Rebuild the vector index of the task's account after a rollback wrote its memory rows back."""
+    _, user = await dream_task(request, 'reset')
+    count = await reindex_memory_vectors_for_user(request, user.id, user=user)
     await publish_event(
         request,
         EVENTS.MEMORY_RESET,

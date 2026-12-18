@@ -25,6 +25,10 @@ consolidate   Merges duplicate and overlapping memories of a scope and dates wha
               time of its oldest source.
 
 Every apply first archives the affected memory rows; ``rollback`` restores an archive.
+
+Fork: started by the server for an account other than the admin's, the run has no API key. It
+finds a task token in ``OWUI_DREAM_TASK`` and talks to the server's task routes, which accept
+nothing else; the server decides which models it may call, how often, and whose memories it writes.
 """
 
 from __future__ import annotations
@@ -360,11 +364,33 @@ class ContentFiltered(RuntimeError):
     """The model or its provider refused the request because of its content."""
 
 
+class BudgetSpent(RuntimeError):
+    """Fork: the server runs no more model calls of this kind for this task."""
+
+
+class TaskRefused(RuntimeError):
+    """Fork: the server no longer accepts this task: it ended, or the account may not be worked on."""
+
+
 class Api:
     def __init__(self, base_url: str, api_key: str, timeout: int = 600):
         self.base_url = base_url.rstrip('/')
         self.api_key = api_key
         self.timeout = timeout
+
+    # Fork: where a run on another account (TaskApi, below) differs from the API-key path.
+    def headers(self) -> dict:
+        return {'Authorization': f'Bearer {self.api_key}', 'Content-Type': 'application/json'}
+
+    def completion(self, payload: dict):
+        return '/api/chat/completions', {**payload, 'stream': True}
+
+    def refusal(self, error):
+        """An HTTP error that ends the run instead of being retried. The API-key path has none."""
+        return None
+
+    def reset_index(self) -> None:
+        self.request('POST', '/api/v1/memories/reset')
 
     def request(self, method: str, path: str, payload=None):
         data = json.dumps(payload).encode('utf-8') if payload is not None else None
@@ -372,14 +398,14 @@ class Api:
             f'{self.base_url}{path}',
             data=data,
             method=method,
-            headers={'Authorization': f'Bearer {self.api_key}', 'Content-Type': 'application/json'},
+            headers=self.headers(),
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = response.read().decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
             detail = re.sub(r'<[^>]+>|\s+', ' ', e.read().decode('utf-8', 'replace'))[:200]
-            raise RuntimeError(f'{method} {path} failed: HTTP {e.code} {detail.strip()}') from None
+            raise self.refusal(e) or RuntimeError(f'{method} {path} failed: HTTP {e.code} {detail.strip()}') from None
         return json.loads(body) if body else None
 
     def stream_completion(self, payload: dict) -> str:
@@ -388,11 +414,12 @@ class Api:
         Streaming keeps bytes flowing, so a long generation is not cut off by an idle timeout
         on the way (a reverse proxy typically gives up on a silent request after about 100 s).
         """
+        path, body = self.completion(payload)
         request = urllib.request.Request(
-            f'{self.base_url}/api/chat/completions',
-            data=json.dumps({**payload, 'stream': True}).encode('utf-8'),
+            f'{self.base_url}{path}',
+            data=json.dumps(body).encode('utf-8'),
             method='POST',
-            headers={'Authorization': f'Bearer {self.api_key}', 'Content-Type': 'application/json'},
+            headers=self.headers(),
         )
         parts, finish = [], None
         try:
@@ -419,7 +446,7 @@ class Api:
                     finish = choices[0].get('finish_reason') or finish
         except urllib.error.HTTPError as e:
             detail = re.sub(r'<[^>]+>|\s+', ' ', e.read().decode('utf-8', 'replace'))[:120]
-            raise RuntimeError(f'HTTP {e.code} {detail.strip()}') from None
+            raise self.refusal(e) or RuntimeError(f'HTTP {e.code} {detail.strip()}') from None
         if finish == 'content_filter':
             raise ContentFiltered('the model refused the request (content filter)')
         return ''.join(parts)
@@ -436,7 +463,7 @@ class Api:
                 if parsed is not None:
                     return parsed
                 error = 'the model did not return a JSON object'
-            except ContentFiltered:
+            except (ContentFiltered, BudgetSpent, TaskRefused):
                 raise  # deterministic: retrying the same text changes nothing
             except Exception as e:  # network, proxy capacity, timeouts
                 error = str(e)
@@ -448,6 +475,49 @@ class Api:
         if not operations:
             return []
         return self.request('POST', '/api/v1/memories/update', {'operations': operations, 'source': 'dreaming'})
+
+
+TASK_ENV = 'OWUI_DREAM_TASK'
+TASK_HEADER = 'X-Dream-Task'
+TASK_PATH = '/api/v1/memories/system/dream/task'
+
+
+class TaskApi(Api):
+    """Fork: the server routes for a run on another account.
+
+    The token stands for one run on one account. The server checks it on every call, together
+    with whether the account may still be worked on, and charges every model call to the budget
+    of its ``purpose`` (digest or fold), retries included.
+    """
+
+    purpose = 'digest'
+
+    def __init__(self, base_url: str, token: str, timeout: int = 600):
+        super().__init__(base_url, '', timeout)
+        self.token = token
+
+    def headers(self) -> dict:
+        return {TASK_HEADER: self.token, 'Content-Type': 'application/json'}
+
+    def completion(self, payload: dict):
+        return f'{TASK_PATH}/completions', {**payload, 'purpose': self.purpose}
+
+    def refusal(self, error):
+        # The server names its own refusals in this header; a provider's 403 or 429 does not carry it.
+        reason = error.headers.get(TASK_HEADER)
+        if reason == 'budget_spent':
+            return BudgetSpent(f'the {self.purpose} call budget of this run is spent')
+        if reason:
+            return TaskRefused(f'the server refused this task ({reason})')
+        return None
+
+    def reset_index(self) -> None:
+        self.request('POST', f'{TASK_PATH}/memories/reset')
+
+    def update_memories(self, operations: list[dict]) -> list[dict]:
+        if not operations:
+            return []
+        return self.request('POST', f'{TASK_PATH}/memories/update', {'operations': operations})
 
 
 # ---------------------------------------------------------------------------
@@ -690,24 +760,29 @@ def digest_chats(source, api, state, args, chats: list[dict]) -> int:
             run(batch)
         batch, size = [], 0
 
-    for chat in chats:
-        if args.max_calls and calls >= args.max_calls:
-            # Budget spent: what is still queued stays pending for the next run.
-            batch = []
-            break
-        text = source.transcript(chat)
-        if not text:
-            state.save_digest(chat, args.scope, source.date(chat['created_at']), digest_model, [])
-            done += 1
-            continue
-        if batch and (len(batch) >= args.batch_chats or size + len(text) > args.batch_chars):
-            flush()
+    try:
+        for chat in chats:
             if args.max_calls and calls >= args.max_calls:
+                # Budget spent: what is still queued stays pending for the next run.
                 batch = []
                 break
-        batch.append((chat, text))
-        size += len(text)
-    flush()
+            text = source.transcript(chat)
+            if not text:
+                state.save_digest(chat, args.scope, source.date(chat['created_at']), digest_model, [])
+                done += 1
+                continue
+            if batch and (len(batch) >= args.batch_chats or size + len(text) > args.batch_chars):
+                flush()
+                if args.max_calls and calls >= args.max_calls:
+                    batch = []
+                    break
+            batch.append((chat, text))
+            size += len(text)
+        flush()
+    except BudgetSpent as e:
+        # Fork: the server's limit for this run, which also counts retries, split batches and the
+        # fallback model. Digests already saved are kept; everything else is pending tomorrow.
+        log(f'  {e}; {len(chats) - done} conversations stay pending')
     if refused:
         log(f'  {refused} conversations were refused and are not in the profile')
     return calls
@@ -722,6 +797,36 @@ def render_sections(sections: list[dict]) -> str:
     return '\n\n'.join(f'[{section["title"]}]\n{section["content"]}' for section in sections) or '（空）'
 
 
+def fact_chunks(facts: list[dict], fold_chars: int) -> list[list[tuple[str, str]]]:
+    chunks, chunk, size = [], [], 0
+    for fact in facts:
+        line = f'- [{fact["date"]}] ({fact["kind"]}) {fact["text"]}'
+        if chunk and size + len(line) > fold_chars:
+            chunks.append(chunk)
+            chunk, size = [], 0
+        chunk.append((fact['date'], line))
+        size += len(line) + 1
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def rows_within(rows: list, chunks: int, fold_chars: int) -> list:
+    """Fork: the oldest unfolded digests whose facts fit in ``chunks`` fold calls.
+
+    A run with a fixed number of fold calls folds these and leaves the newer ones unfolded for
+    the next run, so a backlog is worked off over days instead of failing every day.
+    """
+    kept, facts = [], []
+    for row in sorted(rows, key=lambda row: row['chat_date'] or ''):
+        added = [{**fact, 'date': row['chat_date'] or ''} for fact in json.loads(row['facts'])]
+        if facts and added and len(fact_chunks(facts + added, fold_chars)) > chunks:
+            break
+        kept.append(row)
+        facts += added
+    return kept
+
+
 def fold_profile(source, api, args, sections: list[dict], facts: list[dict]) -> list[dict]:
     """Fold dated facts into the profile, oldest first, one chunk per model call."""
     saved = [
@@ -730,16 +835,7 @@ def fold_profile(source, api, args, sections: list[dict], facts: list[dict]) -> 
         if row['type'] == 'user' and split_memory_path(row['path'])[:2] == (args.scope, False)
     ]
     instructions = clip(source.custom_instructions(), 3000) or '（无）'
-    chunks, chunk, size = [], [], 0
-    for fact in facts:
-        line = f'- [{fact["date"]}] ({fact["kind"]}) {fact["text"]}'
-        if chunk and size + len(line) > args.fold_chars:
-            chunks.append(chunk)
-            chunk, size = [], 0
-        chunk.append((fact['date'], line))
-        size += len(line) + 1
-    if chunk:
-        chunks.append(chunk)
+    chunks = fact_chunks(facts, args.fold_chars)
 
     for index, chunk in enumerate(chunks, 1):
         prompt = PROFILE_PROMPT.format(
@@ -794,18 +890,38 @@ def command_plan(source, state, args) -> None:
 
 
 def command_profile(source, api, state, args) -> None:
+    # Fork: counts and the proposal's file name, never content: what the server records about a
+    # run on another account. Written whether the run ends well or not.
+    summary = {'digested': 0, 'pending': 0, 'folded': 0, 'applied': False, 'proposal': None}
+    try:
+        run_profile(source, api, state, args, summary)
+    finally:
+        if getattr(args, 'summary', None):
+            with open(args.summary, 'w', encoding='utf-8') as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(summary, handle)
+
+
+def run_profile(source, api, state, args, summary: dict) -> None:
     pending = pending_chats(source, state, args.scope, args.since_days)
     if args.max_chats:
         pending = pending[: args.max_chats]
     log(f'{len(pending)} conversations to digest in scope {args.scope}')
     if pending:
-        digest_chats(source, api, state, args, pending)
+        api.purpose = 'digest'
+        try:
+            digest_chats(source, api, state, args, pending)
+        finally:
+            if getattr(args, 'summary', None):
+                left = {chat['id'] for chat in pending_chats(source, state, args.scope, args.since_days)}
+                summary.update(digested=sum(chat['id'] not in left for chat in pending), pending=len(left))
 
     facts, chat_ids = [], []
     in_scope = {chat['id'] for chat in source.chats(args.scope)}
-    for row in state.digests(args.scope, in_scope).values():
-        if row['folded_at'] is not None:
-            continue
+    unfolded = [row for row in state.digests(args.scope, in_scope).values() if row['folded_at'] is None]
+    if getattr(args, 'fold_chunks', None):
+        unfolded = rows_within(unfolded, args.fold_chunks, args.fold_chars)
+    for row in unfolded:
         chat_ids.append(row['chat_id'])
         for fact in json.loads(row['facts']):
             facts.append({**fact, 'date': row['chat_date'] or ''})
@@ -818,6 +934,7 @@ def command_profile(source, api, state, args) -> None:
         return
 
     log(f'folding {len(facts)} facts from {len(chat_ids)} conversations into the profile')
+    api.purpose = 'fold'
     sections = fold_profile(source, api, args, current, facts)
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     proposal = {
@@ -837,8 +954,10 @@ def command_profile(source, api, state, args) -> None:
     path = state.write('proposals', f'profile-{args.scope}-{stamp}.json', proposal)
     state.write_text('proposals', f'profile-{args.scope}-{stamp}.md', render_sections(sections) + '\n')
     log(f'proposal written: {path} ({len(sections)} sections, {sum(len(s["content"]) for s in sections)} characters)')
+    summary.update(folded=len(chat_ids), proposal=os.path.basename(path))
     if args.apply:
         apply_proposal(source, api, state, proposal, args)
+        summary['applied'] = True
     else:
         log('review the .md next to it, then run: dream.py apply --proposal <that .json>')
 
@@ -1124,7 +1243,7 @@ def command_rollback(source, api, state, args) -> None:
         db.close()
     # The facts that went into a rolled-back profile are due again.
     state.set_folded(data.get('chat_ids') or [], folded=False)
-    api.request('POST', '/api/v1/memories/reset')
+    api.reset_index()
     log(f'restored {len(rows)} rows, removed {len(created)}, and rebuilt the memory vector index')
 
 
@@ -1159,6 +1278,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--batch-chats', type=int, default=12)
     parser.add_argument('--batch-chars', type=int, default=30000)
     parser.add_argument('--fold-chars', type=int, default=24000)
+    parser.add_argument('--fold-chunks', type=int, default=None, help='fold at most N chunks of facts, oldest first')
+    parser.add_argument('--summary', default=None, help='write the counts of a profile run to this file')
     parser.add_argument('--profile-chars', type=int, default=10000)
     parser.add_argument('--type', choices=['context', 'user'], default='context', help='consolidate: which memories')
     parser.add_argument('--merge-chars', type=int, default=400, help='longest text a merged memory may have')
@@ -1206,10 +1327,15 @@ def run_command(args, directory):
         command_plan(source, state, args)
         return
 
-    api_key = os.getenv('OWUI_API_KEY') or source.api_key()
-    if not api_key:
-        raise SystemExit('No API key: set OWUI_API_KEY or create one for the user in Open WebUI.')
-    api = Api(pick_base_url(args.base_url, api_key), api_key)
+    task = os.environ.pop(TASK_ENV, None)
+    if task:
+        # Fork: started by the server for another account. No API key is looked up or used.
+        api = TaskApi(pick_base_url(args.base_url, task), task)
+    else:
+        api_key = os.getenv('OWUI_API_KEY') or source.api_key()
+        if not api_key:
+            raise SystemExit('No API key: set OWUI_API_KEY or create one for the user in Open WebUI.')
+        api = Api(pick_base_url(args.base_url, api_key), api_key)
 
     if args.command == 'profile':
         command_profile(source, api, state, args)
