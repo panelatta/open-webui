@@ -387,7 +387,8 @@
 			</UserSettingSection>
 		{/if}
 
-		<UserSettingSection title={$i18n.t('Multi-factor authentication')}><Mfa /></UserSettingSection>
+		<!-- Mfa renders its own section, and only when there is something to show. -->
+		<Mfa />
 		{#if $config?.oauth?.providers?.google}
 			<UserSettingSection title={$i18n.t('Google account')}><GoogleAccount /></UserSettingSection>
 		{/if}
