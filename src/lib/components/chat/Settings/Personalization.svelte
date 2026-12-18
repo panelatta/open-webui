@@ -51,12 +51,14 @@
 	let guidanceSaving: Promise<void> | null = null;
 
 	const saveMemoryGuidance = () => {
-		// Leaving the box and pressing Save can both ask for the same save; the second waits for the first.
+		// Leaving the box and pressing Save can both ask for a save; they share one run. It goes on until
+		// what is stored is what the box holds, so a change made while a save was under way is not lost.
 		guidanceSaving ??= (async () => {
-			const value = memoryGuidance;
-			if (value === savedMemoryGuidance) return;
-			await saveSettings({ memoryGuidance: value.trim() ? value : null });
-			savedMemoryGuidance = value;
+			while (memoryGuidance !== savedMemoryGuidance) {
+				const value = memoryGuidance;
+				await saveSettings({ memoryGuidance: value.trim() ? value : null });
+				savedMemoryGuidance = value;
+			}
 		})().finally(() => {
 			guidanceSaving = null;
 		});
