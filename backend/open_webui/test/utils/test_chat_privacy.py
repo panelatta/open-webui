@@ -109,7 +109,7 @@ def test_nothing_private_survives_and_the_page_still_has_what_it_shows():
 def test_projection_is_stable_and_takes_any_input():
     once = shareable_chat(chat())
     assert shareable_chat(once) == once
-    assert shareable_chat(None) == {'models': []}
+    assert shareable_chat(None) == {'models': [], 'messages': []}
     # A conversation kept only as a flat list gets no history made up: the page builds it from the list.
     legacy = shareable_chat({'title': 'old', 'messages': [{'id': 'm', 'role': 'user', 'content': 'hi', 'output': [{'type': 'function_call', 'name': 'bio'}]}]})
     assert 'history' not in legacy and legacy['messages'] == [{'id': 'm', 'role': 'user', 'parentId': None, 'childrenIds': [], 'content': 'hi'}]
@@ -131,6 +131,27 @@ def test_projection_is_stable_and_takes_any_input():
 def test_text_loses_embedded_tool_blocks_and_memory_contexts(text):
     cleaned = shareable_text('before ' + text + ' after')
     assert CANARY not in cleaned and cleaned.startswith('before ') and cleaned.endswith('after')
+
+
+def test_a_reply_whose_text_is_not_in_a_kept_item_still_shows_its_text():
+    reasoning = {'type': 'reasoning', 'id': 'r', 'status': 'completed', 'summary': [{'type': 'summary_text', 'text': 'thought'}], 'content': []}
+    tool = {'type': 'function_call', 'id': 'c', 'call_id': 'c', 'name': 'some_tool', 'arguments': '{}'}
+    plain = '<details type="reasoning" done="true">\n<summary>Thought</summary>\nthought\n</details>\nThe plain answer.'
+
+    def reply(output, content=plain):
+        return chat_privacy.shareable_message({'id': 'a', 'role': 'assistant', 'content': content, 'output': output})
+
+    # Structured items are kept but none carries the text: the cleaned plain text stands in, once, without the reasoning block.
+    shown = reply([reasoning, tool])
+    assert [item['type'] for item in shown['output']] == ['reasoning', 'message']
+    assert shown['output'][1]['content'] == [{'type': 'output_text', 'text': 'The plain answer.', 'annotations': []}]
+    # A text item of a type the page reads although it is not the usual one is kept as it is.
+    odd = reply([reasoning, {'type': 'message', 'id': 'm', 'role': 'assistant', 'content': [{'type': 'refusal_text', 'text': 'Declined.'}]}])
+    assert odd['output'][1]['content'] == [{'type': 'refusal_text', 'text': 'Declined.'}] and len(odd['output']) == 2
+    # Nothing structured is kept at all: the page shows the plain text itself, nothing is added.
+    assert 'output' not in reply([tool])
+    # No text anywhere: nothing is made up.
+    assert [item['type'] for item in reply([reasoning], content='')['output']] == ['reasoning']
 
 
 def test_reasoning_block_in_text_is_kept():

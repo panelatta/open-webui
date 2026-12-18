@@ -1036,6 +1036,28 @@ async def update_user_by_id(
                     detail=ERROR_MESSAGES.EMAIL_TAKEN,
                 )
 
+        if form_data.role == 'admin' and user.role != 'admin':
+            # Fork: an account that becomes an admin signs in again, under the admin sign-in rules.
+            # This is the first write of the request and is committed on its own: the helpers below each
+            # open and commit their own session, so one transaction for all of it is not available here.
+            # If it cannot be done, nothing else is changed; if a later step fails, the account has been
+            # signed out and keeps its old role. An account is never an admin with its old sessions alive.
+            from open_webui.internal.db import get_async_db
+            from open_webui.socket.main import disconnect_user_sessions
+
+            try:
+                async with get_async_db() as own:
+                    revoked = await Auths.revoke_sessions_by_user_id(user_id, db=own)
+                    if revoked:
+                        await own.commit()
+            except ValueError as e:
+                raise HTTPException(status.HTTP_409_CONFLICT, detail=str(e))
+            if not revoked:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, detail='This account has no sign-in record; its role was not changed.'
+                )
+            await disconnect_user_sessions(user_id)
+
         if form_data.password:
             try:
                 validate_password(form_data.password)
@@ -1052,21 +1074,6 @@ async def update_user_by_id(
         update_data = {}
         if form_data.role is not None:
             update_data['role'] = form_data.role
-            if form_data.role == 'admin' and user.role != 'admin':
-                # Fork: an account that becomes an admin signs in again, under the admin sign-in rules.
-                # Committed on its own and first: if the role change then fails, the account has only
-                # been signed out. (The helpers below open their own sessions; one transaction is not
-                # available here.)
-                from open_webui.internal.db import get_async_db
-                from open_webui.socket.main import disconnect_user_sessions
-
-                try:
-                    async with get_async_db() as own:
-                        await Auths.revoke_sessions_by_user_id(user_id, db=own)
-                        await own.commit()
-                except ValueError as e:
-                    raise HTTPException(status.HTTP_409_CONFLICT, detail=str(e))
-                await disconnect_user_sessions(user_id)
         if form_data.name is not None:
             update_data['name'] = form_data.name
         if form_data.email is not None:

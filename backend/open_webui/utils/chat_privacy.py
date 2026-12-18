@@ -30,6 +30,7 @@ _SCALAR = (str, int, float, bool)
 # Blocks that serialize_output writes into the plain text of a reply for tool calls and code runs.
 # Their arguments and results are HTML-escaped inside the tag, so the block ends at the first close.
 _PRIVATE_DETAILS_RE = re.compile(r'<details\s+type="(?:tool_calls|code_interpreter)"[^>]*>.*?</details>\s*', re.S)
+_REASONING_DETAILS_RE = re.compile(r'<details\s+type="reasoning"[^>]*>.*?</details>\s*', re.S)
 _MEMORY_CONTEXT_RES = (
     re.compile(r'<memory_context\b.*?</memory_context>', re.S),
     re.compile(r'&lt;memory_context\b.*?&lt;/memory_context&gt;', re.S),
@@ -68,10 +69,13 @@ def _annotation(annotation) -> dict | None:
     return _scalars(annotation, ('type', 'url', 'title', 'start_index', 'end_index'))
 
 
-def _text_parts(parts, kinds: tuple[str, ...]) -> list[dict]:
+def _text_parts(parts, kinds: tuple[str, ...] | None) -> list[dict]:
+    """Text parts rebuilt. `kinds` None takes a part of any type that has text, as the page does for a reply."""
     result = []
     for part in parts if isinstance(parts, list) else []:
-        if not isinstance(part, dict) or part.get('type') not in kinds or not isinstance(part.get('text'), str):
+        if not isinstance(part, dict) or not isinstance(part.get('type'), str) or not isinstance(part.get('text'), str):
+            continue
+        if kinds is not None and part['type'] not in kinds:
             continue
         item = {'type': part['type'], 'text': shareable_text(part['text'])}
         if part['type'] == 'output_text':
@@ -86,7 +90,7 @@ def _output_item(item) -> dict | None:
         return None
     kind = item.get('type')
     if kind == 'message':
-        content = _text_parts(item.get('content'), ('output_text', 'text'))
+        content = _text_parts(item.get('content'), None)
         if not content:
             return None
         return {**_scalars(item, ('type', 'id', 'role', 'status', 'phase')), 'content': content}
@@ -206,6 +210,16 @@ def shareable_message(message) -> dict | None:
         else []
     )
     if output:
+        # The page renders a reply from its structured output whenever there is any, and then shows no plain
+        # text. If what is kept has no text item (the reply's text sat in an item that stays private, or only
+        # in the plain text), the cleaned plain text stands in, without the reasoning block it may repeat.
+        if not any(item.get('type') == 'message' for item in output) and isinstance(result['content'], str):
+            text = _REASONING_DETAILS_RE.sub('', result['content']).strip()
+            if text:
+                output.append({
+                    'type': 'message', 'role': 'assistant', 'status': 'completed',
+                    'content': [{'type': 'output_text', 'text': text, 'annotations': []}],
+                })
         result['output'] = output
     if message.get('error'):
         result['error'] = {'content': ERROR_TEXT}
@@ -230,6 +244,9 @@ def shareable_chat(chat) -> dict:
         result['history'] = {'currentId': current if isinstance(current, str) else None, 'messages': messages}
     if isinstance(chat.get('messages'), list):
         result['messages'] = [m for m in map(shareable_message, chat['messages']) if m is not None]
+    elif 'history' not in result:
+        # Neither form: an empty list, which the page can build an (empty) history from.
+        result['messages'] = []
     if 'share_mode' in chat:
         result['share_mode'] = chat['share_mode'] if chat['share_mode'] == 'continue' else None
     return result
