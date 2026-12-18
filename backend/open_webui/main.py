@@ -1386,6 +1386,8 @@ async def chat_completion(
 
             if not await private_context_allowed(form_data.get('chat_id'), user.id):
                 request_params = {}
+                # Written back here, also when the model has no parameters of its own to merge below.
+                form_data['params'] = {}
         if missing_base_model and model_controls.get(model_id):
             raise HTTPException(400, 'Model control options cannot be applied to the fallback model.')
         if model_info_params or request_params:
