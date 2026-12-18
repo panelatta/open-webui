@@ -410,8 +410,40 @@
 			/>
 		</AdminSettingRow>
 
+		<!-- Fork: the daily run can also keep the profile of every other account that has memory on. -->
+		<AdminSettingRow
+			label={t('schedule.allUsers.label')}
+			description={t('schedule.allUsers.description')}
+			let:labelId
+		>
+			<Switch bind:state={settings.schedule_all_users} ariaLabelledbyId={labelId} />
+		</AdminSettingRow>
+
+		{#if settings.schedule_all_users}
+			<NumberRow
+				label={t('schedule.userMaxCalls.label')}
+				description={t('schedule.userMaxCalls.description')}
+				bind:value={settings.schedule_user_max_calls}
+				min={1}
+				max={50}
+			/>
+		{/if}
+
 		{#if status?.next_scheduled_at}
 			<p class={muted}>{t('schedule.next', { time: date(status.next_scheduled_at) })}</p>
+		{/if}
+
+		{#if settings.schedule_all_users && status?.schedule_accounts}
+			{@const accounts = status.schedule_accounts}
+			<p class={muted}>
+				{t('schedule.accounts', {
+					date: accounts.date,
+					ok: accounts.ok,
+					failed: accounts.accounts - accounts.ok,
+					chats: accounts.chats,
+					calls: accounts.calls
+				})}
+			</p>
 		{/if}
 	{/if}
 </AdminSettingSection>

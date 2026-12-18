@@ -41,7 +41,9 @@
 		schedule_scopes: 'dreaming.schedule.scopes.label',
 		schedule_consolidate: 'dreaming.schedule.consolidate.label',
 		schedule_auto_apply: 'dreaming.schedule.autoApply.label',
-		schedule_user_id: 'dreaming.schedule.user.label'
+		schedule_user_id: 'dreaming.schedule.user.label',
+		schedule_all_users: 'dreaming.schedule.allUsers.label',
+		schedule_user_max_calls: 'dreaming.schedule.userMaxCalls.label'
 	};
 
 	let view: 'context' | 'dreaming' = 'context';

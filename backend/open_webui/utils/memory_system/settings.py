@@ -30,6 +30,8 @@ DREAM_DEFAULTS = {
     'schedule_enable': False, 'schedule_time': '04:00', 'schedule_timezone': 'Asia/Singapore',
     'schedule_scopes': ['global'], 'schedule_consolidate': False, 'schedule_auto_apply': False,
     'schedule_user_id': '',
+    # Fork: the daily run can also keep the profile of every other account. Off, nothing changes.
+    'schedule_all_users': False, 'schedule_user_max_calls': 6,
 }
 DREAM_KEYS = {
     field: 'memories.dreaming.' + (field[6:] if field.startswith('dream_') else 'schedule.' + field[9:])
@@ -45,6 +47,7 @@ LIMITS = {
     'recent_days': (1, 90),
     'recent_char_limit': (500, 30000),
     'recent_message_chars': (50, 2000),
+    'schedule_user_max_calls': (1, 50),
     'user_char_limit': (250, 100000),
     'context_char_limit': (250, 20000),
 }

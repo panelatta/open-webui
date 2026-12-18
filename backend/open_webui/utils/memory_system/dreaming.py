@@ -1,10 +1,13 @@
 """Admin orchestration for the standalone dream CLI. No model or vector clients live here."""
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import time
@@ -20,6 +23,80 @@ from .settings import DREAM_DEFAULTS, DREAM_KEYS, SCOPE_PATTERN
 
 log = logging.getLogger(__name__)
 NAME = re.compile(rf'(profile|consolidate)-({SCOPE_PATTERN})-[0-9]{{8}}-[0-9]{{6}}(?:-[0-9]{{6}})?\.json')
+
+# Fork: a child process gets these variables and what a run adds, nothing else. It used to inherit the
+# whole environment of the server: the signing key, provider keys, OAuth secrets.
+CHILD_ENV = ('PATH', 'HOME', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'LD_LIBRARY_PATH',
+             'PYTHONUTF8', 'PYTHONIOENCODING', 'PYTHONDONTWRITEBYTECODE', 'NO_PROXY', 'no_proxy')
+TASK_ENV, TASK_HEADER = dream.TASK_ENV, dream.TASK_HEADER
+# How long a task token can live at most. A run normally ends, and its token with it, long before.
+TASK_TTL = 2 * 3600
+# A run on another account folds at most this many chunks of facts (one model call each) and may retry
+# twice; newer facts wait for the next day. Digesting has its own budget, schedule_user_max_calls.
+FOLD_CHUNKS = 2
+FOLD_CALLS = FOLD_CHUNKS + 2
+
+
+def child_env(**extra):
+    return {**{name: os.environ[name] for name in CHILD_ENV if name in os.environ}, **extra}
+
+
+class Task:
+    """Fork: what one run on another account may do. The child holds the token, this process the rest.
+
+    A task names one account, the model ids each purpose may call, how many calls each purpose may
+    make, and when it ends. Nothing in it is a general identity: no session, no API key.
+    """
+
+    def __init__(self, user_id, actions, *, models=None, budgets=None, rollback=False, ttl=TASK_TTL):
+        self.user_id, self.actions, self.rollback = user_id, frozenset(actions), rollback
+        self.models = {purpose: frozenset(ids) - {''} for purpose, ids in (models or {}).items()}
+        self.budgets = dict(budgets or {})
+        self.used = dict.fromkeys(self.budgets, 0)
+        self.expires_at = time.monotonic() + ttl
+        self.revoked = False
+
+    def spend(self, purpose):
+        if self.used.get(purpose, 0) >= self.budgets.get(purpose, 0):
+            return False
+        self.used[purpose] += 1
+        return True
+
+
+async def eligible_user(user_id, *, rollback=False):
+    """Fork: the account, if a run for it may go on right now; else None.
+
+    Asked before a run starts and again on every call the run makes, so that deleting the account,
+    setting it to pending, taking its memory permission away or its owner switching memory off stops
+    the run at its next step. A rollback only needs the account to exist and be active: it puts back
+    what an earlier run changed, also for someone who has switched memory off since.
+    """
+    from open_webui.models.config import Config
+    from open_webui.models.users import Users
+    from open_webui.utils.access_control import has_permission
+
+    user = await Users.get_user_by_id(user_id)
+    if not user or user.role not in ('user', 'admin'):
+        return None
+    config = await Config.get_many('memories.enable', 'user.permissions')
+    if not config.get('memories.enable'):
+        return None
+    if rollback:
+        return user
+    if user.role != 'admin' and not await has_permission(user.id, 'features.memories', config.get('user.permissions')):
+        return None
+    if ((user.settings.ui or {}) if user.settings else {}).get('memory') is False:
+        return None
+    return user
+
+
+def account_summary(schedule):
+    """Counts of the last daily run over the other accounts, for the admin page. No ids, no content."""
+    users = schedule.get('users')
+    if users is None:
+        return None
+    return {'date': schedule.get('date'), 'accounts': len(users), 'ok': sum(bool(entry.get('ok')) for entry in users),
+            'chats': sum(entry.get('chats') or 0 for entry in users), 'calls': sum(entry.get('calls') or 0 for entry in users)}
 
 
 async def configuration():
@@ -40,7 +117,7 @@ def artifact_path(root, directory, name):
 
 
 def arguments(db, root, port, user_id, config, command, scope, *, memory_type='context', since_days=None,
-              max_calls=None, name=None, auto_apply=False):
+              max_calls=None, name=None, auto_apply=False, fold_chunks=None, summary=None):
     if command not in ('plan', 'profile', 'consolidate', 'apply', 'rollback') or not re.fullmatch(SCOPE_PATTERN, scope):
         raise ValueError('Invalid dreaming command or scope')
     args = [sys.executable, '-u', dream.__file__, command, '--scope', scope, '--db', str(db),
@@ -60,11 +137,13 @@ def arguments(db, root, port, user_id, config, command, scope, *, memory_type='c
         if memory_type not in ('context', 'user'):
             raise ValueError('Invalid memory type')
         args += ['--type', memory_type]
-    for flag, value in (('--since-days', since_days), ('--max-calls', max_calls)):
+    for flag, value in (('--since-days', since_days), ('--max-calls', max_calls), ('--fold-chunks', fold_chunks)):
         if value is not None:
             if type(value) is not int or value < 1:
                 raise ValueError(f'Invalid {flag}')
             args += [flag, str(value)]
+    if summary is not None:
+        args += ['--summary', str(summary)]
     return args
 
 
@@ -131,6 +210,27 @@ class Dreaming:
         self.process = self.task = None
         self.cache = {}
         self.plan_lock = asyncio.Lock()
+        # Fork: sha256 of a task token -> Task, for the runs on other accounts that are going on now.
+        self.tasks = {}
+
+    def issue(self, task):
+        token = secrets.token_urlsafe(32)
+        self.tasks[hashlib.sha256(token.encode()).hexdigest()] = task
+        return token
+
+    def revoke(self, task):
+        task.revoked = True
+        self.tasks = {key: item for key, item in self.tasks.items() if item is not task}
+
+    def task_for(self, token):
+        if not token or not isinstance(token, str):
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        task = next((item for key, item in self.tasks.items() if hmac.compare_digest(key, digest)), None)
+        if task is not None and (task.revoked or time.monotonic() >= task.expires_at):
+            self.revoke(task)
+            return None
+        return task
 
     @classmethod
     def from_app(cls):
@@ -205,7 +305,9 @@ class Dreaming:
             if active.get('user_id') != user_id:
                 return {'external': True}
             public = {key: active[key] for key in ('command', 'scope', 'started_at', 'id')}
-            public['lines'] = log_tail(self.root / 'runs' / active['log'])
+            # Fork: the admin sees that another account's profile run is going on, not its log.
+            hidden = active.get('account') and active['command'] == 'profile'
+            public['lines'] = [] if hidden else log_tail(self.root / 'runs' / active['log'])
             return public
 
     async def status(self, user_id, since_days=None):
@@ -221,7 +323,7 @@ class Dreaming:
                     args = arguments(self.db, self.root, self.port, user_id, config, 'plan', scope, since_days=since_days)
                     process = await asyncio.create_subprocess_exec(
                         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                        env={**os.environ, 'OWUI_DB': str(self.db)},
+                        env=child_env(OWUI_DB=str(self.db)),
                     )
                     try:
                         output, errors = await process.communicate()
@@ -238,11 +340,20 @@ class Dreaming:
         last = read_json(self.root / 'last.json', {})
         if last.pop('user_id', None) != user_id:
             last = None
-        _, upcoming = schedule_window(config, read_json(self.root / 'schedule.json', {}).get('date'), datetime.now(timezone.utc))
+        schedule = read_json(self.root / 'schedule.json', {})
+        _, upcoming = schedule_window(config, schedule.get('date'), datetime.now(timezone.utc))
         return {'running': self.running(user_id), 'last': last,
-                'scopes': scopes, 'plans': plans, 'next_scheduled_at': upcoming}
+                'scopes': scopes, 'plans': plans, 'next_scheduled_at': upcoming,
+                'schedule_accounts': account_summary(schedule)}
 
-    async def start(self, user_id, jobs, config, *, scheduled_date=None):
+    def schedule_record(self):
+        """Fork: the last daily run account by account (ids and counts), to find what can be rolled back."""
+        schedule = read_json(self.root / 'schedule.json', {})
+        return {'date': schedule.get('date'), 'users': schedule.get('users') or []}
+
+    async def start(self, user_id, jobs, config, *, scheduled_date=None, all_users=False, owner=None):
+        """Fork: ``all_users`` adds the other accounts to a scheduled batch. ``owner`` is the admin who
+        asked for a rollback of ``user_id``, an account that is not their own."""
         if not self.db:
             raise ValueError('Dreaming requires a local SQLite database')
         lock = dream.run_lock(self.root)
@@ -251,20 +362,26 @@ class Dreaming:
                 lock.close()
                 return
             command, scope, options = jobs[0]
+            if owner and (len(jobs) != 1 or command != 'rollback' or not await eligible_user(user_id, rollback=True)):
+                raise ValueError('Only a rollback can be run for another account, and only while it is active')
             if command in ('apply', 'rollback'):
                 artifact = await asyncio.to_thread(self.artifacts, user_id, 'proposals' if command == 'apply' else 'archive', options['name'])
                 if artifact.get('stale'):
                     raise ValueError('Proposal is stale')
                 jobs = [(command, artifact['scope'], options)]
             ready = asyncio.get_running_loop().create_future()
-            self.task = asyncio.create_task(self.batch(lock, user_id, jobs, config, scheduled_date, ready))
+            self.task = asyncio.create_task(self.batch(lock, user_id, jobs, config, scheduled_date, ready,
+                                                       all_users=bool(all_users and scheduled_date), owner=owner))
         except BaseException:
             lock.close()
             raise
         return await asyncio.shield(ready)
 
-    async def batch(self, lock, user_id, jobs, config, scheduled_date, ready):
+    async def batch(self, lock, user_id, jobs, config, scheduled_date, ready, *, all_users=False, owner=None):
         active_path = self.root / 'active.json'
+        # Fork: with the other accounts in the batch, the day is recorded once, when the batch is over,
+        # together with how each account went. `over` stays False when the server is shutting down.
+        results, over, stopped, task = [], False, False, None
         try:
             runs = self.root / 'runs'
             runs.mkdir(mode=0o700, exist_ok=True)
@@ -273,14 +390,19 @@ class Dreaming:
                 token = uuid4().hex
                 filename = f'{time.time_ns()}-{command}-{scope}.log'
                 record = dict(command=command, scope=scope, started_at=time.time(), id=token, log=filename, user_id=user_id)
-                env = {**os.environ, 'OWUI_DREAM_LOCK_FD': str(lock.fileno()), 'OWUI_DB': str(self.db)}
-                env.pop('OWUI_API_KEY', None)
+                env = child_env(OWUI_DREAM_LOCK_FD=str(lock.fileno()), OWUI_DB=str(self.db))
+                if owner:
+                    # Fork: a rollback of someone else's account. The admin sees and can stop it; the
+                    # child may ask for that account's vector index to be rebuilt and for nothing else.
+                    record.update(user_id=owner, account=user_id)
+                    task = Task(user_id, ('reset',), rollback=True)
+                    env[TASK_ENV] = self.issue(task)
                 with (runs / filename).open('ab') as output:
                     self.process = await asyncio.create_subprocess_exec(*args, env=env, pass_fds=(lock.fileno(),),
                                                                         stdout=output, stderr=asyncio.subprocess.STDOUT)
                 write_json(active_path, record)
                 if not ready.done():
-                    if scheduled_date:
+                    if scheduled_date and not all_users:
                         write_json(self.root / 'schedule.json', {'date': scheduled_date})
                     ready.set_result({'id': token, 'command': command, 'scope': scope, 'started_at': record['started_at']})
                 stop = self.root / f'stop-{token}'
@@ -302,19 +424,109 @@ class Dreaming:
                 self.cache.clear()
                 if stop.exists():
                     stop.unlink(missing_ok=True)
+                    stopped = True
                     break
+            if all_users and not stopped:
+                await self.others(lock, user_id, config, runs, results)
+            over = True
         except Exception as exc:
+            over = ready.done()
             if not ready.done():
                 ready.set_exception(exc)
             log.exception('Dreaming job failed')
         finally:
+            if task is not None:
+                self.revoke(task)
             if self.process and self.process.returncode is None:
                 with suppress(ProcessLookupError):
                     self.process.terminate()
                 await self.process.wait()
             self.process = None
             active_path.unlink(missing_ok=True)
+            if all_users and over:
+                write_json(self.root / 'schedule.json', {'date': scheduled_date, 'users': results})
             lock.close()
+
+    def other_accounts(self, excluded):
+        with closing(sqlite3.connect(Path(self.db).resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            rows = db.execute("select id from user where role in ('user', 'admin') and id != ? order by created_at, id",
+                              (excluded,)).fetchall()
+        return [row[0] for row in rows]
+
+    async def others(self, lock, owner, config, runs, results):
+        """Fork: the profile of every other account that has memory on, oldest account first.
+
+        Each account is one run of its own. What goes wrong in one is written down and the next one
+        starts; only the admin's stop ends the batch early.
+        """
+        for user_id in await asyncio.to_thread(self.other_accounts, owner):
+            entry = {'user_id': user_id, 'ok': False, 'chats': 0, 'calls': 0}
+            try:
+                if not await eligible_user(user_id):
+                    continue
+                results.append(entry)
+                if await self.account(lock, owner, user_id, config, runs, entry):
+                    return
+            except Exception:
+                if entry not in results:
+                    results.append(entry)
+                log.exception('Dreaming failed for account %s', user_id)
+
+    async def account(self, lock, owner, user_id, config, runs, entry):
+        """One account's daily profile: global scope, applied at once. True when the admin stopped it.
+
+        The child gets a task token instead of an API key. The token is good for this account, the
+        configured models, `schedule_user_max_calls` digest calls and FOLD_CALLS fold calls, and
+        only until the child exits.
+        """
+        calls = config['schedule_user_max_calls']
+        task = Task(user_id, ('model', 'update'), budgets={'digest': calls, 'fold': FOLD_CALLS}, models={
+            'digest': {config['dream_digest_model'] or config['dream_model'], config['dream_fallback_model']},
+            'fold': {config['dream_model']},
+        })
+        token = uuid4().hex
+        stamp = time.time_ns()
+        filename, summary = f'{stamp}-profile-{dream.GLOBAL_SCOPE}.log', runs / f'{stamp}-summary.json'
+        args = arguments(self.db, self.root, self.port, user_id, config, 'profile', dream.GLOBAL_SCOPE, max_calls=calls,
+                         auto_apply=True, fold_chunks=FOLD_CHUNKS, summary=summary)
+        record = dict(command='profile', scope=dream.GLOBAL_SCOPE, started_at=time.time(), id=token, log=filename,
+                      user_id=owner, account=user_id)
+        stop = self.root / f'stop-{token}'
+        try:
+            env = child_env(OWUI_DREAM_LOCK_FD=str(lock.fileno()), OWUI_DB=str(self.db), **{TASK_ENV: self.issue(task)})
+            with (runs / filename).open('ab') as output:
+                self.process = await asyncio.create_subprocess_exec(*args, env=env, pass_fds=(lock.fileno(),),
+                                                                    stdout=output, stderr=asyncio.subprocess.STDOUT)
+            write_json(self.root / 'active.json', record)
+            while self.process.returncode is None:
+                if stop.exists():
+                    with suppress(ProcessLookupError):
+                        self.process.terminate()
+                try:
+                    await asyncio.wait_for(self.process.wait(), 0.5)
+                except asyncio.TimeoutError:
+                    continue
+            counts = read_json(summary, {}) or {}
+            entry.update(ok=self.process.returncode == 0, exit_code=self.process.returncode,
+                         chats=int(counts.get('digested') or 0), applied=bool(counts.get('applied')))
+            if counts.get('proposal'):
+                # Nobody reviews the proposal of another account; its record is the archive.
+                written = artifact_path(self.root, 'proposals', counts['proposal'])
+                written.unlink(missing_ok=True)
+                written.with_suffix('.md').unlink(missing_ok=True)
+        finally:
+            self.revoke(task)
+            entry['calls'] = sum(task.used.values())
+            if self.process and self.process.returncode is None:
+                with suppress(ProcessLookupError):
+                    self.process.terminate()
+                await self.process.wait()
+            summary.unlink(missing_ok=True)
+            self.cache.clear()
+        if stop.exists():
+            stop.unlink(missing_ok=True)
+            return True
+        return False
 
     def stop(self, user_id):
         active = self.running(user_id)
@@ -347,7 +559,8 @@ class Dreaming:
                             if config['schedule_consolidate'] and scope in extractors:
                                 jobs.append(('consolidate', scope, options))
                         date = now.astimezone(ZoneInfo(config['schedule_timezone'])).date().isoformat()
-                        await self.start(user_id, jobs, config, scheduled_date=date)
+                        await self.start(user_id, jobs, config, scheduled_date=date,
+                                         all_users=config.get('schedule_all_users'))
             except BlockingIOError:
                 pass
             except Exception:
