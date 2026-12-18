@@ -3856,7 +3856,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     form_data['messages'],
                 )
 
-        if not use_builtin_tools and await memory_context_enabled(user, features):
+        if not use_builtin_tools and await memory_context_enabled(user, features, metadata.get('chat_id')):
             form_data = await add_memory_context(request, form_data, user, model, event_emitter=extra_params.get('__event_emitter__'))
 
         if 'web_search' in features and features['web_search'] and await Config.get('web.search.enable'):
@@ -4486,12 +4486,17 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     await redact_foreign_memory_context(request, form_data['messages'], user, model)
 
     # Added after compaction: it can summarize away the copy the model had, and it should not summarize this turn's.
-    if use_builtin_tools and not metadata.get('assistant_message_id') and await memory_context_enabled(user, features):
+    if use_builtin_tools and not metadata.get('assistant_message_id') and await memory_context_enabled(user, features, metadata.get('chat_id')):
         initial_output.extend(await preload_memory(request, form_data['messages'], user, model))
-    for name, manifest in manifests.items():
+    # Fork: hidden context about the caller (which skills and knowledge they have) stays out of a
+    # conversation that others read.
+    from open_webui.utils.memory_system.collaboration import private_context_allowed
+
+    private_context = await private_context_allowed(metadata.get('chat_id'), getattr(user, 'id', None))
+    for name, manifest in manifests.items() if private_context else ():
         if get_last_tool_result(form_data['messages'], name) != manifest:
             initial_output.extend(hidden_tool_result(name, manifest))
-    if skill_tools_enabled and not metadata.get('assistant_message_id'):
+    if private_context and skill_tools_enabled and not metadata.get('assistant_message_id'):
         initial_output.extend(
             await preload_skills(
                 form_data['messages'],

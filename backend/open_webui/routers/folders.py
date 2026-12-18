@@ -10,7 +10,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from open_webui.config import UPLOAD_DIR
-from open_webui.env import ENABLE_CHAT_COLLABORATION
+from open_webui.env import ENABLE_SHARED_FOLDERS
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_session
@@ -646,7 +646,7 @@ async def update_folder_access_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    if not ENABLE_CHAT_COLLABORATION and (form_data.access_grants or form_data.share_mode):
+    if not ENABLE_SHARED_FOLDERS and (form_data.access_grants or form_data.share_mode):
         # Fork: refused before any grant is stored. Removing existing grants stays possible.
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Shared folders are turned off on this server.')
 

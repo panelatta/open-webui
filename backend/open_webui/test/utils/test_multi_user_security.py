@@ -167,9 +167,8 @@ async def test_response_owner_provider_and_shared_chat_acl(registry, monkeypatch
     for scope, user in [("scope-a", OTHER), ("scope-b", OWNER)]:
         with pytest.raises(HTTPException):
             await artifact_access.require_artifact("response", "resp-a", scope, user)
+    # Access to the conversation the response was made in does not hand its provider state over.
     access.return_value = SimpleNamespace(id="chat-a")
-    await artifact_access.require_artifact("response", "resp-a", "scope-a", OTHER)
-    access.return_value = None
     with pytest.raises(HTTPException):
         await artifact_access.require_artifact("response", "resp-a", "scope-a", OTHER)
 

@@ -54,8 +54,9 @@ from open_webui.models.shared_chats import (
     ShareChatForm,
     SharedChatResponse,
     SharedChats,
-    allowed_share_mode,
+    effective_share_mode,
 )
+from open_webui.utils.memory_system.collaboration import SHARED_CHAT_TOOL_NAMES, collaborative_meta, is_collaborative
 from open_webui.utils.memory_system.history import invalidate_corpus
 from open_webui.utils.memory_system.scope import is_memory_excluded
 from open_webui.models.tags import TagModel, Tags, get_tag_id
@@ -116,6 +117,15 @@ CHAT_CONFIG_KEYS = {
 
 
 COLLABORATION_OFF = 'Conversations that others can continue are turned off on this server.'
+COLLABORATION_NEEDS_COPY = 'Others can reply only in a shared copy of a conversation. Create one first.'
+
+
+def require_collaborative(chat) -> None:
+    """Fork: a share others can reply in is given only for a collaborative copy."""
+    if not ENABLE_CHAT_COLLABORATION:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=COLLABORATION_OFF)
+    if not is_collaborative(chat.meta):
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=COLLABORATION_NEEDS_COPY)
 
 
 def overlay_response_streams(chat_data: dict, response_streams: list[dict]) -> dict:
@@ -206,11 +216,13 @@ async def chat_response(chat, db=None) -> ChatResponse:
 def for_other_reader(data: dict) -> dict:
     """A chat response as anyone but the owner gets it (fork): the shareable projection of the chat,
     and none of the owner's own bookkeeping (variables, tags and other meta, folder)."""
+    collaborative = is_collaborative(data.get('meta'))
     return {
         **data,
-        'chat': shareable_chat(data.get('chat')),
+        # In a collaborative copy the calls of the few tools it may use are part of what everyone sees.
+        'chat': shareable_chat(data.get('chat'), SHARED_CHAT_TOOL_NAMES if collaborative else frozenset()),
         'variables': {},
-        'meta': {},
+        'meta': {'collaborative': True, 'memory_excluded': True} if collaborative else {},
         'folder_id': None,
     }
 
@@ -1047,7 +1059,10 @@ async def set_chat_memory_excluded(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.set_memory_excluded(id, user.id, form_data.excluded)
+    try:
+        chat = await Chats.set_memory_excluded(id, user.id, form_data.excluded)
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     if chat is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     invalidate_corpus(user.id)
@@ -1477,7 +1492,7 @@ async def get_shared_chat_by_id(
             if chat:
                 data = await shared_chat_response(chat, user, db=db)
                 data['write_access'] = live
-                data['chat']['share_mode'] = allowed_share_mode(shared.chat.get('share_mode'))
+                data['chat']['share_mode'] = effective_share_mode(shared.chat.get('share_mode'))
                 return data
 
         raise HTTPException(
@@ -1678,7 +1693,9 @@ async def get_chat_by_id(
         )
         if chat.user_id != user.id:
             # Fork: the overlay puts the raw stream of a reply in progress back in.
-            data['chat'] = shareable_chat(data['chat'])
+            data['chat'] = shareable_chat(
+                data['chat'], SHARED_CHAT_TOOL_NAMES if is_collaborative(chat.meta) else frozenset()
+            )
         data['context_usage'] = await get_chat_context_usage(chat)
         data['task_ids'] = (
             await Chats.filter_task_ids_by_user_id(
@@ -2419,12 +2436,12 @@ async def share_chat_by_id(
 ):
     if user.role != 'admin' and not await has_permission(user.id, 'chat.share', await Config.get('user.permissions')):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
-    if not ENABLE_CHAT_COLLABORATION and form_data and form_data.share_mode == 'continue':
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=COLLABORATION_OFF)
 
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if not chat:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    if form_data and form_data.share_mode == 'continue':
+        require_collaborative(chat)
 
     # If a share already exists, re-snapshot it
     if chat.share_id:
@@ -2457,6 +2474,89 @@ async def share_chat_by_id(
         data={'share_id': shared.id},
     )
     return await chat_response(chat, db=db)
+
+
+# Fork: a copy of a conversation that others can reply in
+
+
+class CollaborativeCopyForm(BaseModel):
+    access_grants: list[dict] = Field(default_factory=list)
+    title: str | None = Field(default=None, max_length=300)
+
+
+@router.post('/{id}/collaborate', response_model=ChatResponse | None)
+async def create_collaborative_copy(
+    request: Request,
+    id: str,
+    form_data: CollaborativeCopyForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Make a collaborative copy of the caller's conversation and share it for replies.
+
+    The copy holds what a reader of the page sees of the original (the same projection as a link
+    share) and is marked collaborative from its first moment, so nothing private is ever stored in it.
+    The original is not touched and stays as private as it was.
+    """
+    if not ENABLE_CHAT_COLLABORATION:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=COLLABORATION_OFF)
+    if user.role != 'admin' and not await has_permission(user.id, 'chat.share', await Config.get('user.permissions')):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
+    if not chat:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    if is_collaborative(chat.meta):
+        raise HTTPException(status.HTTP_409_CONFLICT, detail='This conversation is already a shared copy.')
+    # Refused before anything is created.
+    grants = await validate_access_grants(
+        await Config.get('user.permissions'),
+        user.id,
+        user.role,
+        form_data.access_grants,
+        resource_type='shared_chat',
+        db=db,
+    )
+
+    copied = shareable_chat(chat.chat)
+    copied.pop('share_mode', None)
+    copied['title'] = (form_data.title or '').strip() or f'Copy of {chat.title}'
+    chats = await Chats.import_chats(
+        user.id,
+        [
+            ChatImportForm(
+                **{
+                    'chat': copied,
+                    'meta': collaborative_meta(chat.id),
+                    'variables': {},
+                    'pinned': False,
+                    'folder_id': None,
+                }
+            )
+        ],
+        db=db,
+    )
+    if not chats or not is_collaborative(chats[0].meta):
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+    copy = chats[0]
+    shared = await SharedChats.create(copy.id, user.id, db=db, share_mode='continue')
+    if not shared:
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+    copy = await Chats.update_chat_share_id_by_id(copy.id, shared.id, db=db)
+    if not copy:
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+    await AccessGrants.set_access_grants('shared_chat', copy.id, grants, db=db)
+    from open_webui.socket.main import refresh_chat_access
+
+    await refresh_chat_access(copy.id)
+    await publish_event(
+        request,
+        EVENTS.CHAT_SHARED,
+        actor=user,
+        subject_id=copy.id,
+        data={'share_id': shared.id, 'collaborative_copy_of': chat.id},
+    )
+    invalidate_corpus(user.id)
+    return await chat_response(copy, db=db)
 
 
 # Delete shared chat
@@ -2503,9 +2603,6 @@ async def update_shared_chat_access_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    if not ENABLE_CHAT_COLLABORATION and form_data.share_mode == 'continue':
-        # Fork: refused before any grant is stored.
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=COLLABORATION_OFF)
     if user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS:
         chat = await Chats.get_chat_by_id(id, db=db)
     else:
@@ -2515,6 +2612,9 @@ async def update_shared_chat_access_by_id(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
+    if form_data.share_mode == 'continue':
+        # Fork: refused before any grant is stored.
+        require_collaborative(chat)
 
     form_data.access_grants = await validate_access_grants(
         await Config.get('user.permissions'),

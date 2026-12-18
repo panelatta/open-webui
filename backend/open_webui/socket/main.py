@@ -58,6 +58,8 @@ from open_webui.utils.access_control.files import has_access_to_note_files
 from open_webui.utils.access_control.notes import has_note_access
 from open_webui.utils.auth import decode_token, get_verified_user_by_token
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
+from open_webui.utils.chat_privacy import shareable_event
+from open_webui.utils.memory_system.collaboration import SHARED_CHAT_TOOL_NAMES, chat_is_collaborative
 from open_webui.utils.json_codec import SOCKETIO_JSON, JSONCodec, dumps_bytes
 from open_webui.utils.misc import get_output_text
 from open_webui.utils.redis import (
@@ -1714,10 +1716,12 @@ async def get_event_emitter(request_info, update_db=True):
         return await _make_channel_emitter(request_info)
 
     last_shared_emit = 0.0
+    # Fork: whether the conversation is a collaborative copy; read once, when the first event for others is due.
+    collaborative = None
     output = None
 
     async def __event_emitter__(event_data):
-        nonlocal last_shared_emit, output
+        nonlocal last_shared_emit, output, collaborative
         user_id = request_info['user_id']
         chat_id = request_info['chat_id']
         message_id = request_info['message_id']
@@ -1792,6 +1796,13 @@ async def get_event_emitter(request_info, update_db=True):
                     if output is not None:
                         payload['output'] = output
                     shared_event = {'type': 'chat:completion', 'data': payload}
+            if shared_event:
+                # Fork: the others in a collaborative copy get live what they would get on loading it:
+                # the shareable projection, not the raw event.
+                if collaborative is None:
+                    collaborative = await chat_is_collaborative(chat_id)
+                if collaborative:
+                    shared_event = shareable_event(shared_event, SHARED_CHAT_TOOL_NAMES)
             if shared_event:
                 await sio.emit(
                     'events',

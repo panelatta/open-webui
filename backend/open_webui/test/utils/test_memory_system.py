@@ -9,6 +9,17 @@ import pytest
 
 from open_webui.utils.memory_system import context, dream, history, scope, tools
 
+
+@pytest.fixture(autouse=True)
+def own_conversation(monkeypatch):
+    """The conversations in these tests are the caller's own ordinary ones (no chat table here)."""
+    from unittest.mock import AsyncMock as _AsyncMock
+
+    from open_webui.utils.memory_system import collaboration
+
+    monkeypatch.setattr(collaboration, 'private_context_allowed', _AsyncMock(return_value=True))
+
+
 DAY = 86400
 NOW = 1_800_000_000
 

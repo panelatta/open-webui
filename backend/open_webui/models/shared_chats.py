@@ -6,6 +6,7 @@ from typing import Literal, Optional
 from open_webui.env import ENABLE_CHAT_COLLABORATION
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.utils.chat_privacy import shareable_chat
+from open_webui.utils.memory_system.collaboration import is_collaborative
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,9 +16,15 @@ log = logging.getLogger(__name__)
 ChatShareMode = Literal['continue'] | None
 
 
-def allowed_share_mode(share_mode):
-    """'continue' lets other accounts write in the conversation; only with collaboration switched on."""
-    return share_mode if share_mode == 'continue' and ENABLE_CHAT_COLLABORATION else None
+def allowed_share_mode(share_mode, meta=None):
+    """'continue' lets other accounts write in the conversation: only a collaborative copy may have it,
+    and only with collaboration switched on. `meta` is the meta of the conversation being shared."""
+    return share_mode if share_mode == 'continue' and ENABLE_CHAT_COLLABORATION and is_collaborative(meta) else None
+
+
+def effective_share_mode(stored):
+    """A stored share mode as it is in force now."""
+    return stored if stored == 'continue' and ENABLE_CHAT_COLLABORATION else None
 
 
 class ShareChatForm(BaseModel):
@@ -91,7 +98,7 @@ class SharedChatsTable:
                 user_id=user_id,
                 title=chat.title,
                 # Fork: a snapshot holds what a reader of the page may see, nothing else of the stored chat.
-                chat={**shareable_chat(chat.chat), 'share_mode': allowed_share_mode(share_mode)},
+                chat={**shareable_chat(chat.chat), 'share_mode': allowed_share_mode(share_mode, chat.meta)},
                 created_at=now,
                 updated_at=now,
             )
@@ -122,7 +129,9 @@ class SharedChatsTable:
             requested = form_data.model_dump(exclude_unset=True) if form_data else {}
             shared_chat.chat = {
                 **shareable_chat(chat.chat),
-                'share_mode': allowed_share_mode(requested.get('share_mode', shared_chat.chat.get('share_mode'))),
+                'share_mode': allowed_share_mode(
+                    requested.get('share_mode', shared_chat.chat.get('share_mode')), chat.meta
+                ),
             }
             shared_chat.updated_at = int(time.time())
 
@@ -134,14 +143,16 @@ class SharedChatsTable:
         async with get_async_db_context(db) as db:
             shared = await db.get(SharedChat, share_id)
             if shared:
-                if share_mode is None and shared.chat.get('share_mode') == 'continue':
-                    from open_webui.models.chats import Chats
+                from open_webui.models.chats import Chats
 
-                    chat = await Chats.get_chat_by_id(shared.chat_id, db=db)
-                    if chat:
-                        shared.chat = shareable_chat(chat.chat)
-                        shared.title = chat.title
-                shared.chat = {**shareable_chat(shared.chat), 'share_mode': allowed_share_mode(share_mode)}
+                chat = await Chats.get_chat_by_id(shared.chat_id, db=db)
+                if share_mode is None and shared.chat.get('share_mode') == 'continue' and chat:
+                    shared.chat = shareable_chat(chat.chat)
+                    shared.title = chat.title
+                shared.chat = {
+                    **shareable_chat(shared.chat),
+                    'share_mode': allowed_share_mode(share_mode, chat.meta if chat else None),
+                }
                 await db.commit()
 
     async def get_by_id(self, share_id: str, db: Optional[AsyncSession] = None) -> Optional[SharedChatModel]:

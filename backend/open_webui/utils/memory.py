@@ -372,8 +372,12 @@ async def _emit_memory_search_status(event_emitter, description: str, *, done: b
         log.debug(f'Failed to emit memory search status: {e}')
 
 
-async def memory_context_enabled(user, features: dict) -> bool:
-    """Whether this request asked for memory context and the user may have it."""
+async def memory_context_enabled(user, features: dict, chat_id: str | None = None) -> bool:
+    """Whether this request asked for memory context and the user may have it.
+
+    `chat_id`: the conversation the turn belongs to. Fork: never in one that is not the caller's own
+    or that several accounts write in (see utils/memory_system/collaboration.py).
+    """
     if not (
         features.get('memory')
         and await Config.get('memories.enable')
@@ -381,11 +385,18 @@ async def memory_context_enabled(user, features: dict) -> bool:
     ):
         return False
     # features is client-supplied; re-check the permission the native FC path enforces.
-    return getattr(user, 'role', None) == 'admin' or await has_permission(
-        getattr(user, 'id', ''),
-        'features.memories',
-        await Config.get('user.permissions'),
-    )
+    if not (
+        getattr(user, 'role', None) == 'admin'
+        or await has_permission(
+            getattr(user, 'id', ''),
+            'features.memories',
+            await Config.get('user.permissions'),
+        )
+    ):
+        return False
+    from open_webui.utils.memory_system.collaboration import private_context_allowed
+
+    return await private_context_allowed(chat_id, getattr(user, 'id', None))
 
 
 async def recall_memories(request, messages: list[dict], user, model: dict | None = None, sent: str = '', event_emitter=None) -> str:
@@ -543,6 +554,10 @@ async def review_memory_after_turn(
 
     features = metadata.get('features') or {}
     if not features.get('memory'):
+        return
+    from open_webui.utils.memory_system.collaboration import private_context_allowed
+
+    if not await private_context_allowed(metadata.get('chat_id'), getattr(user, 'id', None)):
         return
 
     assistant_content = get_content_from_message(assistant_message)

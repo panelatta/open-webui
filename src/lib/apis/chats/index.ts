@@ -1117,6 +1117,28 @@ export const cloneSharedChatById = async (token: string, id: string) => {
 	return res;
 };
 
+// Fork: others reply in a copy of the conversation, never in the conversation itself. The copy holds what
+// a reader of the page sees and uses nobody's memory.
+export const createCollaborativeCopy = async (
+	token: string,
+	id: string,
+	accessGrants: object[],
+	title?: string
+) => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/collaborate`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		},
+		body: JSON.stringify({ access_grants: accessGrants, title })
+	});
+	const json = await res.json().catch(() => null);
+	if (!res.ok) throw getErrorDetail(json) ?? 'Could not create the shared copy.';
+	return json;
+};
+
 export const shareChatById = async (token: string, id: string, shareMode?: 'continue' | null) => {
 	let error = null;
 

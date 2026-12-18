@@ -439,6 +439,17 @@ async def redact_foreign_memory_context(request, messages: list[dict], user, mod
     conversation. Returns the number of contexts blanked. Never raises and fails closed: if
     the scope of a context cannot be established, it is blanked.
     """
+    # Fork: in a conversation that is not the caller's own, or that several accounts write in, no saved
+    # context is replayed at all, whatever its scope.
+    from open_webui.utils.memory_system.collaboration import private_context_allowed
+
+    if not await private_context_allowed(_current_chat_id(request), getattr(user, 'id', None)):
+        blanked = 0
+        for message in messages or []:
+            if isinstance(message, dict) and message.get('role') == 'tool' and 'memory_context' in _tool_message_text(message):
+                _blank_tool_message(message)
+                blanked += 1
+        return blanked
     try:
         return await _redact_foreign_memory_context(request, messages, user, model)
     except Exception:
