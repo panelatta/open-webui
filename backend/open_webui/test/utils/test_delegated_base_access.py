@@ -136,3 +136,6 @@ def test_guidance_below_the_marker_reaches_admins_only(stored, admin_gets, membe
     assert context.guidance_for(ADMIN, stored) == admin_gets
     assert context.guidance_for(MEMBER, stored) == member_gets
     assert context.guidance_for(SimpleNamespace(role='pending'), stored) == member_gets
+    # Accounts with settings but no guidance of their own are on the same rule.
+    assert context.guidance_for(SimpleNamespace(role='admin', settings={'ui': {'memory': True}}), stored) == admin_gets
+    assert context.guidance_for(SimpleNamespace(role='user', settings={'ui': {'memoryGuidance': ' '}}), stored) == member_gets

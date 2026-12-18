@@ -49,6 +49,7 @@ from open_webui.utils.auth import (
     validate_password,
 )
 from open_webui.utils.chat_variables import ChatVariablesError, normalize_user_variables, validate_user_variables
+from open_webui.utils.memory_system.settings import USER_GUIDANCE_KEY, user_guidance_update
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -545,6 +546,14 @@ async def update_user_settings_by_session_user(
             )
         ):
             ui_settings.pop('system', None)
+
+        # Fork: an account's own memory guidance goes to its model as stored, so its shape and size are
+        # settled here. No permission is asked for: without the memory feature the text is never read.
+        if USER_GUIDANCE_KEY in ui_settings:
+            try:
+                ui_settings[USER_GUIDANCE_KEY] = user_guidance_update(ui_settings[USER_GUIDANCE_KEY])
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     ui_notifications = ui_settings.get('notifications') if isinstance(ui_settings, dict) else None
     if (

@@ -150,7 +150,7 @@ def test_keep_newest_lines_drops_the_oldest_first():
 
 def _build(
     monkeypatch, model, *, sent='', memories=MEMORIES, recalled=(), conversations=(), config=None, excluded=False,
-    folder=None,
+    folder=None, user=None,
 ):
     values = dict(context.DEFAULTS)
     values['memories.user_char_limit'] = 20000
@@ -178,7 +178,7 @@ def _build(
     monkeypatch.setattr(memories_router, 'query_memory', calls.query)
 
     request = SimpleNamespace(state=SimpleNamespace(metadata={'chat_id': 'current'}))
-    user = SimpleNamespace(id='u1', timezone='UTC', role='admin')
+    user = user or SimpleNamespace(id='u1', timezone='UTC', role='admin')
     text = asyncio.run(
         context.build_personal_context(request, [{'role': 'user', 'content': 'hello'}], user, model, sent=sent)
     )
@@ -760,6 +760,36 @@ def test_memory_guidance_is_given_only_to_a_model_that_can_save(monkeypatch):
     no_bio = {'id': 'y', 'info': {'meta': {'memory_system': {'layers': {'bio': False}}}}}
     text, _ = _build(monkeypatch, no_bio, config=guidance)
     assert context.GUIDANCE_HEADING not in text
+
+
+def test_own_guidance_takes_the_place_of_the_instance_guidance(monkeypatch):
+    config = {'memories.personal_context.bio.guidance': '- general rule\n<!-- admin-only -->\n- operator rule'}
+
+    def render(role, own=None, **kwargs):
+        settings = {'ui': {'memoryGuidance': own}} if own is not None else None
+        user = SimpleNamespace(id='u1', timezone='UTC', role=role, settings=settings)
+        return _build(monkeypatch, PLAIN, config=config, user=user, **kwargs)[0]
+
+    def guidance_section(text):
+        return text.split(context.GUIDANCE_HEADING + '\n', 1)[1].split('\n\n', 1)[0]
+
+    assert guidance_section(render('user')) == context.GUIDANCE_INTRO + '\n- general rule'
+    assert guidance_section(render('admin')) == context.GUIDANCE_INTRO + '\n- general rule\n- operator rule'
+    for role in ('user', 'admin'):
+        first = render(role, '- rule of my own')
+        assert guidance_section(first) == context.GUIDANCE_INTRO + '\n- rule of my own'
+        assert 'general rule' not in first and 'operator rule' not in first
+        # Like the instance text it goes out with the first context only, and comes back after an exclusion.
+        assert context.GUIDANCE_HEADING not in render(role, '- changed later', sent=first)
+        excluded = render(role, '- rule of my own', excluded=True)
+        assert context.EXCLUDED_GUIDANCE in excluded and 'rule of my own' not in excluded
+        assert '- rule of my own' in render(role, '- rule of my own', sent=excluded)
+    assert guidance_section(render('user', '  ')) == context.GUIDANCE_INTRO + '\n- general rule'
+
+    # A member with nothing of their own under an instance text that is all operator's: no guidance section.
+    config['memories.personal_context.bio.guidance'] = '<!-- admin-only -->\n- operator rule'
+    assert context.GUIDANCE_HEADING not in render('user')
+    assert '- mine' in render('user', '- mine')
 
 
 @pytest.mark.parametrize('guidance', ['', 'Save book preferences.'])

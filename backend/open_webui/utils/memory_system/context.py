@@ -51,7 +51,12 @@ from open_webui.utils.memory_system.scope import (
     split_memory_path,
     visible_scopes,
 )
-from open_webui.utils.memory_system.settings import ENABLE_KEY, FOLDER_PRIORITY_KEY, GUIDANCE_CHAR_LIMIT
+from open_webui.utils.memory_system.settings import (
+    ENABLE_KEY,
+    FOLDER_PRIORITY_KEY,
+    GUIDANCE_CHAR_LIMIT,
+    USER_GUIDANCE_KEY,
+)
 
 log = logging.getLogger(__name__)
 
@@ -80,9 +85,11 @@ DEFAULTS = {
 }
 
 GUIDANCE_HEADING = '# Memory Guidance'
-# Fork: the guidance text is one setting for the whole instance. What follows a line with this marker is
-# delivered only when the person talking is an admin, so an operator's own wishes (their characters, their
-# projects) do not go into other people's conversations. Same convention as '<!-- per-request -->' in prompts.
+# Fork: the instance guidance is what an account without guidance of its own receives. What follows a line
+# with this marker is delivered only when the person talking is an admin, so an operator's own wishes (their
+# characters, their projects) do not go into other people's conversations. Same convention as
+# '<!-- per-request -->' in prompts. An operator's wishes now belong in their own settings; the marker stays
+# so that an instance text which still carries one keeps its private part private.
 ADMIN_ONLY_MARKER = '<!-- admin-only -->'
 EXCLUDED_GUIDANCE = '本对话不计入记忆。只有用户明确要求记住时，才调用 `bio`。'
 RESTORED_GUIDANCE = '本对话已恢复计入记忆，按普通对话的规则使用 `bio`。'
@@ -143,12 +150,32 @@ async def personal_context_config() -> dict:
     return config
 
 
-def guidance_for(user, guidance) -> str:
-    """The memory guidance as this user's model receives it.
+def personal_guidance(user) -> str:
+    """The guidance this user wrote in their own settings, as stored; empty when there is none.
 
-    An admin gets the text with the marker line taken out and nothing else changed; everyone else
-    gets what stands before the marker, which may be nothing.
+    The settings are free-form JSON, held as a model or as a plain dict depending on where the user
+    object was made: anything that is not a non-blank string counts as none.
     """
+    settings = getattr(user, 'settings', None)
+    ui = settings.get('ui') if isinstance(settings, dict) else getattr(settings, 'ui', None)
+    value = ui.get(USER_GUIDANCE_KEY) if isinstance(ui, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        return ''
+    return value[:GUIDANCE_CHAR_LIMIT]
+
+
+def guidance_for(user, guidance) -> str:
+    """The memory guidance as this user's model receives it; ``guidance`` is the instance text.
+
+    Fork: a user who wrote their own guidance gets that and nothing of the instance text. It is read
+    from the user the context is built for, so it reaches that user's conversations only.
+
+    Otherwise the instance text applies: an admin gets it with the marker line taken out and nothing
+    else changed; everyone else gets what stands before the marker, which may be nothing.
+    """
+    own = personal_guidance(user)
+    if own:
+        return own
     if not isinstance(guidance, str) or ADMIN_ONLY_MARKER not in guidance:
         return guidance if isinstance(guidance, str) else ''
     head, _, tail = guidance.partition(ADMIN_ONLY_MARKER)
