@@ -151,6 +151,17 @@ async def get_all_users(
     }
 
 
+# Fork: what one ordinary account may learn about another: who they are, not how to reach them.
+PUBLIC_USER_FIELDS = {'id', 'name', 'role', 'profile_image_url'}
+
+
+def public_user_fields(viewer, target: dict) -> dict:
+    """`target` as `viewer` may see it. Admins and the account itself see everything."""
+    if getattr(viewer, 'role', None) == 'admin' or target.get('id') == getattr(viewer, 'id', None):
+        return target
+    return {**{key: value for key, value in target.items() if key in PUBLIC_USER_FIELDS}, 'email': ''}
+
+
 @router.get('/search', response_model=UserInfoListResponse)
 async def search_users(
     query: str | None = None,
@@ -168,14 +179,21 @@ async def search_users(
     filter = {}
     if query:
         filter['query'] = query
+    if user.role != 'admin':
+        # Fork: other accounts are found by name only, and their private fields are left out.
+        filter['name_only'] = True
 
-    return await Users.get_users(
+    result = await Users.get_users(
         filter=filter,
         sort={'order_by': order_by, 'direction': direction},
         skip=skip,
         limit=limit,
         db=db,
     )
+    return {
+        'users': [public_user_fields(user, found.model_dump()) for found in result['users']],
+        'total': result['total'],
+    }
 
 
 # User Groups
@@ -798,15 +816,19 @@ async def get_user_by_id(user_id: str, user=Depends(get_admin_user), db: AsyncSe
 async def get_user_info_by_id(
     user_id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
 ):
+    viewer = user
     user = await Users.get_user_by_id(user_id, db=db)
     if user:
         groups = await Groups.get_groups_by_member_id(user_id, db=db)
         return UserInfoResponse(
-            **{
-                **user.model_dump(),
-                'groups': [{'id': group.id, 'name': group.name} for group in groups],
-                'is_active': await Users.is_user_active(user_id, db=db),
-            }
+            **public_user_fields(
+                viewer,
+                {
+                    **user.model_dump(),
+                    'groups': [{'id': group.id, 'name': group.name} for group in groups],
+                    'is_active': await Users.is_user_active(user_id, db=db),
+                },
+            )
         )
     else:
         raise HTTPException(
@@ -1030,6 +1052,15 @@ async def update_user_by_id(
         update_data = {}
         if form_data.role is not None:
             update_data['role'] = form_data.role
+            if form_data.role == 'admin' and user.role != 'admin':
+                # Fork: an account that becomes an admin signs in again, under the admin sign-in rules.
+                try:
+                    await Auths.revoke_sessions_by_user_id(user_id, db=db)
+                except ValueError as e:
+                    raise HTTPException(status.HTTP_409_CONFLICT, detail=str(e))
+                from open_webui.socket.main import disconnect_user_sessions
+
+                await disconnect_user_sessions(user_id)
         if form_data.name is not None:
             update_data['name'] = form_data.name
         if form_data.email is not None:

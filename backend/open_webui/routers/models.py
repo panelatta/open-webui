@@ -301,6 +301,10 @@ async def get_models(
         # callers, mirroring the per-id endpoint.
         if not write_access:
             data['params'] = {}
+        # Fork: a model shared with ordinary accounts does not hand them its owner's email address.
+        owner = data.get('user')
+        if owner and user.role != 'admin' and owner.get('id') != user.id:
+            data['user'] = {**owner, 'email': ''}
         items.append(ModelAccessResponse(**data, write_access=write_access))
 
     return ModelAccessListResponse(

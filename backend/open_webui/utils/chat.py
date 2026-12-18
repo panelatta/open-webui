@@ -122,6 +122,9 @@ async def dispatch_chat_completion(
     # them as query parameters.
     request.state.bypass_filter = bypass_filter
     request.state.bypass_system_prompt = bypass_system_prompt
+    # Fork: marks the request as one the server itself is dispatching. The provider routes trust
+    # internal metadata (a fallback's base model swap) only then, never from an outside request body.
+    request.state.internal_chat_dispatch = True
 
     if hasattr(request.state, 'metadata'):
         if 'metadata' not in form_data:

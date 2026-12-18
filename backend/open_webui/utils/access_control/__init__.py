@@ -307,6 +307,62 @@ async def validate_access_grants(
     return allowed
 
 
+DELEGATED_BASE_ACCESS_KEY = 'models.delegated_base_access'
+
+
+async def has_delegated_base_access(model_info, db=None) -> bool:
+    """Fork: whether this workspace model may be used by those it is shared with although they
+    have no access to its base model.
+
+    Ordinarily a preset is usable only by someone who could use its base model directly. An
+    admin can vouch for one preset and one base model in server configuration
+    (``models.delegated_base_access``: ``{preset id: base model id}``); nothing a model's own
+    record says, and so nothing its editors can write, grants this. It holds only while all of
+    the following are true, and any doubt or database error means no:
+
+    - the object asked about has exactly the configured base (a copy whose base was swapped,
+      as fallback makes, is not vouched for);
+    - the stored preset is active and still has that base;
+    - the base is a bare provider model: it has no record, or a record without a base of its own;
+    - the preset's owner is an admin now.
+    """
+    from open_webui.internal.db import get_async_db_context
+    from open_webui.models.config import Config
+    from open_webui.models.models import Model
+    from open_webui.models.users import User
+    from sqlalchemy import select
+
+    base_id = getattr(model_info, 'base_model_id', None)
+    model_id = getattr(model_info, 'id', None)
+    if not model_id or not base_id:
+        return False
+    try:
+        mapping = await Config.get(DELEGATED_BASE_ACCESS_KEY, db=db)
+        if not isinstance(mapping, dict) or mapping.get(model_id) != base_id:
+            return False
+        async with get_async_db_context(db) as session:
+            rows = {
+                row.id: row
+                for row in (
+                    await session.execute(
+                        select(Model.id, Model.base_model_id, Model.is_active, Model.user_id).where(
+                            Model.id.in_([model_id, base_id])
+                        )
+                    )
+                ).all()
+            }
+            preset, base = rows.get(model_id), rows.get(base_id)
+            if preset is None or not preset.is_active or preset.base_model_id != base_id:
+                return False
+            if base is not None and base.base_model_id:
+                return False
+            owner_role = (await session.execute(select(User.role).where(User.id == preset.user_id))).scalar_one_or_none()
+        return owner_role == 'admin'
+    except Exception:
+        log.exception('Could not establish delegated base model access for %r; denying it', model_id)
+        return False
+
+
 async def has_base_model_access(
     user_id: str,
     model_info,
@@ -327,6 +383,10 @@ async def has_base_model_access(
     """
     from open_webui.models.access_grants import AccessGrants
     from open_webui.models.models import Models
+
+    # Fork: an admin has vouched for exactly this preset on exactly this base.
+    if user_role != 'admin' and await has_delegated_base_access(model_info, db=db):
+        return True
 
     base_model_id = getattr(model_info, 'base_model_id', None)
     seen = {model_info.id}

@@ -49,7 +49,8 @@ class MfaResetTicket(BaseModel):
 
 class MfaChallenge(BaseModel):
     token_hash: str
-    type: Literal['enroll', 'verify', 'replace', 'recover']
+    # 'optin': a signed-in user without an authenticator sets one up by choice (fork).
+    type: Literal['enroll', 'verify', 'replace', 'recover', 'optin']
     expires_at: int
     attempts: int = Field(default=0, ge=0)
     auth_method: Literal['password', 'ldap', 'oauth', 'trusted_header', 'system', 'api']
@@ -134,6 +135,9 @@ class MfaStatusResponse(BaseModel):
     enabled: bool
     required: bool
     recovery_codes_remaining: int
+    # Fork: MFA is switched on for this instance, and this account may turn its own authenticator on or off.
+    available: bool = False
+    optional: bool = False
 
 
 class MfaSetupResponse(BaseModel):

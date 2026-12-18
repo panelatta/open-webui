@@ -6,8 +6,14 @@
 	import type { MfaManagementFlow } from '$lib/components/auth/MfaManagement.svelte';
 	const i18n: any = getContext('i18n');
 	const showMfaManagement = getContext<(flow: MfaManagementFlow) => void>('showMfaManagement');
-	let status: { enabled: boolean; required: boolean; recovery_codes_remaining: number } | null =
-		null;
+	// `optional`: this account may turn its own authenticator on or off (fork).
+	let status: {
+		enabled: boolean;
+		required: boolean;
+		available?: boolean;
+		optional?: boolean;
+		recovery_codes_remaining: number;
+	} | null = null;
 	let code = '';
 	let recovery = false;
 	let busy = false;
@@ -27,6 +33,41 @@
 		localStorage.removeItem('token');
 		window.location.href = '/auth?state=logout&form=signin';
 	};
+	const fail = (e: unknown) => {
+		reauthenticate = e instanceof Error && e.message === 'reauthentication_required';
+		error = reauthenticate
+			? $i18n.t('Sign in again before changing your authenticator settings.')
+			: e instanceof Error
+				? e.message
+				: String(e);
+	};
+	// Setting one up by choice: the same enrollment screens as at sign-in, then sign in again.
+	const setUp = async () => {
+		if (busy) return;
+		busy = true;
+		error = '';
+		try {
+			showMfaManagement({ challenge: await mfaRequest('enable', {}, localStorage.token) });
+		} catch (e) {
+			fail(e);
+		} finally {
+			busy = false;
+		}
+	};
+	const turnOff = async () => {
+		if (busy || !code) return;
+		busy = true;
+		error = '';
+		try {
+			await mfaRequest('disable', { code, recovery }, localStorage.token);
+			code = '';
+			signIn();
+		} catch (e) {
+			fail(e);
+		} finally {
+			busy = false;
+		}
+	};
 	const manage = async (replace: boolean) => {
 		if (busy) return;
 		if (!replace) {
@@ -41,19 +82,14 @@
 			code = '';
 			showMfaManagement({ challenge: response });
 		} catch (e) {
-			reauthenticate = e instanceof Error && e.message === 'reauthentication_required';
-			error = reauthenticate
-				? $i18n.t('Sign in again before changing your authenticator settings.')
-				: e instanceof Error
-					? e.message
-					: String(e);
+			fail(e);
 		} finally {
 			busy = false;
 		}
 	};
 </script>
 
-{#if status?.required || error}
+{#if status?.required || status?.optional || error}
 	<UserSettingSection title={$i18n.t('Multi-factor authentication')}>
 		<div class="space-y-2.5 text-xs">
 			{#if status}
@@ -63,13 +99,19 @@
 							? $i18n.t('Authenticator configured')
 							: $i18n.t('Authenticator not configured')}</span
 					>
-					{#if status.required && status.enabled}<button
+					{#if (status.required || status.optional) && status.enabled}<button
 							id={`${labelId}-control`}
 							type="button"
 							class={actionButtonClass}
 							on:click={() => {
 								show = !show;
 							}}>{show ? $i18n.t('Hide') : $i18n.t('Manage')}</button
+						>{:else if status.optional && !status.enabled}<button
+							id={`${labelId}-control`}
+							type="button"
+							class={actionButtonClass}
+							disabled={busy}
+							on:click={setUp}>{$i18n.t('Set up')}</button
 						>{/if}
 				</UserSettingRow>
 				<p class="text-[0.6875rem] text-base-400 dark:text-base-600">
@@ -77,9 +119,13 @@
 						? $i18n.t('{{COUNT}} recovery codes remaining', {
 								COUNT: status.recovery_codes_remaining
 							})
-						: $i18n.t('Managed by your administrator.')}
+						: status.optional
+							? $i18n.t(
+									'Optional. Once it is set up, signing in with your password also asks for a code.'
+								)
+							: $i18n.t('Managed by your administrator.')}
 				</p>
-				{#if show && status.required && status.enabled}
+				{#if show && (status.required || status.optional) && status.enabled}
 					<div class="w-full sm:max-w-md space-y-2.5 py-1">
 						<p class="text-[0.6875rem] leading-4 text-base-400 dark:text-base-500">
 							{$i18n.t('Verify with a fresh code. Changes sign out all devices.')}
@@ -114,7 +160,12 @@
 								class={actionButtonClass}
 								disabled={busy || !code}
 								on:click={() => manage(false)}>{$i18n.t('Generate recovery codes')}</button
-							>
+							>{#if status.optional}<button
+									type="button"
+									class={actionButtonClass}
+									disabled={busy || !code}
+									on:click={turnOff}>{$i18n.t('Turn off authenticator')}</button
+								>{/if}
 						</div>
 					</div>
 				{/if}

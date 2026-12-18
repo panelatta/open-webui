@@ -80,6 +80,10 @@ DEFAULTS = {
 }
 
 GUIDANCE_HEADING = '# Memory Guidance'
+# Fork: the guidance text is one setting for the whole instance. What follows a line with this marker is
+# delivered only when the person talking is an admin, so an operator's own wishes (their characters, their
+# projects) do not go into other people's conversations. Same convention as '<!-- per-request -->' in prompts.
+ADMIN_ONLY_MARKER = '<!-- admin-only -->'
 EXCLUDED_GUIDANCE = '本对话不计入记忆。只有用户明确要求记住时，才调用 `bio`。'
 RESTORED_GUIDANCE = '本对话已恢复计入记忆，按普通对话的规则使用 `bio`。'
 SAVED_HEADING = '# Model Set Context'
@@ -137,6 +141,20 @@ async def personal_context_config() -> dict:
             except (TypeError, ValueError):
                 config[key] = default
     return config
+
+
+def guidance_for(user, guidance) -> str:
+    """The memory guidance as this user's model receives it.
+
+    An admin gets the text with the marker line taken out and nothing else changed; everyone else
+    gets what stands before the marker, which may be nothing.
+    """
+    if not isinstance(guidance, str) or ADMIN_ONLY_MARKER not in guidance:
+        return guidance if isinstance(guidance, str) else ''
+    head, _, tail = guidance.partition(ADMIN_ONLY_MARKER)
+    if getattr(user, 'role', None) == 'admin':
+        return head + (tail[1:] if tail.startswith('\n') else tail)
+    return head.rstrip()
 
 
 def saved_memory_line(memory, tz) -> str:
@@ -320,7 +338,7 @@ async def build_personal_context(
         _, heading, last_policy = sent.rpartition(f'\n{GUIDANCE_HEADING}\n')
         was_excluded = bool(heading) and last_policy.startswith(EXCLUDED_GUIDANCE)
         if first_delivery or excluded != was_excluded:
-            guidance = config['memories.personal_context.bio.guidance']
+            guidance = guidance_for(user, config['memories.personal_context.bio.guidance'])
             if excluded:
                 parts.append(f'{GUIDANCE_HEADING}\n{EXCLUDED_GUIDANCE}')
             elif guidance:

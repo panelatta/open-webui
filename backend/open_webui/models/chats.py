@@ -13,7 +13,7 @@ from typing import Any, Literal
 # local imports
 from open_webui.models.chat_views import ChatViewState
 from open_webui.models.notifications import emit_changes
-from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS
+from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS, ENABLE_CHAT_COLLABORATION
 from open_webui.models.comments import delete_resource_comments
 from open_webui.internal.db import Base, JSONField, get_async_db, get_async_db_context
 from open_webui.models.access_grants import AccessGrants
@@ -2090,6 +2090,9 @@ class ChatTable:
             return False
         if chat.user_id == user.id or user.role == 'admin' and permission == 'read' and ENABLE_ADMIN_CHAT_ACCESS:
             return True
+        if not ENABLE_CHAT_COLLABORATION:
+            # Fork: no account but the owner reads a conversation live or writes in it.
+            return False
         from open_webui.models.shared_chats import SharedChats
 
         shared = await SharedChats.get_by_chat_id(id, db=db)

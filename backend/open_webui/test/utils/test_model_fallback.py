@@ -177,7 +177,10 @@ async def test_next_fallback_skips_what_this_reply_already_tried(rows):
 
 
 @pytest.mark.asyncio
-async def test_router_sends_the_swapped_base_model(monkeypatch):
+@pytest.mark.parametrize('internal, sent_model', [(True, 'gpt-6.2-astra'), (False, 'gpt-6.2-sol')])
+async def test_router_swaps_the_base_model_only_for_the_servers_own_dispatch(monkeypatch, internal, sent_model):
+    # The swap is the server's fallback decision. The same metadata in a request from outside is dropped,
+    # or anyone with access to a preset could choose its upstream model.
     params = {'custom_params': {'reasoning': {'summary': 'auto', 'effort': 'xhigh'}}}
     row = SimpleNamespace(
         id='daily-sol',
@@ -197,15 +200,20 @@ async def test_router_sends_the_swapped_base_model(monkeypatch):
     monkeypatch.setattr(openai, 'cleanup_response', AsyncMock())
     monkeypatch.setattr(openai, 'start_generation_status', AsyncMock(return_value=None))
     fallback_model = {'id': 'gpt-6.2-astra', 'urlIdx': 0}
-    monkeypatch.setattr(openai, 'get_all_models', AsyncMock(return_value={'data': [fallback_model]}))
+    own_base = {'id': 'gpt-6.2-sol', 'urlIdx': 0}
+    monkeypatch.setattr(openai, 'get_all_models', AsyncMock(return_value={'data': [fallback_model, own_base]}))
     response = SimpleNamespace(
         status=200, headers={'Content-Type': 'application/json'}, json=AsyncMock(return_value={'choices': []})
     )
     session = SimpleNamespace(request=AsyncMock(return_value=response))
     monkeypatch.setattr(openai, 'get_session', AsyncMock(return_value=session))
     request = SimpleNamespace(
-        state=SimpleNamespace(bypass_system_prompt=True, client_reasoning_effort_supplied=False),
-        app=SimpleNamespace(state=SimpleNamespace(OPENAI_MODELS={'gpt-6.2-astra': fallback_model})),
+        state=SimpleNamespace(
+            bypass_system_prompt=True, client_reasoning_effort_supplied=False, internal_chat_dispatch=internal
+        ),
+        app=SimpleNamespace(
+            state=SimpleNamespace(OPENAI_MODELS={'gpt-6.2-astra': fallback_model, 'gpt-6.2-sol': own_base})
+        ),
     )
     body = {
         'model': 'daily-sol',
@@ -215,7 +223,7 @@ async def test_router_sends_the_swapped_base_model(monkeypatch):
     }
     await openai.generate_chat_completion(request, body, SimpleNamespace(role='admin'))
     sent = json.loads(session.request.call_args.kwargs['data'])
-    assert sent['model'] == 'gpt-6.2-astra'
+    assert sent['model'] == sent_model
     assert sent['reasoning'] == {'effort': 'xhigh', 'summary': 'auto'}
 
     # Another model's swap never applies to this one.

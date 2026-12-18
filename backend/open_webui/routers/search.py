@@ -5,6 +5,7 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query
+from open_webui.env import ENABLE_CHAT_COLLABORATION
 from open_webui.internal.db import get_async_session, strip_nul_from_json
 from open_webui.models.access_grants import AccessGrant, AccessGrants
 from open_webui.models.channels import ChannelMember, Channels
@@ -285,7 +286,11 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
                     ).where(granted('shared_chat', SharedChat.chat_id))
                 )
             ).all()
-        continue_shared = [shared_chat.chat_id for shared_chat in shared_chats if shared_chat.share_mode == 'continue']
+        continue_shared = [
+            shared_chat.chat_id
+            for shared_chat in shared_chats
+            if ENABLE_CHAT_COLLABORATION and shared_chat.share_mode == 'continue'
+        ]
         live_access = or_(Chat.user_id == user.id, Chat.folder_id.in_(folder_map), Chat.id.in_(continue_shared))
         live_ids = select(Chat.id).where(live_access)
         rank = (

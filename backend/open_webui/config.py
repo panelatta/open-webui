@@ -2577,6 +2577,8 @@ ENABLE_API_KEYS = os.getenv('ENABLE_API_KEYS', 'False').lower() == 'true'
 ENABLE_MFA = os.getenv('ENABLE_MFA', 'False').lower() == 'true'
 MFA_ALLOW_OAUTH_BYPASS = os.getenv('MFA_ALLOW_OAUTH_BYPASS', 'False').lower() == 'true'
 MFA_ALLOW_TRUSTED_HEADER_BYPASS = os.getenv('MFA_ALLOW_TRUSTED_HEADER_BYPASS', 'False').lower() == 'true'
+# Fork: ordinary users may sign in without an authenticator and set one up later; admins always need one.
+MFA_OPTIONAL_FOR_USERS = os.getenv('MFA_OPTIONAL_FOR_USERS', 'False').lower() == 'true'
 
 ENABLE_API_KEYS_ENDPOINT_RESTRICTIONS = (
     os.getenv(
@@ -3283,6 +3285,8 @@ DEFAULT_CONFIG = {
     'ui.prompt_suggestions_i18n': DEFAULT_PROMPT_SUGGESTIONS_I18N,
     'ui.model_order_list': MODEL_ORDER_LIST,
     'models.default_metadata': DEFAULT_MODEL_METADATA,
+    # Fork: {workspace model id: base model id}. See has_delegated_base_access.
+    'models.delegated_base_access': {},
     'models.default_params': DEFAULT_MODEL_PARAMS,
     'ui.default_user_role': DEFAULT_USER_ROLE,
     'ui.default_group_id': DEFAULT_GROUP_ID,
@@ -3377,6 +3381,7 @@ DEFAULT_CONFIG = {
     'auth.mfa.enable': ENABLE_MFA,
     'auth.mfa.allow_oauth_bypass': MFA_ALLOW_OAUTH_BYPASS,
     'auth.mfa.allow_trusted_header_bypass': MFA_ALLOW_TRUSTED_HEADER_BYPASS,
+    'auth.mfa.optional_for_users': MFA_OPTIONAL_FOR_USERS,
     'oauth.enable': ENABLE_OAUTH,
     'oauth.enable_signup': ENABLE_OAUTH_SIGNUP,
     'oauth.auto_redirect': OAUTH_AUTO_REDIRECT,

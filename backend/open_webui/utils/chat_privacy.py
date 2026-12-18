@@ -1,0 +1,227 @@
+"""What of a conversation may leave its owner's hands (fork).
+
+A stored conversation holds much more than what its owner sees on the page. The memory context of
+every turn (saved memories, the profile, a digest of other conversations) sits in the reply's
+``output`` as a hidden tool result, tool calls carry what they read from the owner's notes, files
+and past conversations, and messages keep upstream response ids, route addresses and status records.
+A link share used to copy all of that into its snapshot and serve it to whoever opened the link.
+
+``shareable_chat`` builds what a share holds instead. It is a projection, not a filter: every value
+is rebuilt from fields named here, so anything unknown, new or nested is left out by default.
+Kept: the text of the messages, reasoning summaries, web searches and their cited pages, generated
+pictures, and attachments by reference. Left out: every function call and its result (memory,
+past conversations, notes, files, code execution, tasks, tools of any kind), hidden items, status
+records, usage, summaries of earlier context, error bodies, parameters and variables.
+
+The owner's own stored conversation is never changed: memory recall depends on finding its earlier
+results there.
+"""
+
+from __future__ import annotations
+
+import re
+
+ERROR_TEXT = 'This reply ended with an error.'
+REMOVED_CONTEXT = '(Not included in the shared conversation.)'
+
+_WEB = ('http://', 'https://')
+_SCALAR = (str, int, float, bool)
+
+# Blocks that serialize_output writes into the plain text of a reply for tool calls and code runs.
+# Their arguments and results are HTML-escaped inside the tag, so the block ends at the first close.
+_PRIVATE_DETAILS_RE = re.compile(r'<details\s+type="(?:tool_calls|code_interpreter)"[^>]*>.*?</details>\s*', re.S)
+_MEMORY_CONTEXT_RES = (
+    re.compile(r'<memory_context\b.*?</memory_context>', re.S),
+    re.compile(r'&lt;memory_context\b.*?&lt;/memory_context&gt;', re.S),
+    re.compile(r'&amp;lt;memory_context\b.*?&amp;lt;/memory_context&amp;gt;', re.S),
+)
+
+
+def _is_web(value) -> bool:
+    return isinstance(value, str) and value.startswith(_WEB)
+
+
+def _scalars(source, keys) -> dict:
+    """The named keys of `source` that hold a plain value."""
+    if not isinstance(source, dict):
+        return {}
+    return {key: source[key] for key in keys if isinstance(source.get(key), _SCALAR)}
+
+
+def _strings(value) -> list[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def shareable_text(text) -> str:
+    """Reply text without the tool blocks and memory contexts that can be embedded in it."""
+    if not isinstance(text, str):
+        return ''
+    text = _PRIVATE_DETAILS_RE.sub('', text)
+    for pattern in _MEMORY_CONTEXT_RES:
+        text = pattern.sub(REMOVED_CONTEXT, text)
+    return text
+
+
+def _annotation(annotation) -> dict | None:
+    if not isinstance(annotation, dict) or annotation.get('type') != 'url_citation' or not _is_web(annotation.get('url')):
+        return None
+    return _scalars(annotation, ('type', 'url', 'title', 'start_index', 'end_index'))
+
+
+def _text_parts(parts, kinds: tuple[str, ...]) -> list[dict]:
+    result = []
+    for part in parts if isinstance(parts, list) else []:
+        if not isinstance(part, dict) or part.get('type') not in kinds or not isinstance(part.get('text'), str):
+            continue
+        item = {'type': part['type'], 'text': shareable_text(part['text'])}
+        if part['type'] == 'output_text':
+            item['annotations'] = [a for a in map(_annotation, part.get('annotations') or []) if a]
+        result.append(item)
+    return result
+
+
+def _output_item(item) -> dict | None:
+    """One item of a reply's structured output, rebuilt; None for everything that stays private."""
+    if not isinstance(item, dict) or item.get('hidden'):
+        return None
+    kind = item.get('type')
+    if kind == 'message':
+        content = _text_parts(item.get('content'), ('output_text', 'text'))
+        if not content:
+            return None
+        return {**_scalars(item, ('type', 'id', 'role', 'status', 'phase')), 'content': content}
+    if kind == 'reasoning':
+        return {
+            **_scalars(item, ('type', 'id', 'status', 'started_at', 'ended_at', 'duration')),
+            'summary': _text_parts(item.get('summary'), ('summary_text',)),
+            'content': _text_parts(item.get('content'), ('reasoning_text',)),
+        }
+    if kind == 'web_search_call':
+        source = item.get('action') if isinstance(item.get('action'), dict) else {}
+        action = _scalars(source, ('type', 'query', 'pattern'))
+        if _is_web(source.get('url')):
+            action['url'] = source['url']
+        if isinstance(source.get('queries'), list):
+            action['queries'] = _strings(source['queries'])
+        if isinstance(source.get('sources'), list):
+            action['sources'] = [
+                {'type': 'url', 'url': entry['url']}
+                for entry in source['sources']
+                if isinstance(entry, dict) and _is_web(entry.get('url'))
+            ]
+        return {**_scalars(item, ('type', 'id', 'status')), 'action': action}
+    if kind == 'image_generation_call':
+        result = _scalars(
+            item, ('type', 'id', 'status', 'output_format', 'size', 'quality', 'background', 'revised_prompt', 'action', 'result')
+        )
+        file = _scalars(item.get('file'), ('id', 'url', 'content_type', 'size', 'original_size'))
+        if file:
+            result['file'] = file
+        return result
+    # Function calls and their results, and every type not named above.
+    return None
+
+
+def _file(file) -> dict | None:
+    """An attachment by reference. The stored file record (extracted text, owner, metadata) stays behind."""
+    if not isinstance(file, dict):
+        return None
+    result = _scalars(file, ('type', 'id', 'url', 'name', 'size', 'content_type', 'status'))
+    return result if result.get('url') or result.get('id') else None
+
+
+def _source(source) -> dict | None:
+    """A cited web page. Documents that come from anything but a web address are left out one by one."""
+    if not isinstance(source, dict):
+        return None
+    origin = source.get('source') if isinstance(source.get('source'), dict) else {}
+    if origin.get('url') is not None and not _is_web(origin.get('url')):
+        return None
+    documents = source.get('document') if isinstance(source.get('document'), list) else []
+    metadata = source.get('metadata') if isinstance(source.get('metadata'), list) else []
+    kept_documents, kept_metadata = [], []
+    for index, meta in enumerate(metadata):
+        if not isinstance(meta, dict) or not (_is_web(meta.get('source')) or _is_web(meta.get('url'))):
+            continue
+        document = documents[index] if index < len(documents) else ''
+        kept_documents.append(document if isinstance(document, str) else '')
+        kept_metadata.append(_scalars(meta, ('source', 'url', 'name', 'title')))
+    if not kept_metadata:
+        return None
+    return {'source': _scalars(origin, ('name', 'url', 'id', 'type')), 'document': kept_documents, 'metadata': kept_metadata}
+
+
+def _content(content):
+    if isinstance(content, str):
+        return shareable_text(content)
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get('type') == 'text' and isinstance(part.get('text'), str):
+                parts.append({'type': 'text', 'text': shareable_text(part['text'])})
+            elif part.get('type') == 'image_url' and isinstance(part.get('image_url'), dict):
+                url = part['image_url'].get('url')
+                if isinstance(url, str):
+                    parts.append({'type': 'image_url', 'image_url': {'url': url}})
+        return parts
+    return ''
+
+
+def shareable_message(message) -> dict | None:
+    if not isinstance(message, dict):
+        return None
+    result = _scalars(message, ('id', 'role', 'model', 'modelName', 'modelIdx', 'timestamp', 'done', 'user_id'))
+    parent = message.get('parentId')
+    result['parentId'] = parent if isinstance(parent, str) else None
+    result['childrenIds'] = _strings(message.get('childrenIds'))
+    result['content'] = _content(message.get('content'))
+    if isinstance(message.get('models'), list):
+        result['models'] = _strings(message['models'])
+    author = _scalars(message.get('user'), ('id', 'name'))
+    if author:
+        result['user'] = author
+    files = [file for file in map(_file, message.get('files') or []) if file] if isinstance(message.get('files'), list) else []
+    if files:
+        result['files'] = files
+    sources = (
+        [source for source in map(_source, message.get('sources') or []) if source]
+        if isinstance(message.get('sources'), list)
+        else []
+    )
+    if sources:
+        result['sources'] = sources
+    output = (
+        [item for item in map(_output_item, message.get('output') or []) if item]
+        if isinstance(message.get('output'), list)
+        else []
+    )
+    if output:
+        result['output'] = output
+    if message.get('error'):
+        result['error'] = {'content': ERROR_TEXT}
+    return result
+
+
+def shareable_chat(chat) -> dict:
+    """The part of a conversation's stored ``chat`` object that a share may hold. Returns a new object."""
+    chat = chat if isinstance(chat, dict) else {}
+    history = chat.get('history') if isinstance(chat.get('history'), dict) else {}
+    stored = history.get('messages') if isinstance(history.get('messages'), dict) else {}
+    messages = {}
+    for message_id, message in stored.items():
+        projected = shareable_message(message)
+        if projected is not None and isinstance(message_id, str):
+            messages[message_id] = projected
+    current = history.get('currentId')
+    result = {
+        **_scalars(chat, ('title', 'timestamp')),
+        'models': _strings(chat.get('models')),
+        'history': {'currentId': current if isinstance(current, str) else None, 'messages': messages},
+    }
+    if isinstance(chat.get('messages'), list):
+        result['messages'] = [m for m in map(shareable_message, chat['messages']) if m is not None]
+    if 'share_mode' in chat:
+        result['share_mode'] = chat['share_mode'] if chat['share_mode'] == 'continue' else None
+    return result

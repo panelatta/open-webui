@@ -15,7 +15,9 @@ export const mfaRequest = async (
 		| 'verify'
 		| 'replace'
 		| 'recovery/codes'
-		| 'recover',
+		| 'recover'
+		| 'enable'
+		| 'disable',
 	body?: Record<string, unknown>,
 	token?: string
 ) => {

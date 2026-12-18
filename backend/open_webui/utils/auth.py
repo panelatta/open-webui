@@ -285,6 +285,28 @@ revocation_log = logging.getLogger(f'{__name__}.revocation')
 revocation_log.addFilter(RateLimitFilter())
 
 
+async def is_optional_mfa_session(decoded, auth, config) -> bool:
+    """A session of an ordinary user who, under the optional policy, has no authenticator.
+
+    Only a token that states it was issued without one counts, and only while the account still
+    has none and is still an ordinary user: the role is read from the database.
+    """
+    from open_webui.utils.mfa import has_factor
+
+    if not config.MFA_OPTIONAL_FOR_USERS or has_factor(auth.mfa):
+        return False
+    method = decoded.get('auth_method')
+    if decoded.get('mfa_verified') is not False or not isinstance(method, str) or not method:
+        return False
+    if type(decoded.get('auth_time')) is not int:
+        return False
+    try:
+        user = await Users.get_user_by_id(decoded.get('id', ''))
+    except Exception:
+        raise HTTPException(503, 'Authentication is temporarily unavailable.') from None
+    return user is not None and user.role == 'user'
+
+
 async def is_valid_token(decoded, redis=None) -> bool:
     """Check persistent account revocation, then optional Redis per-token revocation.
 
@@ -334,7 +356,7 @@ async def is_valid_token(decoded, redis=None) -> bool:
                 or not auth.mfa
                 or not auth.mfa.secret
                 or auth.mfa.reset_required
-            ):
+            ) and not await is_optional_mfa_session(decoded, auth, config):
                 return False
     if not redis:
         return True
@@ -722,7 +744,7 @@ async def create_signin_response(
     `renewable` marks a first-party browser login that may open a sliding-session lineage;
     it defaults to `set_cookie` so API-style callers (e.g. token exchange) never do."""
     renewable = bool(set_cookie) if renewable is None else bool(renewable)
-    from open_webui.utils.mfa import get_auth, get_mfa_config, is_mfa_required, start_mfa_login
+    from open_webui.utils.mfa import get_auth, get_mfa_config, mfa_required_for, start_mfa_login
 
     auth = auth or await get_auth(user.id)
     current = await get_auth(user.id)
@@ -731,7 +753,7 @@ async def create_signin_response(
     config = await get_mfa_config()
     if config.ENABLE_MFA and user.role not in {'admin', 'user'}:
         return {'next_step': 'pending'}
-    if is_mfa_required(source, config):
+    if mfa_required_for(source, config, user.role, current.mfa):
         return await start_mfa_login(
             current, source, oauth_session_id=oauth_session_id, provider=provider, renewable=renewable
         )
@@ -760,12 +782,12 @@ async def create_session_response(
     from open_webui.env import WEBUI_AUTH_COOKIE_SAME_SITE, WEBUI_AUTH_COOKIE_SECURE
     from open_webui.events import EVENTS, publish_event
     from open_webui.utils.access_control import get_permissions
-    from open_webui.utils.mfa import get_auth, get_mfa_config, is_mfa_required
+    from open_webui.utils.mfa import get_auth, get_mfa_config, mfa_required_for
 
     current = await get_auth(user.id)
     if current.session_stamp != auth.session_stamp:
         raise HTTPException(409, 'Authentication changed. Please sign in again.')
-    if is_mfa_required(source, await get_mfa_config()) and not mfa_verified:
+    if mfa_required_for(source, await get_mfa_config(), user.role, current.mfa) and not mfa_verified:
         raise HTTPException(401, 'Authenticator verification is required.')
     # Scope-backed, so outer middleware (audit) can reuse the resolved user
     request.state.user = user

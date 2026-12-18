@@ -57,7 +57,7 @@ from open_webui.utils.embedding_policy import EMBEDDING_DISABLED_MESSAGE
 from open_webui.utils.headers import get_microsoft_entra_id_access_token
 from open_webui.utils.generation_status import start_generation_status
 from open_webui.utils.reasoning_capabilities import supplement_reasoning_capabilities
-from open_webui.utils.model_fallback import FALLBACK_BASE_MODELS_KEY
+from open_webui.utils.model_fallback import FALLBACK_BASE_MODELS_KEY, FALLBACK_STATE_KEY, REQUEST_SYSTEM_KEY
 from open_webui.utils.reasoning_levels import model_chain, default_config, apply_reasoning_level, apply_client_reasoning_effort
 from open_webui.utils.aws import sign_aws_request
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
@@ -592,6 +592,9 @@ async def inject_openai_files_into_messages(
 # API routes
 
 router = APIRouter()
+
+# Fork: metadata the server writes for its own model fallback. Never read from an outside request.
+INTERNAL_METADATA_KEYS = frozenset({FALLBACK_BASE_MODELS_KEY, FALLBACK_STATE_KEY, REQUEST_SYSTEM_KEY, 'initial_output'})
 
 LLAMACPP_LOADED_STATES = {'loaded', 'sleeping'}
 LLAMACPP_UNLOADED_STATES = {'loading', 'unloaded'}
@@ -2098,6 +2101,11 @@ async def generate_chat_completion(
 
     payload = {**form_data}
     metadata = payload.pop('metadata', None)
+    if not getattr(request.state, 'internal_chat_dispatch', False) and isinstance(metadata, dict):
+        # Fork: this route was called from outside. What the server keeps in metadata for its own
+        # fallback (which base model to swap in, what was tried, the original system message) must
+        # never come from a client, or a client could pick the upstream model of a shared preset.
+        metadata = {key: value for key, value in metadata.items() if key not in INTERNAL_METADATA_KEYS}
     selected_reasoning_level = payload.pop('reasoning_effort_level', None)
     client_effort_supplied = (
         'reasoning_effort' in payload

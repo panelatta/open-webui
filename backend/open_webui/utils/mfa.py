@@ -33,6 +33,7 @@ MFA_CONFIG_KEYS = {
     'ENABLE_MFA': 'auth.mfa.enable',
     'MFA_ALLOW_OAUTH_BYPASS': 'auth.mfa.allow_oauth_bypass',
     'MFA_ALLOW_TRUSTED_HEADER_BYPASS': 'auth.mfa.allow_trusted_header_bypass',
+    'MFA_OPTIONAL_FOR_USERS': 'auth.mfa.optional_for_users',
 }
 
 
@@ -40,13 +41,19 @@ class MfaConfigForm(BaseModel):
     ENABLE_MFA: StrictBool = False
     MFA_ALLOW_OAUTH_BYPASS: StrictBool = False
     MFA_ALLOW_TRUSTED_HEADER_BYPASS: StrictBool = False
+    # Fork: with MFA on, an ordinary user without an authenticator signs in without one and may
+    # set one up in their settings. Admins, and every account that has one, are still held to it.
+    MFA_OPTIONAL_FOR_USERS: StrictBool = False
 
 
-async def get_mfa_config() -> MfaConfigForm:
-    values = await Config.get_many(*MFA_CONFIG_KEYS.values())
+def mfa_config_from_values(values: dict) -> MfaConfigForm:
     return MfaConfigForm(
         **{field: values[key] for field, key in MFA_CONFIG_KEYS.items() if values.get(key) is not None}
     )
+
+
+async def get_mfa_config() -> MfaConfigForm:
+    return mfa_config_from_values(await Config.get_many(*MFA_CONFIG_KEYS.values()))
 
 
 def is_mfa_required(auth_method: str, config: MfaConfigForm) -> bool:
@@ -55,6 +62,42 @@ def is_mfa_required(auth_method: str, config: MfaConfigForm) -> bool:
     if auth_method == 'oauth' and config.MFA_ALLOW_OAUTH_BYPASS:
         return False
     return not (auth_method == 'trusted_header' and config.MFA_ALLOW_TRUSTED_HEADER_BYPASS)
+
+
+def has_factor(mfa) -> bool:
+    """An authenticator is set up, or an operator reset of one is waiting to be finished."""
+    return bool(mfa and (mfa.secret or mfa.reset_required))
+
+
+def mfa_required_for(auth_method: str, config: MfaConfigForm, role: str | None, mfa) -> bool:
+    """Whether a login of this account by `auth_method` must end in a verified authenticator.
+
+    The optional policy exempts only ordinary users who have no authenticator and no reset in
+    progress. `role` must be the role stored for the account now, never one a client supplied.
+    """
+    if not is_mfa_required(auth_method, config):
+        return False
+    return not (config.MFA_OPTIONAL_FOR_USERS and role == 'user' and not has_factor(mfa))
+
+
+def may_self_manage(config: MfaConfigForm, role: str | None, mfa) -> bool:
+    """Whether this account may turn its own authenticator on or off."""
+    return bool(
+        config.ENABLE_MFA and config.MFA_OPTIONAL_FOR_USERS and role == 'user' and not (mfa and mfa.reset_required)
+    )
+
+
+async def require_self_managed(user_id: str) -> None:
+    """Refuse unless the policy and the account's stored role allow self-service right now."""
+    config = await get_mfa_config()
+    if not config.ENABLE_MFA:
+        raise HTTPException(403, 'MFA is disabled.')
+    try:
+        user = await Users.get_user_by_id(user_id)
+    except (SQLAlchemyError, ValidationError):
+        raise HTTPException(503, 'Authentication is temporarily unavailable.') from None
+    if not config.MFA_OPTIONAL_FOR_USERS or user is None or user.role != 'user':
+        raise HTTPException(403, 'Authenticator settings are managed by your administrator.')
 
 
 def cipher() -> Fernet:
@@ -182,7 +225,7 @@ def new_challenge(auth: AuthModel, kind: str, auth_method: str, auth_time: int, 
 
 def challenge_response(token: str, challenge: MfaChallenge) -> dict:
     return {
-        'next_step': 'enroll' if challenge.type == 'replace' else challenge.type,
+        'next_step': 'enroll' if challenge.type in ('replace', 'optin') else challenge.type,
         'challenge_token': token,
         'expires_in': max(0, challenge.expires_at - int(time.time())),
     }
@@ -216,7 +259,7 @@ async def load_challenge(token: str, kinds: set[str], *, attempt: bool = False):
         mfa = auth.mfa.model_copy(deep=True) if auth.mfa else MfaData()
         slot = 'manage_challenge' if kinds == {'replace'} else 'login_challenge'
         if (
-            'replace' in kinds
+            kinds & {'replace', 'optin'}
             and mfa.manage_challenge
             and hmac.compare_digest(mfa.manage_challenge.token_hash, token_hash(token))
         ):
@@ -233,8 +276,13 @@ async def load_challenge(token: str, kinds: set[str], *, attempt: bool = False):
         user = await Users.get_user_by_id(user_id)
         if user is None or user.role not in {'admin', 'user'}:
             raise HTTPException(403, 'Account is awaiting approval.')
-        if not (await get_mfa_config()).ENABLE_MFA:
+        config = await get_mfa_config()
+        if not config.ENABLE_MFA:
             raise HTTPException(403, 'MFA is disabled. Please sign in again.')
+        # A voluntary setup stays valid only while the policy and the role still allow it, and it
+        # never stands in for the operator recovery of a reset account.
+        if challenge.type == 'optin' and (not may_self_manage(config, user.role, mfa) or mfa.secret):
+            raise HTTPException(403, 'Authenticator settings are managed by your administrator.')
         if not attempt:
             return user, auth, mfa, challenge, slot
         if challenge.attempts >= 5:
@@ -277,7 +325,7 @@ def setup_details(secret: str, email: str) -> dict:
 async def start_mfa_enrollment(token: str) -> dict:
     from starlette.concurrency import run_in_threadpool
 
-    user, auth, mfa, challenge, slot = await load_challenge(token, {'enroll', 'replace'})
+    user, auth, mfa, challenge, slot = await load_challenge(token, {'enroll', 'replace', 'optin'})
     if challenge.secret:
         secret = decrypt_secret(challenge.secret)
     else:
@@ -303,7 +351,7 @@ def consume_factor(mfa: MfaData, code: str, recovery: bool) -> None:
 
 
 async def confirm_mfa_enrollment(token: str, code: str, *, request=None):
-    user, auth, mfa, challenge, _ = await load_challenge(token, {'enroll', 'replace'}, attempt=True)
+    user, auth, mfa, challenge, _ = await load_challenge(token, {'enroll', 'replace', 'optin'}, attempt=True)
     step = matching_step(decrypt_secret(challenge.secret), code.strip()) if challenge.secret else None
     if step is None:
         await record_mfa_event('auth.mfa.failed', user.id, request=request)
@@ -358,6 +406,57 @@ async def manage_mfa(user_id: str, claims: dict, code: str, recovery: bool, *, r
     await save_mfa(auth, mfa, revoke=True)
     await record_mfa_event('auth.mfa.recovery_codes_regenerated', user_id, request=request)
     return {'recovery_codes': codes}
+
+
+async def start_optional_enrollment(user_id: str, claims: dict, *, request=None):
+    """A signed-in ordinary user without an authenticator starts setting one up.
+
+    The challenge goes through the usual enrollment steps; confirming it signs out every device,
+    and the next sign-in asks for a code.
+    """
+    if int(time.time()) - claims.get('auth_time', 0) > CHALLENGE_SECONDS:
+        raise HTTPException(403, 'reauthentication_required')
+    await require_self_managed(user_id)
+    auth = await limit_account(user_id, 'factor', expected_stamp=claims.get('session_stamp'), check_stamp=True)
+    mfa = auth.mfa.model_copy(deep=True)
+    if mfa.reset_required or mfa.reset_ticket:
+        raise HTTPException(403, 'Authenticator recovery is in progress. Sign in again to finish it.')
+    if mfa.secret:
+        raise HTTPException(409, 'An authenticator is already set up.')
+    token, challenge = new_challenge(auth, 'optin', claims['auth_method'], claims['auth_time'])
+    mfa.manage_challenge = challenge
+    await save_mfa(auth, mfa)
+    return challenge_response(token, challenge)
+
+
+async def disable_mfa(user_id: str, claims: dict, code: str, recovery: bool, *, request=None) -> None:
+    """An ordinary user removes their own authenticator, proving it with a current code.
+
+    Never available to admins, to accounts in operator recovery, or while the policy requires
+    an authenticator of everyone. Signs out every device.
+    """
+    if int(time.time()) - claims.get('auth_time', 0) > CHALLENGE_SECONDS:
+        raise HTTPException(403, 'reauthentication_required')
+    await require_self_managed(user_id)
+    auth = await limit_account(user_id, 'factor', expected_stamp=claims.get('session_stamp'), check_stamp=True)
+    mfa = auth.mfa.model_copy(deep=True)
+    if mfa.reset_required or mfa.reset_ticket:
+        raise HTTPException(403, 'Authenticator recovery is in progress. Sign in again to finish it.')
+    if not mfa.secret:
+        raise HTTPException(409, 'No authenticator is set up.')
+    try:
+        consume_factor(mfa, code, recovery)
+    except HTTPException:
+        await record_mfa_event('auth.mfa.failed', user_id, request=request)
+        raise
+    # The role is read again: a promotion rotates the session stamp, which the write below checks.
+    await require_self_managed(user_id)
+    mfa.secret = None
+    mfa.last_step = -1
+    mfa.recovery_hashes = []
+    mfa.login_challenge = mfa.manage_challenge = mfa.reset_ticket = None
+    await save_mfa(auth, mfa, revoke=True)
+    await record_mfa_event('auth.mfa.disabled', user_id, request=request)
 
 
 async def redeem_mfa_reset_token(token: str, reset_token: str):
@@ -443,9 +542,8 @@ async def update_mfa_config(request, updates: dict) -> bool:
         async with get_async_db() as db:
             # A no-op write locks the policy row on PostgreSQL and SQLite before reading.
             await db.execute(update(Config).where(Config.key == 'auth.mfa.enable').values(value=Config.value))
-            rows = (await db.execute(select(Config).where(Config.key.in_(MFA_CONFIG_KEYS.values())))).scalars()
-            values = {row.key: row.value for row in rows}
-            current = MfaConfigForm(**{field: values[key] for field, key in MFA_CONFIG_KEYS.items() if key in values})
+            # Effective values, defaults included: a key that has no row yet is not a policy change.
+            current = mfa_config_from_values(await Config.get_many(*MFA_CONFIG_KEYS.values(), db=db))
             desired = MfaConfigForm(**(current.model_dump() | relevant))
             await validate_mfa_configuration(desired)
             changed = desired != current

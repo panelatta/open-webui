@@ -575,7 +575,10 @@ class UsersTable:
 
             if filter:
                 query_key = filter.get('query')
-                if query_key:
+                if query_key and filter.get('name_only'):
+                    # Fork: a search by an ordinary account must not confirm someone's email address.
+                    stmt = stmt.filter(User.name.ilike(f'%{query_key}%'))
+                elif query_key:
                     stmt = stmt.filter(
                         or_(
                             User.name.ilike(f'%{query_key}%'),

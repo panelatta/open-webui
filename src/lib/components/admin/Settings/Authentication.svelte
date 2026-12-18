@@ -67,6 +67,7 @@
 		API_KEYS_ALLOWED_ENDPOINTS: $i18n.t('settings.admin.authentication.allowedEndpoints.label'),
 		JWT_EXPIRES_IN: $i18n.t('settings.admin.authentication.jwtExpiration.label'),
 		ENABLE_MFA: $i18n.t('Require an authenticator for all users'),
+		MFA_OPTIONAL_FOR_USERS: $i18n.t('Let users decide whether to use an authenticator'),
 		MFA_ALLOW_OAUTH_BYPASS: $i18n.t('Allow OAuth sign-in without an authenticator'),
 		MFA_ALLOW_TRUSTED_HEADER_BYPASS: $i18n.t(
 			'Allow trusted-header sign-in without an authenticator'
@@ -372,6 +373,20 @@
 					{$i18n.t('Changes sign out all devices. Users enroll on their next sign-in.')}
 				</p>
 				{#if adminConfig.ENABLE_MFA}
+					<AdminSettingRow
+						let:labelId
+						label={$i18n.t('Let users decide whether to use an authenticator')}
+						><Switch
+							ariaLabelledbyId={labelId}
+							bind:state={adminConfig.MFA_OPTIONAL_FOR_USERS}
+							ariaLabel={$i18n.t('Let users decide whether to use an authenticator')}
+						/></AdminSettingRow
+					>
+					<p class="-mt-1 text-[0.6875rem] leading-4 text-base-400 dark:text-base-600">
+						{$i18n.t(
+							'Admins always need one. A user who has set one up is always asked for it.'
+						)}
+					</p>
 					<AdminSettingRow
 						let:labelId
 						label={$i18n.t('Allow OAuth sign-in without an authenticator')}

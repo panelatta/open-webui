@@ -359,6 +359,13 @@ RESET_CONFIG_ON_START = os.getenv('RESET_CONFIG_ON_START', 'False').lower() == '
 ENABLE_REALTIME_CHAT_SAVE = os.getenv('ENABLE_REALTIME_CHAT_SAVE', 'False').lower() == 'true'
 ENABLE_QUERIES_CACHE = os.getenv('ENABLE_QUERIES_CACHE', 'False').lower() == 'true'
 ENABLE_ADMIN_CHAT_ACCESS = os.getenv('ENABLE_ADMIN_CHAT_ACCESS', 'True').lower() == 'true'
+# Fork: conversations that several accounts read live or write in together (a share in 'continue' mode,
+# a shared folder, the run chat of a shared automation). Off, the default here: a conversation is read live
+# only by its owner (and by admins, read-only, when ENABLE_ADMIN_CHAT_ACCESS allows); link shares stay, as
+# snapshots. Upstream has no such switch and behaves as if it were on. Do not switch it on without first
+# keeping one account's memory context out of what another account's model is sent: a conversation's stored
+# replies carry it, and whoever continues the conversation has it replayed to their model.
+ENABLE_CHAT_COLLABORATION = os.getenv('ENABLE_CHAT_COLLABORATION', 'False').lower() == 'true'
 RAG_SYSTEM_CONTEXT = os.getenv('RAG_SYSTEM_CONTEXT', 'False').lower() == 'true'
 
 # Empty by default: chunk metadata also holds internal bookkeeping (file hashes, collection names, scores).

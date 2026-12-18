@@ -102,9 +102,12 @@ async def finish_login(request, response, user, auth, challenge):
 async def get_mfa_status(request: Request, user=Depends(get_human_user)):
     auth = await mfa.get_auth(user.id)
     state = auth.mfa
+    config = await mfa.get_mfa_config()
     return {
         'enabled': bool(state and state.secret),
-        'required': mfa.is_mfa_required(request.state.claims.get('auth_method', ''), await mfa.get_mfa_config()),
+        'required': mfa.mfa_required_for(request.state.claims.get('auth_method', ''), config, user.role, state),
+        'available': config.ENABLE_MFA,
+        'optional': mfa.may_self_manage(config, user.role, state),
         'recovery_codes_remaining': len(state.recovery_hashes) if state else 0,
     }
 
@@ -144,7 +147,8 @@ async def confirm_mfa_enrollment(request: Request, response: Response, form_data
     from open_webui.socket.main import disconnect_user_sessions
 
     await disconnect_user_sessions(user.id)
-    if challenge.type == 'replace':
+    # A change made from a signed-in session issues no session: the user signs in again.
+    if challenge.type in ('replace', 'optin'):
         return {'recovery_codes': codes}
     return {**(await finish_login(request, response, user, auth, challenge)), 'recovery_codes': codes}
 
@@ -186,6 +190,22 @@ async def regenerate_mfa_recovery_codes(request: Request, form_data: MfaFactorFo
 
     await disconnect_user_sessions(user.id)
     return result
+
+
+@router.post('/enable', response_model=MfaChallengeResponse)
+async def start_optional_mfa_enrollment(request: Request, user=Depends(get_human_user)):
+    return await mfa.start_optional_enrollment(user.id, request.state.claims, request=request)
+
+
+@router.post('/disable', response_model=bool)
+async def disable_optional_mfa(request: Request, form_data: MfaFactorForm, user=Depends(get_human_user)):
+    await mfa.disable_mfa(
+        user.id, request.state.claims, form_data.code.get_secret_value(), form_data.recovery, request=request
+    )
+    from open_webui.socket.main import disconnect_user_sessions
+
+    await disconnect_user_sessions(user.id)
+    return True
 
 
 @router.post('/recover', response_model=MfaChallengeResponse)

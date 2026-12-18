@@ -1,6 +1,7 @@
+from open_webui.env import ENABLE_CHAT_COLLABORATION
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.folders import Folder, FolderModel, Folders
-from sqlalchemy import or_, select
+from sqlalchemy import false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -14,7 +15,8 @@ async def has_folder_access(user_id: str, folder: FolderModel, permission: str, 
         if folder.user_id == user_id:
             return True
 
-        if await AccessGrants.has_access(
+        # Fork: with collaboration off, grants on folders are not honoured (see ENABLE_CHAT_COLLABORATION).
+        if ENABLE_CHAT_COLLABORATION and await AccessGrants.has_access(
             user_id=user_id,
             resource_type='folder',
             resource_id=folder.id,
@@ -37,7 +39,11 @@ async def has_folder_write_access(user_id: str, folder_id: str, db: AsyncSession
 
 def accessible_folder_ids(user_id: str, group_ids, permission: str = 'read'):
     """Select of the folders has_folder_access allows, for filtering lists in SQL."""
-    granted = AccessGrants.has_grant_expression(user_id, 'folder', Folder.id, permission, group_ids)
+    granted = (
+        AccessGrants.has_grant_expression(user_id, 'folder', Folder.id, permission, group_ids)
+        if ENABLE_CHAT_COLLABORATION
+        else false()
+    )
     # UNION (not UNION ALL) terminates even if a parent loop exists.
     folders = (
         select(Folder.id).where(or_(Folder.user_id == user_id, granted)).cte(f'{permission}_folders', recursive=True)

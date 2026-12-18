@@ -22,6 +22,8 @@ from open_webui.config import (
     ENABLE_ADMIN_EXPORT,
 )
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import ENABLE_CHAT_COLLABORATION
+from open_webui.utils.chat_privacy import shareable_chat
 from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
@@ -105,6 +107,9 @@ CHAT_CONFIG_KEYS = {
     'TOOL_SEARCH_DEFER_BUILTIN_TOOLS': 'chat.tool_search.defer_builtin_tools',
     'TOOL_SEARCH_LIST_TOOLS': 'chat.tool_search.list_tools',
 }
+
+
+COLLABORATION_OFF = 'Conversations that others can continue are turned off on this server.'
 
 
 def overlay_response_streams(chat_data: dict, response_streams: list[dict]) -> dict:
@@ -192,14 +197,24 @@ async def chat_response(chat, db=None) -> ChatResponse:
     return (await chat_responses([chat], db=db))[0]
 
 
+def for_other_reader(data: dict) -> dict:
+    """A chat response as anyone but the owner gets it (fork): the shareable projection of the chat,
+    and none of the owner's own bookkeeping (variables, tags and other meta, folder)."""
+    return {
+        **data,
+        'chat': shareable_chat(data.get('chat')),
+        'variables': {},
+        'meta': {},
+        'folder_id': None,
+    }
+
+
 async def shared_chat_response(chat, user=None, db=None):
     from open_webui.models.users import Users
 
     data = (await chat_response(chat, db=db)).model_dump()
     if user is None or chat.user_id != user.id:
-        data['variables'] = {}
-        for key in ('params', 'tool_servers', 'tool_ids', 'filter_ids', 'variables'):
-            data['chat'].pop(key, None)
+        data = for_other_reader(data)
     messages = list((data['chat'].get('history', {}).get('messages') or {}).values())
     messages.extend(data['chat'].get('messages') or [])
     authors = {}
@@ -1443,7 +1458,8 @@ async def get_shared_chat_by_id(
             user is not None and await can_read_shared_chat(user, shared, db=db)
         ):
             live = (
-                shared.chat.get('share_mode') == 'continue'
+                ENABLE_CHAT_COLLABORATION
+                and shared.chat.get('share_mode') == 'continue'
                 and user is not None
                 and await Chats.has_chat_access(shared.chat_id, user, db=db, permission='write')
             )
@@ -1654,6 +1670,9 @@ async def get_chat_by_id(
             data,
             await get_response_streams_by_chat_id(request.app.state.redis, id),
         )
+        if chat.user_id != user.id:
+            # Fork: the overlay puts the raw stream of a reply in progress back in.
+            data['chat'] = shareable_chat(data['chat'])
         data['context_usage'] = await get_chat_context_usage(chat)
         data['task_ids'] = (
             await Chats.filter_task_ids_by_user_id(
@@ -2283,7 +2302,12 @@ async def clone_shared_chat_by_id(
             )
 
     chat = await Chats.get_chat_by_share_id(id, db=db) if shared else None
-    if shared and shared.chat.get('share_mode') == 'continue' and await can_read_shared_chat(user, shared, db=db):
+    if (
+        ENABLE_CHAT_COLLABORATION
+        and shared
+        and shared.chat.get('share_mode') == 'continue'
+        and await can_read_shared_chat(user, shared, db=db)
+    ):
         chat = await Chats.get_chat_by_id(shared.chat_id, db=db)
 
     # Fallback: admins can also access any chat directly by chat ID
@@ -2296,7 +2320,8 @@ async def clone_shared_chat_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    meta = dict((await chat_response(chat, db=db)).meta or {})
+    # Fork: the owner's tags and other meta do not travel with a copy made by someone else.
+    meta = dict((await chat_response(chat, db=db)).meta or {}) if chat.user_id == user.id else {}
     if shared:
         meta.pop('memory_excluded', None)
         if await shared_source_exclusion(shared, db):
@@ -2388,6 +2413,8 @@ async def share_chat_by_id(
 ):
     if user.role != 'admin' and not await has_permission(user.id, 'chat.share', await Config.get('user.permissions')):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    if not ENABLE_CHAT_COLLABORATION and form_data and form_data.share_mode == 'continue':
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=COLLABORATION_OFF)
 
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if not chat:
@@ -2470,6 +2497,9 @@ async def update_shared_chat_access_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    if not ENABLE_CHAT_COLLABORATION and form_data.share_mode == 'continue':
+        # Fork: refused before any grant is stored.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=COLLABORATION_OFF)
     if user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS:
         chat = await Chats.get_chat_by_id(id, db=db)
     else:

@@ -23,6 +23,9 @@ from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.models import get_all_models
 from open_webui.utils.models import add_tether_model
+from open_webui.utils.models import check_model_access
+from open_webui.utils.access_control import has_delegated_base_access
+from open_webui.models.models import Models
 from open_webui.utils.payload import apply_params_to_form_data
 from open_webui.utils.task import (
     autocomplete_generation_template,
@@ -105,6 +108,39 @@ async def get_task_model_generation_config(
 
 
 # Task Endpoints
+
+
+async def title_runs_on_delegated_base(user, model_id: str, final_model_id, models) -> bool:
+    """Fork: the title task runs on the base model of the conversation's preset, to spare the
+    preset's long prompt, tools and reasoning. Someone who may use the preset only because an admin
+    vouched for it (has_delegated_base_access) has no access to that base model of their own.
+
+    True only when the model about to be called is exactly that vouched-for bare base model of a
+    preset this user may use. Everything else goes through the ordinary access check.
+    """
+    if getattr(user, 'role', None) == 'admin' or not final_model_id or final_model_id == model_id:
+        return False
+    preset, base = models.get(model_id) or {}, models.get(final_model_id) or {}
+    if (preset.get('base_model_id') or (preset.get('info') or {}).get('base_model_id')) != final_model_id:
+        return False
+    if (
+        not base
+        or base.get('pipe')
+        or base.get('agent')
+        or base.get('router')
+        or base.get('owner_id')
+        or base.get('owned_by') in ('router', 'arena')
+        or (base.get('info') or {}).get('base_model_id')
+    ):
+        return False
+    try:
+        preset_info = await Models.get_model_by_id(model_id)
+        if preset_info is None or preset_info.base_model_id != final_model_id:
+            return False
+        await check_model_access(user, preset, model_info=preset_info)
+        return await has_delegated_base_access(preset_info)
+    except Exception:
+        return False
 
 
 @router.get('/config')
@@ -206,14 +242,19 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
 
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
+    # Decided on the model the request ends up with, after filters and task parameters.
+    delegated = await title_runs_on_delegated_base(user, model_id, payload.get('model'), models)
+    previous_bypass = getattr(request.state, 'bypass_filter', False)
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_chat_completion(request, form_data=payload, user=user, bypass_filter=delegated)
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={'detail': 'An internal error has occurred.'},
         )
+    finally:
+        request.state.bypass_filter = previous_bypass
 
 
 @router.post('/follow_up/completions')
