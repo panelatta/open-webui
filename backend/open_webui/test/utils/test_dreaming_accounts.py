@@ -24,14 +24,17 @@ from open_webui.models.config import Config
 from open_webui.models.groups import Group, GroupMember
 from open_webui.models.memories import Memory
 from open_webui.models.users import User
+from open_webui.models.memories import Memories, MemoryConflict
 from open_webui.routers import memories
+from open_webui.routers import openai as provider
 from open_webui.utils import chat as chat_utils
 from open_webui.utils.memory_system import dream, dreaming
 from open_webui.utils.memory_system.settings import DREAM_DEFAULTS, DREAM_KEYS, system_config_updates
 
 CONFIG = {**DREAM_DEFAULTS, 'dream_model': 'fold-model', 'dream_digest_model': 'digest-model',
           'dream_fallback_model': 'fallback-model', 'schedule_user_max_calls': 3}
-MODELS = {name: {'id': name} for name in ('fold-model', 'digest-model', 'fallback-model', 'other-model')}
+MODELS = {name: {'id': name, 'owned_by': 'openai', 'urlIdx': 0}
+          for name in ('fold-model', 'digest-model', 'fallback-model', 'other-model')}
 SECRETS = {'WEBUI_SECRET_KEY': 'signing-key', 'OPENAI_API_KEY': 'provider-key', 'GOOGLE_CLIENT_SECRET': 'oauth',
            'OWUI_API_KEY': 'must-not-be-inherited', 'DATABASE_URL': 'sqlite:///x'}
 DATE = '2026-12-20'
@@ -89,7 +92,16 @@ async def env(monkeypatch, tmp_path):
     async with engine.begin() as conn:
         for table in [User.__table__, Group.__table__, GroupMember.__table__, Memory.__table__]:
             await conn.run_sync(table.create)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
+    with sqlite3.connect(path) as raw:
+        raw.executescript('''
+            create table model(id, meta);
+            create table chat(id, user_id, title, created_at, updated_at, meta, current_message_id, archived);
+            create table chat_message(id, chat_id, parent_id, role, content, model_id, created_at);
+            create table api_key(key, user_id, updated_at);
+        ''')
+    raw.close()
+    # As internal/db.py makes them: no autoflush.
+    maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False, autocommit=False)
     monkeypatch.setattr(db_module, 'AsyncSessionLocal', lambda: maker())
     store = {'memories.enable': True, 'user.permissions': {'features': {'memories': True}}}
     monkeypatch.setattr(Config, 'get_many', AsyncMock(side_effect=lambda *keys, db=None: {k: store[k] for k in keys if k in store}))
@@ -119,6 +131,11 @@ async def env(monkeypatch, tmp_path):
         async with maker() as session:
             return list((await session.execute(select(Memory).where(Memory.user_id == uid))).scalars())
 
+    def snapshot():
+        """Every memory row of every account, as stored."""
+        with sqlite3.connect(path) as db:
+            return sorted(db.execute('select id, user_id, type, path, content, created_at, updated_at from memory'))
+
     await add(
         user('admin', 'admin', 1),
         user('u1', 'user', 2),
@@ -129,7 +146,7 @@ async def env(monkeypatch, tmp_path):
     )
     service = dreaming.Dreaming(tmp_path / 'state', str(path), 8080)
     yield SimpleNamespace(add=add, user=user, change=change, remove=remove, rows=rows, store=store, service=service,
-                          path=path, root=tmp_path / 'state', tmp=tmp_path)
+                          path=path, root=tmp_path / 'state', tmp=tmp_path, snapshot=snapshot, maker=maker)
     await service.shutdown()
     await engine.dispose()
 
@@ -181,7 +198,7 @@ async def test_other_accounts_in_order(env):
 
 
 def profile_task(user_id='u1', digest=2, fold=1, **extra):
-    return dreaming.Task(user_id, ('model', 'update'), budgets={'digest': digest, 'fold': fold},
+    return dreaming.Task(user_id, ('model', 'update', 'reset'), budgets={'digest': digest, 'fold': fold},
                          models={'digest': {'digest-model', 'fallback-model', ''}, 'fold': {'fold-model'}}, **extra)
 
 
@@ -224,7 +241,10 @@ def test_token_registry(tmp_path):
 async def test_model_calls_are_bound_and_charged(env, monkeypatch):
     service = env.service
     upstream = AsyncMock(return_value={'choices': [{'message': {'content': '{}'}}]})
-    monkeypatch.setattr(chat_utils, 'generate_chat_completion', upstream)
+    monkeypatch.setattr(provider, 'generate_chat_completion', upstream)
+    # The chat dispatcher logs whole requests at debug level and can route to pipes: it is not used.
+    for name in ('generate_chat_completion', 'dispatch_chat_completion'):
+        monkeypatch.setattr(chat_utils, name, AsyncMock(side_effect=AssertionError('not through the dispatcher')))
     task = profile_task(digest=2, fold=1)
     token = service.issue(task)
 
@@ -239,9 +259,11 @@ async def test_model_calls_are_bound_and_charged(env, monkeypatch):
     assert missing.value.status_code == 404
     assert upstream.await_count == 0 and task.used == {'digest': 0, 'fold': 0}
 
-    assert await memories.dream_task_completion(call(service, token), completion()) == upstream.return_value
+    request = call(service, token)
+    assert await memories.dream_task_completion(request, completion()) == upstream.return_value
     args = upstream.await_args
-    assert args.kwargs['user'].id == 'u1' and args.kwargs['bypass_filter'] is True and args.kwargs['bypass_system_prompt'] is True
+    assert args.kwargs['user'].id == 'u1' and args.kwargs['request'] is request
+    assert (request.state.bypass_filter, request.state.bypass_system_prompt, request.state.internal_chat_dispatch) == (True, True, True)
     assert args.kwargs['form_data'] == {'model': 'digest-model', 'messages': [{'role': 'user', 'content': 'prompt'}],
                                         'stream': True, 'metadata': {'task': 'dreaming'}}
     await memories.dream_task_completion(call(service, token), completion('fallback-model', reasoning_effort='high'))
@@ -261,6 +283,34 @@ async def test_model_calls_are_bound_and_charged(env, monkeypatch):
     await refused(memories.dream_task_completion(call(service, paid), completion()), 429, 'budget_spent')
 
 
+@pytest.mark.anyio
+async def test_only_plain_provider_models_are_called(env, monkeypatch):
+    upstream = AsyncMock(return_value={})
+    monkeypatch.setattr(provider, 'generate_chat_completion', upstream)
+    plain = {'id': 'm', 'owned_by': 'openai', 'urlIdx': 0}
+    kinds = {
+        'router': {'id': 'm', 'owned_by': 'router', 'router': True},
+        'pipe': {**plain, 'pipe': {'type': 'pipe'}},
+        'preset': {**plain, 'preset': True, 'info': {'base_model_id': 'base'}},
+        'base model id only': {**plain, 'info': {'base_model_id': 'base'}},
+        'agent': {**plain, 'agent': {'machine_id': 'x'}},
+        'arena': {'id': 'm', 'owned_by': 'arena', 'arena': True},
+        'ollama': {'id': 'm', 'owned_by': 'ollama'},
+        'own connection': {**plain, 'owner_id': 'u1'},
+        'no connection': {'id': 'm', 'owned_by': 'openai'},
+    }
+    task = dreaming.Task('u1', ('model',), budgets={'digest': 99}, models={'digest': {'m'}})
+    token = env.service.issue(task)
+    for name, model in kinds.items():
+        assert not dreaming.direct_model(model), name
+        await refused(memories.dream_task_completion(call(env.service, token, models={'m': model}), completion('m')), reason='model_not_direct')
+    assert upstream.await_count == 0 and task.used == {'digest': 0}  # refused before anything is charged or sent
+    settings_only = {**plain, 'info': {'meta': {'capabilities': {'usage': True}}, 'params': {'reasoning_effort': 'high'}}}
+    assert dreaming.direct_model(plain) and dreaming.direct_model(settings_only)
+    await memories.dream_task_completion(call(env.service, token, models={'m': settings_only}), completion('m'))
+    assert upstream.await_args.kwargs['form_data']['stream_options'] == {'include_usage': True}
+
+
 def test_what_a_model_call_may_contain():
     for bad in (
         dict(model='m', purpose='digest', messages=[]),
@@ -276,16 +326,21 @@ def test_what_a_model_call_may_contain():
         with pytest.raises(ValidationError):
             memories.DreamTaskCompletionForm(**bad)
     with pytest.raises(ValidationError):
-        memories.DreamTaskMemoriesForm(operations=[], user_id='admin')
+        memories.DreamTaskMemoriesForm(operations=[], expect={}, user_id='admin')
     with pytest.raises(ValidationError):
-        memories.DreamTaskMemoriesForm(operations=[], source='tool')
+        memories.DreamTaskMemoriesForm(operations=[], expect={}, source='tool')
+    with pytest.raises(ValidationError):  # a write through a task always says what it was built on
+        memories.DreamTaskMemoriesForm(operations=[])
+    for bad in ({'profile': {'scope': '../x', 'hash': '0' * 16}}, {'profile': {'scope': 'global', 'hash': 'zz'}}, {'user_id': 'admin'}):
+        with pytest.raises(ValidationError):
+            memories.DreamTaskMemoriesForm(operations=[], expect=bad)
 
 
 @pytest.mark.anyio
 async def test_losing_eligibility_ends_the_task(env, monkeypatch):
     service = env.service
     upstream = AsyncMock(return_value={})
-    monkeypatch.setattr(chat_utils, 'generate_chat_completion', upstream)
+    monkeypatch.setattr(provider, 'generate_chat_completion', upstream)
     cases = {
         'u1': lambda: env.change('u1', settings={'ui': {'memory': False}}),
         'u2': lambda: env.change('u2', role='pending'),
@@ -303,15 +358,23 @@ async def test_losing_eligibility_ends_the_task(env, monkeypatch):
     assert upstream.await_count == 3
     env.store['user.permissions'] = {'features': {'memories': False}}
     token = service.issue(profile_task('u1'))
-    await refused(memories.dream_task_update_memories(call(service, token), memories.DreamTaskMemoriesForm(operations=[])))
+    await refused(memories.dream_task_update_memories(call(service, token), memories.DreamTaskMemoriesForm(operations=[], expect={})))
 
 
 @pytest.fixture
 def vectors(monkeypatch):
-    client = MagicMock(upsert=AsyncMock(), delete=AsyncMock(), delete_collection=AsyncMock())
+    """The vector store and the embedding provider. ``down`` makes the provider fail that many times
+    (or for good, with True): what happens after the database commit of a memory write."""
+    client = MagicMock(upsert=AsyncMock(), delete=AsyncMock(), delete_collection=AsyncMock(), down=0)
+
+    def embed(request, content, user):
+        if client.down:
+            client.down = client.down if client.down is True else client.down - 1
+            raise RuntimeError('embedding provider down')
+        return [[0.5]] * len(content) if isinstance(content, list) else [0.5]
+
     monkeypatch.setattr(memories, 'ASYNC_VECTOR_DB_CLIENT', client)
-    monkeypatch.setattr(memories, 'embed_memory_content',
-                        AsyncMock(side_effect=lambda request, content, user: [[0.5]] * len(content) if isinstance(content, list) else [0.5]))
+    monkeypatch.setattr(memories, 'embed_memory_content', AsyncMock(side_effect=embed))
     monkeypatch.setattr(memories, 'publish_event', AsyncMock())
     return client
 
@@ -320,11 +383,21 @@ def vectors(monkeypatch):
 async def test_memories_are_written_to_the_bound_account_only(env, vectors):
     service = env.service
     token = service.issue(profile_task('u1'))
-    form = memories.DreamTaskMemoriesForm(operations=[{'action': 'add', 'type': 'context', 'path': 'profile/01-基本情况', 'content': 'u1 profile'}])
+    empty = {'profile': {'scope': 'global', 'hash': dream.rows_hash([])}}
+    new_id = '11111111-2222-4333-8444-555555555555'
+    form = memories.DreamTaskMemoriesForm(expect=empty, operations=[
+        {'action': 'add', 'id': new_id, 'type': 'context', 'path': 'profile/01-基本情况', 'content': 'u1 profile SECRET-TEXT'}])
     result = await memories.dream_task_update_memories(call(service, token), form)
     assert [item['status'] for item in result] == ['created']
     rows = await env.rows('u1')
-    assert [(row.content, row.path, row.meta['created_by']) for row in rows] == [('u1 profile', 'profile/01-基本情况', 'dreaming')]
+    assert [(row.id, row.content, row.path, row.meta['created_by']) for row in rows] == [
+        (new_id, 'u1 profile SECRET-TEXT', 'profile/01-基本情况', 'dreaming')]
+    # One event with counts; no text, title or path of a memory in it.
+    (event,) = memories.publish_event.await_args_list
+    assert event.args[1] is memories.EVENTS.MEMORY_UPDATED
+    assert event.kwargs == {'actor': event.kwargs['actor'], 'subject_id': 'u1', 'subject_type': 'user',
+                            'data': {'source': 'dreaming', 'created': 1, 'updated': 0, 'deleted': 0}}
+    assert 'SECRET' not in repr(event) and '基本情况' not in repr(event)
     for other in ('admin', 'u2', 'boss'):
         assert await env.rows(other) == []
     assert vectors.upsert.await_args.kwargs['collection_name'] == 'user-memory-u1'
@@ -332,21 +405,24 @@ async def test_memories_are_written_to_the_bound_account_only(env, vectors):
 
     # Another account's row cannot be replaced or removed through this task: ids are looked up per account.
     await env.add(Memory(id='theirs', user_id='u2', type='context', path='profile/01-x', content='u2 profile', created_at=1, updated_at=1))
-    for operation in ({'action': 'remove', 'id': 'theirs'}, {'action': 'replace', 'id': 'theirs', 'content': 'taken'}):
-        try:
-            await memories.dream_task_update_memories(call(service, token), memories.DreamTaskMemoriesForm(operations=[operation]))
-        except HTTPException as error:
-            assert error.status_code == 404
-    assert [row.content for row in await env.rows('u2')] == ['u2 profile']
+    for operation in ({'action': 'remove', 'id': 'theirs'}, {'action': 'replace', 'id': 'theirs', 'content': 'taken'},
+                      {'action': 'add', 'id': 'theirs', 'content': 'not a uuid'},
+                      {'action': 'add', 'id': new_id, 'content': 'an id that is taken'}):
+        with pytest.raises(HTTPException) as error:
+            await memories.dream_task_update_memories(call(service, token), memories.DreamTaskMemoriesForm(operations=[operation], expect={}))
+        assert error.value.status_code in (400, 404)
+    assert [row.content for row in await env.rows('u2')] == ['u2 profile'] and len(await env.rows('u1')) == 1
 
-    # A profile task cannot rebuild an index, a rollback task can do nothing else.
-    await refused(memories.dream_task_reset_memories(call(service, token)))
-    rollback = service.issue(dreaming.Task('off', ('reset',), rollback=True))
+    # A profile task cannot restore an archive, a rollback task can neither write nor call a model.
+    await refused(memories.dream_task_rollback(call(service, token)))
+    rollback = service.issue(dreaming.Task('off', ('rollback', 'reset'), rollback=True, archive='profile-global-20261220-050000-000009.json'))
     await refused(memories.dream_task_update_memories(call(service, rollback), form))
     await refused(memories.dream_task_completion(call(service, rollback), completion()))
     assert await memories.dream_task_reset_memories(call(service, rollback)) is True
     assert vectors.delete_collection.await_args.args == ('user-memory-off',)
     assert await env.rows('off') == []
+    await refused(memories.dream_task_rollback(call(service, rollback)))  # no such archive for this account
+    assert service.task_for(rollback) is not None
     await env.change('off', role='pending')
     await refused(memories.dream_task_reset_memories(call(service, rollback)))
 
@@ -364,7 +440,7 @@ async def test_stream_is_converted_and_usage_goes_to_the_account(env, monkeypatc
         for line in lines:
             yield line.encode()
 
-    monkeypatch.setattr(chat_utils, 'generate_chat_completion', AsyncMock(return_value=StreamingResponse(body(), media_type='text/event-stream')))
+    monkeypatch.setattr(provider, 'generate_chat_completion', AsyncMock(return_value=StreamingResponse(body(), media_type='text/event-stream')))
     logged = MagicMock()
     monkeypatch.setattr(memories, 'log_model_usage', logged)
     monkeypatch.setattr(memories, 'AUDIT_LOG_LEVEL', 'METADATA')
@@ -478,7 +554,7 @@ async def test_batch_order_isolation_and_one_date(env, monkeypatch):
     # One task per account: bound to it, to the configured models and budgets, and gone after its run.
     assert [task.user_id for task in issued] == ['u1', 'u2', 'boss']
     for task in issued:
-        assert task.revoked and task.actions == {'model', 'update'} and not task.rollback
+        assert task.revoked and task.actions == {'model', 'update', 'reset'} and not task.rollback and task.archive is None
         assert task.budgets == {'digest': 3, 'fold': dreaming.FOLD_CALLS}
         assert task.models == {'digest': {'digest-model', 'fallback-model'}, 'fold': {'fold-model'}}
     assert service.tasks == {}
@@ -604,23 +680,31 @@ async def test_scheduler_passes_the_switch(env, monkeypatch):
 # ---------------------------------------------------------------------------------------------
 
 
-def archive(root, user_id, name='profile-global-20261220-050000-000001.json'):
+def archive(root, user_id, name='profile-global-20261220-050000-000001.json', **extra):
     (root / 'archive').mkdir(parents=True, exist_ok=True)
-    (root / 'archive' / name).write_text(json.dumps({'kind': 'profile', 'scope': 'global', 'user_id': user_id,
-                                                      'archived_at': 1, 'rows': [], 'created_ids': [], 'chat_ids': []}))
+    (root / 'archive' / name).write_text(json.dumps({'kind': 'profile', 'scope': 'global', 'user_id': user_id, 'archived_at': 1,
+                                                      'rows': [], 'created_ids': [], 'chat_ids': [], **extra}))
     return name
 
 
 @pytest.mark.anyio
 async def test_admin_rolls_back_another_account(env, monkeypatch):
     service, seen, issued = env.service, [], []
-    dump = 'import json, os; json.dump(dict(os.environ), open(os.environ["OWUI_DB"] + ".env", "w")); print("restored 0 rows")'
+    dump = ('import json, os, sys; json.dump(dict(os.environ), open(os.environ["OWUI_DB"] + ".env", "w")); print("restored 0 rows"); '
+            'sys.argv[1] and json.dump({"restored": 2, "removed": 1, "state": "done"}, open(sys.argv[1], "w"))')
     children(monkeypatch, {'u1': dump, 'admin': dump}, seen)
     issue = service.issue
     monkeypatch.setattr(service, 'issue', lambda task: issued.append(task) or issue(task))
-    name = archive(env.root, 'u1')
+    name = archive(env.root, 'u1', status='done', after={'rows': {}, 'gone': []})
 
-    assert [item['name'] for item in service.artifacts('u1', 'archive')] == [name]
+    listed = service.artifacts('u1', 'archive')
+    assert [(item['name'], item['status'], item['rollback'], item['checked']) for item in listed] == [(name, 'done', None, True)]
+    # An archive from before archives recorded the state they left: its own account only.
+    old = archive(env.root, 'u1', 'profile-global-20261219-050000-000001.json')
+    assert service.artifacts('u1', 'archive', old)['checked'] is False
+    with pytest.raises(ValueError, match='only its own account'):
+        await service.start('u1', [('rollback', None, {'name': old})], CONFIG, owner='admin')
+    (env.root / 'archive' / old).unlink()
     assert service.artifacts('admin', 'archive') == []
     with pytest.raises(FileNotFoundError):  # not the admin's own archive
         await service.start('admin', [('rollback', None, {'name': name})], CONFIG)
@@ -633,19 +717,31 @@ async def test_admin_rolls_back_another_account(env, monkeypatch):
     started = await service.start('u1', [('rollback', None, {'name': name})], CONFIG, owner='admin')
     assert started['command'] == 'rollback' and started['scope'] == 'global'
     await asyncio.wait_for(service.task, 30)
-    assert seen == [('u1', 'rollback', 'global', {'name': name})]
+    ((user, command, scope, options),) = seen
+    assert (user, command, scope, options['name']) == ('u1', 'rollback', 'global', name) and str(options['summary']).endswith('-summary.json')
     (task,) = issued
-    assert (task.user_id, task.actions, task.rollback, task.budgets, task.models, task.revoked) == ('u1', {'reset'}, True, {}, {}, True)
+    assert (task.user_id, task.actions, task.rollback, task.archive) == ('u1', {'rollback', 'reset'}, True, name)
+    assert (task.budgets, task.models, task.revoked) == ({}, {}, True)
     child = json.loads(Path(str(env.path) + '.env').read_text())
     assert service.task_for(child[dreaming.TASK_ENV]) is None and service.tasks == {}
+    # The admin gets counts and one word about the rollback, not the log of a run on someone else's account.
     last = json.loads((env.root / 'last.json').read_text())
-    assert (last['user_id'], last['account'], last['exit_code'], last['lines']) == ('admin', 'u1', 0, ['restored 0 rows'])
+    assert (last['user_id'], last['account'], last['exit_code'], last['lines']) == ('admin', 'u1', 0, [])
+    assert last['outcome'] == {'restored': 2, 'removed': 1, 'state': 'done'}
+    assert 'restored 0 rows' in next((env.root / 'runs').glob('*-rollback-global.log')).read_text()
+    assert not list((env.root / 'runs').glob('*-summary.json'))
+    with dream.run_lock(env.root):  # and while it runs: that it runs, without lines
+        dreaming.write_json(env.root / 'active.json', {**last, 'log': next((env.root / 'runs').glob('*-rollback-global.log')).name})
+        assert service.running('admin')['lines'] == [] and service.running('u1') == {'external': True}
 
     # The admin's own rollback is what it was: no task, the API-key path.
     own = archive(env.root, 'admin', 'profile-global-20261220-050000-000002.json')
     await service.start('admin', [('rollback', None, {'name': own})], CONFIG)
     await asyncio.wait_for(service.task, 30)
     assert dreaming.TASK_ENV not in json.loads(Path(str(env.path) + '.env').read_text()) and len(issued) == 1
+    assert seen[-1] == ('admin', 'rollback', 'global', {'name': own})
+    last = json.loads((env.root / 'last.json').read_text())
+    assert last['lines'] == ['restored 0 rows'] and 'outcome' not in last and 'account' not in last
 
 
 @pytest.mark.anyio
@@ -690,7 +786,7 @@ class TaskServer:
 
     def __init__(self, task, reply=answer):
         self.task, self.reply, self.token = task, reply, 'task-token'
-        self.calls, self.updates, self.resets, self.refuse = [], [], 0, False
+        self.calls, self.updates, self.expects, self.resets, self.rollbacks, self.refuse = [], [], [], 0, 0, False
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -726,10 +822,15 @@ class TaskServer:
                     data = ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in chunks) + 'data: [DONE]\n\n'
                     return self.send(200, data.encode(), 'text/event-stream')
                 if self.path == dream.TASK_PATH + '/memories/update':
-                    assert set(body) == {'operations'}
+                    assert set(body) == {'operations', 'expect'}
                     outer.updates.append(body['operations'])
-                    created = [{'status': 'created', 'memory': {'id': f'new-{index}'}} for index, op in enumerate(body['operations']) if op['action'] == 'add']
+                    outer.expects.append(body['expect'])
+                    created = [{'status': 'created', 'memory': {'id': op['id']}} for op in body['operations'] if op['action'] == 'add']
                     return self.send(200, json.dumps(created).encode())
+                if self.path == dream.TASK_PATH + '/memories/rollback':
+                    assert body == {}
+                    outer.rollbacks += 1
+                    return self.send(200, b'{"restored": 1, "removed": 1}')
                 if self.path == dream.TASK_PATH + '/memories/reset':
                     outer.resets += 1
                     return self.send(200, b'true')
@@ -806,6 +907,11 @@ def test_digest_budget_spent_midway_keeps_what_is_done_and_still_folds(cli):
     (operations,) = server.updates
     assert [(op['action'], op['content']) for op in operations] == [('add', 'FACT-4 FACT-5')]
     assert server.task.used == {'digest': 2, 'fold': 1}
+    # The write names the profile it was built on, and the archive written before it names the row it adds.
+    assert server.expects == [{'profile': {'scope': 'global', 'hash': dream.rows_hash([])}}]
+    (record,) = [json.loads(path.read_text()) for path in (cli.tmp / 'state' / 'archive').glob('*.json')]
+    assert record['created_ids'] == [operations[0]['id']] and record['status'] == 'done' and record['rows'] == []
+    assert record['after'] == {'rows': {operations[0]['id']: dream.content_hash('FACT-4 FACT-5')}, 'gone': []}
 
     # The next day's task: the rest is digested and folded; nothing is digested twice.
     later = cli.serve(digest=5, fold=dreaming.FOLD_CALLS)
@@ -907,14 +1013,37 @@ def test_rollback_rebuilds_the_index_through_the_task(cli):
         db.execute("insert into memory values ('new', 'member', 'context', 'profile/01-x', 'after', null, 2, 2)")
         db.execute("insert into memory values ('kept', 'admin', 'context', 'profile/01-x', 'admin profile', null, 2, 2)")
     (state / 'a.json').write_text(json.dumps({'kind': 'profile', 'scope': 'global', 'user_id': 'member', 'rows': [row], 'created_ids': ['new'], 'chat_ids': []}))
-    cli.run(server, '--archive', str(state / 'a.json'), '--yes', command='rollback')
-    with sqlite3.connect(cli.path) as db:
-        assert sorted(db.execute('select id, user_id, content from memory')) == [('kept', 'admin', 'admin profile'), ('old', 'member', 'before')]
-    assert server.resets == 1 and server.calls == [] and server.updates == []
+    before = sqlite3.connect(cli.path).execute('select id, user_id, content from memory order by id').fetchall()
+    cli.run(server, '--archive', str(state / 'a.json'), '--yes', '--summary', str(cli.tmp / 'r.json'), command='rollback')
+    # With a task the child asks the server to restore; it does not write the database itself.
+    assert sqlite3.connect(cli.path).execute('select id, user_id, content from memory order by id').fetchall() == before
+    assert (server.rollbacks, server.resets, server.calls, server.updates) == (1, 1, [], [])
+    assert json.loads((state / 'a.json').read_text())['rollback'] == 'done'
+    assert json.loads((cli.tmp / 'r.json').read_text()) == {'restored': 1, 'removed': 1, 'state': 'done'}
 
-    server.refuse = True  # the index could not be rebuilt: the run fails loudly
+    server.refuse = True  # refused: the run fails loudly and the archive is not marked
+    (state / 'b.json').write_text(json.dumps({'kind': 'profile', 'scope': 'global', 'user_id': 'member', 'rows': [row], 'created_ids': ['new'], 'chat_ids': []}))
     with pytest.raises(dream.TaskRefused):
-        cli.run(server, '--archive', str(state / 'a.json'), '--yes', command='rollback')
+        cli.run(server, '--archive', str(state / 'b.json'), '--yes', '--summary', str(cli.tmp / 'r.json'), command='rollback')
+    assert 'rollback' not in json.loads((state / 'b.json').read_text())
+    assert json.loads((cli.tmp / 'r.json').read_text())['state'] == 'failed'
+
+
+def test_own_account_reads_only_its_own_rows(cli):
+    with sqlite3.connect(cli.path) as db:
+        db.execute("insert into model values ('pastor-model', ?)", (json.dumps({'memory_system': {'scope': 'pastor'}}),))
+        db.execute("insert into chat values ('theirs', 'admin', 't', 1, 1, '{}', 'm1', 0)")
+        for chat in ('theirs', 'chat1'):
+            db.execute('insert into chat_message values (?, ?, null, ?, ?, ?, 1)', (f'{chat}-a1', chat, 'assistant', json.dumps('reply'), 'pastor-model'))
+    statements = []
+    source = dream.Source(str(cli.path), 'member')
+    source.db.set_trace_callback(statements.append)
+    assert source.chat_scopes() == {'chat1': 'pastor'}  # the admin's conversation with the same model is not looked at
+    assert [chat['id'] for chat in source.chats('pastor')] == ['chat1']
+    assert all('user_id' in statement or 'from model' in statement for statement in statements), statements
+    assert dream.Source(str(cli.path), 'admin').user_id == 'admin' and dream.Source(str(cli.path)).user_id == 'admin'
+    with pytest.raises(SystemExit):
+        dream.Source(str(cli.path), 'missing')
 
 
 def test_api_key_path_is_untouched():
@@ -928,3 +1057,486 @@ def test_api_key_path_is_untouched():
     api.update_memories([{'action': 'remove', 'id': 'x'}])
     assert requests == [('POST', '/api/v1/memories/reset', None),
                         ('POST', '/api/v1/memories/update', {'operations': [{'action': 'remove', 'id': 'x'}], 'source': 'dreaming'})]
+
+
+# ---------------------------------------------------------------------------------------------
+# Writes that fail half way: dream.py against the real routes and a real database
+# ---------------------------------------------------------------------------------------------
+
+
+class RouteApi(dream.TaskApi):
+    """dream.py's task API, wired to the route functions of this process instead of HTTP.
+
+    dream.py runs in a worker thread, as a child process would run beside the server; each call
+    is handed to the event loop the routes live on. ``before`` runs just before a memory write
+    reaches the server: the moment at which somebody else changes the account's memories.
+    """
+
+    def __init__(self, service, token, loop):
+        super().__init__('http://127.0.0.1:0', token)
+        self.service, self.loop, self.before, self.paths = service, loop, None, []
+
+    def request(self, method, path, payload=None):
+        name = path.removeprefix(dream.TASK_PATH)
+        self.paths.append(name)
+
+        async def route():
+            if name == '/memories/update':
+                if self.before:
+                    await self.before()
+                return await memories.dream_task_update_memories(call(self.service, self.token), memories.DreamTaskMemoriesForm(**payload))
+            if name == '/memories/reset':
+                return await memories.dream_task_reset_memories(call(self.service, self.token))
+            if name == '/memories/rollback':
+                return await memories.dream_task_rollback(call(self.service, self.token))
+            raise AssertionError(path)
+
+        try:
+            return asyncio.run_coroutine_threadsafe(route(), self.loop).result(30)
+        except HTTPException as failure:
+            error = self.refusal(SimpleNamespace(headers=failure.headers or {})) or RuntimeError(f'HTTP {failure.status_code} {failure.detail}')
+            error.code = failure.status_code
+            raise error from None
+        except Exception as failure:  # what the server turns into a 500
+            error = RuntimeError(f'HTTP 500 {type(failure).__name__}')
+            error.code = 500
+            raise error from None
+
+
+ARGS = SimpleNamespace(force=False, reject_stale=True, yes=True, summary=None)
+OLD = [('old-1', 'profile/01-基本情况', 'lives in Singapore'), ('old-2', 'profile/02-工作', 'works on compilers')]
+
+
+@pytest.fixture
+async def bench(env, vectors):
+    """u1 with a two-section profile and a saved memory, u2 with a profile of its own, and dream.py's view of u1."""
+    await env.add(
+        *[Memory(id=key, user_id='u1', type='context', path=path, content=text, meta={'created_by': 'dreaming'}, created_at=5, updated_at=6)
+          for key, path, text in OLD],
+        Memory(id='note', user_id='u1', type='user', path=None, content='prefers short answers', meta=None, created_at=3, updated_at=3),
+        Memory(id='theirs', user_id='u2', type='context', path='profile/01-基本情况', content='u2 profile', meta=None, created_at=4, updated_at=4),
+    )
+    loop = asyncio.get_running_loop()
+    source = dream.Source(str(env.path), 'u1')
+    state = dream.State(str(env.root), 'u1')
+    # dream.py runs in worker threads here, one call at a time; its connections must follow it.
+    source.db.close()
+    state.db.close()
+    source.db = sqlite3.connect(f'file:{env.path}?mode=ro', uri=True, timeout=30, check_same_thread=False)
+    state.db = sqlite3.connect(env.root / 'dream.db', check_same_thread=False)
+    source.db.row_factory = state.db.row_factory = sqlite3.Row
+
+    def api(task=None):
+        return RouteApi(env.service, env.service.issue(task or profile_task('u1')), loop)
+
+    def proposal(*texts):
+        rows = dream.profile_rows(source, 'global')
+        return {'kind': 'profile', 'scope': 'global', 'user_id': 'u1', 'base': dream.rows_hash(rows), 'chat_ids': [],
+                'sections': [{'title': f'节{index}', 'content': text} for index, text in enumerate(texts, 1)]}
+
+    def archives():
+        return [json.loads(path.read_text()) | {'name': path.name} for path in sorted((env.root / 'archive').glob('*.json'))]
+
+    async def apply(api, *texts):
+        await asyncio.to_thread(dream.apply_proposal, source, api, state, proposal(*texts), ARGS)
+
+    async def rollback(name, summary=None, task=None):
+        api_ = api(task or dreaming.Task('u1', ('rollback', 'reset'), rollback=True, archive=name))
+        args = SimpleNamespace(archive=str(env.root / 'archive' / name), yes=True, force=False, summary=summary)
+        try:
+            await asyncio.to_thread(dream.command_rollback, source, api_, state, args)
+        finally:
+            rollback.paths = api_.paths
+        return api_
+
+    async def edit(memory_id, text):
+        async with env.maker() as session:
+            await session.execute(update(Memory).where(Memory.id == memory_id).values(content=text))
+            await session.commit()
+
+    def profile_now():
+        return sorted((row['path'], row['content']) for row in dream.profile_rows(source, 'global'))
+
+    yield SimpleNamespace(env=env, vectors=vectors, source=source, state=state, api=api, proposal=proposal, archives=archives,
+                          apply=apply, rollback=rollback, edit=edit, profile=profile_now, start=env.snapshot())
+    source.db.close()
+    state.db.close()
+
+
+def indexed(vectors):
+    """Ids in the last full rebuild of a vector collection."""
+    return sorted(item['id'] for item in vectors.upsert.await_args.kwargs['items'])
+
+
+@pytest.mark.anyio
+async def test_embedding_failure_after_the_commit_can_be_undone_completely(bench):
+    env, vectors = bench.env, bench.vectors
+    vectors.down = True  # the provider fails from here on: the write commits, nothing is indexed
+    with pytest.raises(dream.IndexPending):
+        await bench.apply(bench.api(), 'new one', 'new two', 'new three')
+
+    # The database holds the new profile. The archive, written before the request, already says
+    # which rows to put back and which to remove, and that the index is what is missing.
+    (record,) = bench.archives()
+    assert bench.profile() == [('profile/01-节1', 'new one'), ('profile/02-节2', 'new two'), ('profile/03-节3', 'new three')]
+    created = sorted(row['id'] for row in dream.profile_rows(bench.source, 'global'))
+    assert sorted(record['created_ids']) == created and len(created) == 3
+    assert (record['status'], sorted(row['id'] for row in record['rows'])) == ('committed', ['old-1', 'old-2'])
+    assert record['after']['gone'] == ['old-1', 'old-2'] and sorted(record['after']['rows']) == created
+    assert vectors.upsert.await_count == 0
+
+    # Rolled back by the admin while the provider is still down: the rows are back exactly, the
+    # archive says the index is due, and the run reports that.
+    summary = env.tmp / 'rollback.json'
+    with pytest.raises(RuntimeError):
+        await bench.rollback(record['name'], str(summary))
+    assert env.snapshot() == bench.start  # ids, text, dates: every row of every account as before
+    assert bench.archives()[0]['rollback'] == 'restored'
+    assert json.loads(summary.read_text()) == {'restored': 2, 'removed': 3, 'state': 'index_pending'}
+    assert vectors.upsert.await_count == 0
+
+    # The provider is back: the same rollback again only rebuilds the index. Nothing is restored twice.
+    vectors.down = 0
+    await bench.rollback(record['name'], str(summary))
+    assert env.snapshot() == bench.start and bench.archives()[0]['rollback'] == 'done'
+    assert '/memories/rollback' not in bench.rollback.paths and bench.rollback.paths.count('/memories/reset') == 1
+    assert indexed(vectors) == ['note', 'old-1', 'old-2'] and vectors.delete_collection.await_args.args == ('user-memory-u1',)
+    assert json.loads(summary.read_text())['state'] == 'done'
+    # And once more: nothing left to do, nothing touched.
+    await bench.rollback(record['name'])
+    assert bench.rollback.paths == [] and env.snapshot() == bench.start
+
+
+@pytest.mark.anyio
+async def test_index_failure_is_repaired_by_rebuilding(bench):
+    env, vectors = bench.env, bench.vectors
+    # The provider fails once: the write is committed, the index is rebuilt in the same run.
+    vectors.down = 1
+    api = bench.api()
+    await bench.apply(api, 'first')
+    assert api.paths == ['/memories/update', '/memories/reset'] and bench.profile() == [('profile/01-节1', 'first')]
+    (record,) = bench.archives()
+    assert record['status'] == 'done'
+    assert indexed(vectors) == sorted(['note', *record['created_ids']])
+
+    # It stays down for the whole run: the run fails, the archive says what is missing, and the
+    # next run of the account starts by rebuilding the index.
+    vectors.down = True
+    with pytest.raises(dream.IndexPending):
+        await bench.apply(bench.api(), 'second')
+    assert [item['status'] for item in bench.archives()] == ['done', 'committed'] and bench.profile() == [('profile/01-节1', 'second')]
+    api = bench.api()
+    with pytest.raises(RuntimeError):
+        await asyncio.to_thread(dream.recover, bench.source, api, bench.state)  # still down: nothing changes
+    assert [item['status'] for item in bench.archives()] == ['done', 'committed']
+    vectors.down = 0
+    api = bench.api()
+    await asyncio.to_thread(dream.recover, bench.source, api, bench.state)
+    assert api.paths == ['/memories/reset'] and [item['status'] for item in bench.archives()] == ['done', 'done']
+    assert indexed(vectors) == sorted(['note', *bench.archives()[1]['created_ids']])
+    api = bench.api()
+    await asyncio.to_thread(dream.recover, bench.source, api, bench.state)
+    assert api.paths == []  # nothing waits any more
+
+    # A run that died between sending the write and recording its outcome: the archive is still
+    # 'pending'. The rows it names are in the database, so the next run finishes it.
+    record = bench.archives()[1]
+    (env.root / 'archive' / record['name']).write_text(json.dumps({**record, 'status': 'pending'}))
+    api = bench.api()
+    await asyncio.to_thread(dream.recover, bench.source, api, bench.state)
+    assert api.paths == ['/memories/reset'] and bench.archives()[1]['status'] == 'done'
+    # A pending archive whose write never reached the database is dropped once it is old; a fresh one is left.
+    for name, age in (('profile-global-20261201-000000-000001.json', 3600), ('profile-global-20261201-000000-000002.json', 5)):
+        ghost = {**record, 'status': 'pending', 'archived_at': int(dream.time.time()) - age, 'created_ids': ['never'],
+                 'after': {'rows': {'never': '0' * 16}, 'gone': []}}
+        ghost.pop('name')
+        (env.root / 'archive' / name).write_text(json.dumps(ghost))
+    api = bench.api()
+    await asyncio.to_thread(dream.recover, bench.source, api, bench.state)
+    assert api.paths == []
+    assert not (env.root / 'archive' / 'profile-global-20261201-000000-000001.json').exists()
+    assert (env.root / 'archive' / 'profile-global-20261201-000000-000002.json').exists()
+
+
+@pytest.mark.anyio
+async def test_a_profile_that_changed_under_the_write_is_refused_whole(bench):
+    env, vectors = bench.env, bench.vectors
+    api = bench.api()
+
+    async def user_edits():  # after dream.py read the profile, before its write reaches the server
+        await bench.edit('old-2', 'works on databases now')
+
+    api.before = user_edits
+    with pytest.raises(dream.StaleMemories):
+        await bench.apply(api, 'built on the old profile')
+    edited = [row if row[0] != 'old-2' else (*row[:4], 'works on databases now', *row[5:]) for row in bench.start]
+    assert env.snapshot() == edited  # the edit is there; no row removed, none added
+    assert bench.archives() == [] and api.paths == ['/memories/update']
+    assert vectors.upsert.await_count == 0 and memories.embed_memory_content.await_count == 0
+    assert memories.publish_event.await_count == 0
+
+    # A new profile row counts as a change too, and so does one that went away.
+    for change in (lambda: env.add(Memory(id='extra', user_id='u1', type='context', path='profile/03-x', content='x', created_at=9, updated_at=9)),
+                   lambda: Memories.delete_memory_by_id('old-1')):
+        api = bench.api()
+        api.before = change
+        with pytest.raises(dream.StaleMemories):
+            await bench.apply(api, 'built on what was there')
+        assert bench.archives() == [] and vectors.upsert.await_count == 0
+        assert not [row for row in env.snapshot() if 'built on' in row[4]]
+    # What does not belong to the profile may change freely: the write goes through.
+    api = bench.api()
+    api.before = lambda: bench.edit('note', 'prefers long answers')
+    await bench.apply(api, 'fresh')
+    assert bench.profile() == [('profile/01-节1', 'fresh')] and [item['status'] for item in bench.archives()] == ['done']
+    assert ('note', 'u1', 'user', None, 'prefers long answers', 3, 3) in env.snapshot()
+    assert ('theirs', 'u2', 'context', 'profile/01-基本情况', 'u2 profile', 4, 4) in env.snapshot()
+
+
+@pytest.mark.anyio
+async def test_the_check_and_the_write_are_one_transaction(bench):
+    env = bench.env
+    seen = {}
+
+    async def check(db, rows):
+        seen['rows'] = sorted(row.id for row in rows)
+        other = sqlite3.connect(env.path, timeout=0)
+        try:  # while the check looks, nobody else can write: not this account's rows, not anyone's
+            other.execute("update memory set content = 'raced' where id = 'old-1'")
+            other.commit()
+            seen['raced'] = True
+        except sqlite3.OperationalError as error:
+            seen['raced'] = str(error)
+        finally:
+            other.close()
+        if seen.get('refuse'):
+            raise MemoryConflict('no')
+
+    operations = [{'action': 'remove', 'id': 'old-1'}, {'action': 'add', 'type': 'context', 'path': 'profile/01-a', 'content': 'a'}]
+    seen['refuse'] = True
+    with pytest.raises(MemoryConflict):
+        await Memories.apply_memory_operations('u1', operations, check=check)
+    assert seen['raced'] == 'database is locked' and seen['rows'] == ['note', 'old-1', 'old-2'] and env.snapshot() == bench.start
+    seen['refuse'] = False
+    await Memories.apply_memory_operations('u1', operations, check=check)
+    assert seen['raced'] == 'database is locked' and 'old-1' not in {row[0] for row in env.snapshot()}
+    with pytest.raises(MemoryConflict):
+        seen['refuse'] = True
+        await Memories.restore_memories('u1', [], ['old-2'], check=check)
+    assert 'old-2' in {row[0] for row in env.snapshot()}
+    # An id of another account among the rows to restore or remove: nothing is changed.
+    seen['refuse'] = False
+    before = env.snapshot()
+    for rows, remove in (([{'id': 'theirs', 'type': 'context', 'path': None, 'content': 'taken', 'meta': None, 'created_at': 1, 'updated_at': 1}], ['old-2']),
+                         ([], ['old-2', 'theirs'])):
+        with pytest.raises(MemoryConflict):
+            await Memories.restore_memories('u1', rows, remove, check=check)
+        assert env.snapshot() == before
+
+
+@pytest.mark.anyio
+async def test_removing_and_adding_the_same_text_keeps_it(bench):
+    # A profile section the model left as it was: removed and added again in one batch.
+    key, path, text = OLD[0]
+    results = await Memories.apply_memory_operations('u1', [
+        {'action': 'remove', 'id': 'old-1'}, {'action': 'remove', 'id': 'old-2'},
+        {'action': 'add', 'type': 'context', 'path': path, 'content': text}])
+    assert [result['status'] for result in results] == ['deleted', 'deleted', 'created']
+    assert bench.profile() == [(path, text)]
+
+
+@pytest.mark.anyio
+async def test_stale_rollback_of_another_account_is_refused(bench):
+    env, vectors = bench.env, bench.vectors
+    await bench.apply(bench.api(), 'first apply')
+    (first,) = bench.archives()
+    applied = env.snapshot()
+
+    # The account changed its profile after the apply: the rollback would undo that too. Refused.
+    new_id = first['created_ids'][0]
+    await bench.edit(new_id, 'edited by its owner')
+    edited = env.snapshot()
+    summary = env.tmp / 'rollback.json'
+    with pytest.raises(dream.StaleMemories):
+        await bench.rollback(first['name'], str(summary))
+    assert env.snapshot() == edited and 'rollback' not in bench.archives()[0]
+    assert bench.rollback.paths == ['/memories/rollback'] and json.loads(summary.read_text())['state'] == 'stale'
+    await bench.edit(new_id, 'first apply')
+    assert env.snapshot() == applied
+
+    # A later apply replaced what the first one wrote: the first cannot be rolled back on its own.
+    await bench.apply(bench.api(), 'second apply')
+    first, second = bench.archives()
+    latest = env.snapshot()
+    with pytest.raises(dream.StaleMemories):
+        await bench.rollback(first['name'])
+    assert env.snapshot() == latest
+    # Newest first, they both can: back to the state before either.
+    await bench.rollback(second['name'])
+    assert env.snapshot() == applied
+    await bench.rollback(first['name'])
+    assert env.snapshot() == bench.start and [item['rollback'] for item in bench.archives()] == ['done', 'done']
+    assert indexed(vectors) == ['note', 'old-1', 'old-2']
+    # Rolled back once is rolled back: the server refuses to restore it again.
+    task = dreaming.Task('u1', ('rollback', 'reset'), rollback=True, archive=first['name'])
+    await refused(memories.dream_task_rollback(call(env.service, env.service.issue(task))), 409, 'stale')
+
+    # An archive without the state its apply left (from before this) is not restored through a task.
+    old = archive(env.root, 'u1', 'profile-global-20261101-050000-000001.json', rows=[{'id': 'old-1', 'type': 'context', 'path': 'p', 'content': 'older', 'meta': None, 'created_at': 1, 'updated_at': 1}])
+    task = dreaming.Task('u1', ('rollback', 'reset'), rollback=True, archive=old)
+    await refused(memories.dream_task_rollback(call(env.service, env.service.issue(task))), 409, 'stale')
+    # Nor an archive of another account, whatever the task says.
+    theirs = archive(env.root, 'u2', 'profile-global-20261101-050000-000002.json', after={'rows': {}, 'gone': []})
+    task = dreaming.Task('u1', ('rollback', 'reset'), rollback=True, archive=theirs)
+    await refused(memories.dream_task_rollback(call(env.service, env.service.issue(task))))
+    assert env.snapshot() == bench.start
+
+
+@pytest.mark.anyio
+async def test_rollback_looks_at_the_account_inside_the_transaction(bench, monkeypatch):
+    env = bench.env
+    await bench.apply(bench.api(), 'applied')
+    (record,) = bench.archives()
+    applied = env.snapshot()
+    # The account is set to pending between the check at the door and the transaction: the door
+    # check (stubbed here to its earlier answer) passes, the look inside the transaction does not.
+    user = await dreaming.eligible_user('u1', rollback=True)
+    await env.change('u1', role='pending')
+    monkeypatch.setattr(dreaming, 'eligible_user', AsyncMock(return_value=user))
+    task = dreaming.Task('u1', ('rollback', 'reset'), rollback=True, archive=record['name'])
+    token = env.service.issue(task)
+    await refused(memories.dream_task_rollback(call(env.service, token)))
+    assert env.snapshot() == applied and env.service.task_for(token) is None and 'rollback' not in bench.archives()[0]
+    # The same for an apply: memory switched off a moment ago.
+    await env.change('u1', role='user', settings={'ui': {'memory': False}})
+    token = env.service.issue(profile_task('u1'))
+    form = memories.DreamTaskMemoriesForm(expect={}, operations=[{'action': 'add', 'content': 'late'}])
+    await refused(memories.dream_task_update_memories(call(env.service, token), form))
+    assert env.snapshot() == applied and env.service.task_for(token) is None
+    assert memories.publish_event.await_count == 1  # the apply at the top, nothing since
+
+
+@pytest.mark.anyio
+async def test_own_account_rollback_checks_new_archives_and_keeps_old_ones_as_they_were(bench):
+    env = bench.env
+    await bench.apply(bench.api(), 'applied')
+    (record,) = bench.archives()
+    applied = env.snapshot()
+    own = dream.Api('http://127.0.0.1:1', 'sk-own')  # the API-key path: the child writes the database itself
+    own.reset_index = lambda: None
+
+    await bench.edit(record['created_ids'][0], 'edited since')
+    edited = env.snapshot()
+    with pytest.raises(dream.StaleMemories):
+        own.restore(bench.source, record)
+    assert env.snapshot() == edited
+    own.restore(bench.source, record, force=True)  # --force: the owner's own decision
+    assert env.snapshot() == bench.start
+
+    # An archive from before archives recorded the state they left: restored without that check, as before.
+    old = {key: value for key, value in record.items() if key not in ('after', 'status', 'name')}
+    old['rows'] = [{**row, 'content': 'from an old archive'} for row in old['rows']]
+    old['created_ids'] = []
+    path = env.root / 'archive' / 'profile-global-20261101-050000-000001.json'
+    path.write_text(json.dumps(old))
+    args = SimpleNamespace(archive=str(path), yes=True, force=False, summary=None)
+    dream.command_rollback(bench.source, own, bench.state, args)
+    assert sorted(row['content'] for row in dream.profile_rows(bench.source, 'global')) == ['from an old archive'] * 2
+    assert json.loads(path.read_text())['rollback'] == 'done'
+    dream.command_rollback(bench.source, own, bench.state, args)  # and again, as it always could be
+
+
+@pytest.mark.anyio
+async def test_expectation_on_the_ordinary_route(bench):
+    env = bench.env
+    admin = await dreaming.eligible_user('admin')
+    request = call(env.service)
+    rows = [{'id': key, 'path': path, 'content': text} for key, path, text in OLD]
+    new_id = '99999999-8888-4777-8666-555555555555'
+    form = lambda source, expect, **operation: memories.UpdateMemoriesForm(source=source, expect=expect, operations=[operation])
+    u1 = await dreaming.eligible_user('u1')
+
+    # Built on a profile that is not there (any more): 409, nothing written.
+    for expect in ({'profile': {'scope': 'global', 'hash': dream.rows_hash(rows[:1])}}, {'rows': {'old-1': dream.content_hash('other text')}},
+                   {'rows': {'missing': '0' * 16}}, {'gone': ['old-2']}):
+        with pytest.raises(HTTPException) as conflict:
+            await memories.update_memories(request, form('dreaming', expect, action='add', id=new_id, content='x'), user=u1)
+        assert conflict.value.status_code == 409 and env.snapshot() == bench.start
+    # Built on what is there: written, with the id the dreaming run chose.
+    expect = {'profile': {'scope': 'global', 'hash': dream.rows_hash(rows)}, 'rows': {'note': dream.content_hash('prefers short answers')}, 'gone': ['nope']}
+    await memories.update_memories(request, form('dreaming', expect, action='add', id=new_id, content='x', path='profile/03-x'), user=u1)
+    assert new_id in {row[0] for row in env.snapshot()}
+    # Events of the ordinary route are what they were: one per memory.
+    assert memories.publish_event.await_args.kwargs['data']['content_preview'] == 'x'
+    # Anyone else's id on an add is ignored, as it always was (a model's tool call may carry one).
+    for source in ('tool', 'bio', None):
+        (result,) = await memories.update_memories(request, form(source, None, action='add', id='old-1', content=f'by {source}'), user=u1)
+        assert result['status'] == 'created' and result['memory']['id'] not in ('old-1', new_id)
+    assert ('old-1', 'u1', 'context', 'profile/01-基本情况', 'lives in Singapore', 5, 6) in env.snapshot()
+    assert admin.id == 'admin'
+
+
+@pytest.mark.anyio
+async def test_consolidation_is_guarded_the_same_way(bench):
+    env, vectors = bench.env, bench.vectors
+    await env.add(*[Memory(id=key, user_id='u1', type='context', path=None, content=text, meta=None, created_at=at, updated_at=at)
+                    for key, text, at in (('c1', 'likes tea', 10), ('c2', 'likes green tea', 11), ('c3', 'has a cat', 12))])
+    start = env.snapshot()
+    proposal = {'kind': 'consolidate', 'scope': 'global', 'memory_type': 'context', 'user_id': 'u1',
+                'groups': [{'ids': ['c1', 'c2'], 'content': 'likes tea, green most of all',
+                            'sources': {'c1': dream.content_hash('likes tea'), 'c2': dream.content_hash('likes green tea')}}]}
+    api = bench.api()
+    api.before = lambda: bench.edit('c2', 'likes black tea')  # between dream.py's look and the write
+    with pytest.raises(dream.StaleMemories):
+        await asyncio.to_thread(dream.apply_proposal, bench.source, api, bench.state, proposal, ARGS)
+    await bench.edit('c2', 'likes green tea')
+    assert env.snapshot() == start and bench.archives() == []
+
+    vectors.down = True  # committed, not indexed
+    with pytest.raises(dream.IndexPending):
+        await asyncio.to_thread(dream.apply_proposal, bench.source, bench.api(), bench.state, proposal, ARGS)
+    (record,) = bench.archives()
+    assert record['status'] == 'committed' and record['after'] == {'rows': {'c1': dream.content_hash('likes tea, green most of all')}, 'gone': ['c2']}
+    assert {row[0]: row[4] for row in env.snapshot() if row[0] in ('c1', 'c2', 'c3')} == {'c1': 'likes tea, green most of all', 'c3': 'has a cat'}
+    vectors.down = 0
+    await bench.rollback(record['name'])
+    assert env.snapshot() == start and bench.archives()[0]['rollback'] == 'done'
+
+
+@pytest.mark.anyio
+async def test_no_text_leaves_through_logs_or_events(bench, monkeypatch, caplog):
+    env = bench.env
+    seen = []
+
+    async def answer_from_provider(request, form_data, user):
+        seen.append(form_data)
+        return {'choices': [{'message': {'content': 'PROFILE-TEXT-FROM-MODEL'}}], 'usage': {'prompt_tokens': 3, 'completion_tokens': 2}}
+
+    monkeypatch.setattr(provider, 'generate_chat_completion', answer_from_provider)
+    for name in ('generate_chat_completion', 'dispatch_chat_completion'):
+        monkeypatch.setattr(chat_utils, name, AsyncMock(side_effect=AssertionError('not through the dispatcher')))
+    logged = MagicMock()
+    monkeypatch.setattr(memories, 'log_model_usage', logged)
+    caplog.set_level('DEBUG')
+    token = env.service.issue(profile_task('u1'))
+    form = memories.DreamTaskCompletionForm(model='digest-model', purpose='digest', messages=[{'role': 'user', 'content': 'CONVERSATION-TEXT-OF-U1'}])
+    await memories.dream_task_completion(call(env.service, token), form)
+    assert seen[0]['messages'][0]['content'] == 'CONVERSATION-TEXT-OF-U1'
+    assert logged.call_args.args[1].id == 'u1' and logged.call_args.kwargs == {'task': 'dreaming'}  # usage: numbers, under the account
+
+    await bench.apply(bench.api(), 'PROFILE-TEXT-FROM-MODEL about u1')
+    (record,) = bench.archives()
+    await bench.rollback(record['name'])
+    events = memories.publish_event.await_args_list
+    assert [event.kwargs['data'] for event in events] == [
+        {'source': 'dreaming', 'created': 1, 'updated': 0, 'deleted': 2},
+        {'source': 'dreaming', 'operation': 'rollback', 'restored': 2, 'deleted': 1},
+        {'count': 3, 'reindex': True},
+    ]
+    assert all(event.kwargs['subject_id'] == 'u1' and event.kwargs['subject_type'] == 'user' for event in events)
+    # The application's own loggers, at debug level. (The SQLite driver's debug log prints every
+    # statement of every request with its values; that is not this path's doing and not checked here.)
+    written = '\n'.join(record.getMessage() for record in caplog.records if not record.name.startswith('aiosqlite'))
+    assert any(record.name.startswith('aiosqlite') for record in caplog.records)  # debug logging was on
+    for text in ('CONVERSATION-TEXT', 'PROFILE-TEXT', 'lives in Singapore', '基本情况', '节1'):
+        assert text not in written and text not in repr(events), text
