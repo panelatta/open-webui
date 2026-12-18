@@ -1548,6 +1548,13 @@ async def compact_chat_by_id(
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if not chat:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
+    if is_collaborative(chat.meta):
+        # Fork: this reads the stored history on a path of its own; a copy's context is compacted only
+        # on the way to the model, from the view its readers have.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Compacting by hand is not available in a conversation others can reply in.',
+        )
 
     if await has_active_tasks(request.app.state.redis, id):
         raise HTTPException(
@@ -2543,7 +2550,8 @@ async def create_collaborative_copy(
         try:
             await AccessGrants.set_access_grants('shared_chat', copy_id, [])
             await SharedChats.delete_by_chat_id(copy_id)
-            await Chats.delete_chat_by_id(copy_id)
+            if not await Chats.delete_chat_by_id(copy_id):
+                log.error('The unshared collaborative copy %s was not removed', copy_id)
         except Exception:
             log.exception('Could not remove the unshared collaborative copy %s', copy_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())

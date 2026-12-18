@@ -3525,6 +3525,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         # Saved chats send only the system prompt; route on the stored conversation.
         if is_saved_chat_id(metadata.get('chat_id')) and metadata.get('user_message_id'):
             db_messages = await load_messages_from_db(metadata['chat_id'], metadata['user_message_id'])
+            if db_messages and not private_context:
+                db_messages = [replay_safe_message(message, SHARED_CHAT_TOOL_NAMES) for message in db_messages]
             if db_messages:
                 routing_form_data = {**form_data, 'messages': db_messages}
         selected_model_id, strategy = await resolve_router_model(model['id'], routing_form_data, user)
@@ -3585,6 +3587,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     ):
                         return form_data, metadata, [], True
                     assistant_message = {k: v for k, v in assistant_message.items() if k in MESSAGE_REPLAY_KEYS}
+                    if not private_context:
+                        # Fork: also the object a paused tool call is resumed from, not only the replayed copy.
+                        assistant_message = replay_safe_message(assistant_message, SHARED_CHAT_TOOL_NAMES)
                     db_messages.append(assistant_message)
                     output = assistant_message.get('output')
                     output = output if isinstance(output, list) else []
@@ -4010,7 +4015,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         db_skill_ids = [sid for sid in skill_ids if not is_machine_ref(sid)]
         machine_skill_ids = [sid for sid in skill_ids if is_machine_ref(sid)]
 
-        if use_builtin_tools and model_builtin_tools.get('skills', True):
+        # Fork: in a conversation others take turns in, only the skills the model itself is configured
+        # with (skill_ids holds nothing else there), never everything the caller has access to.
+        if private_context and use_builtin_tools and model_builtin_tools.get('skills', True):
             accessible_skills = {s.id: s for s in await SkillsModel.get_skills(user_id=user.id)}
             db_skill_ids = sorted(accessible_skills)
         else:

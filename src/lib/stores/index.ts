@@ -491,6 +491,7 @@ type Config = {
 		enable_tool_permissions?: boolean;
 		enable_tool_permissions_auto?: boolean;
 		enable_community_sharing: boolean;
+		enable_chat_collaboration?: boolean;
 		enable_memories: boolean;
 		enable_notes?: boolean;
 		enable_comments?: boolean;

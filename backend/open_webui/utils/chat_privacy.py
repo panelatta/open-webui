@@ -293,18 +293,34 @@ def shareable_chat(chat, keep_calls: frozenset = frozenset()) -> dict:
     return result
 
 
+# What of a stored reply's output may be sent on to another participant's model, besides the calls named in
+# `keep_calls`: the reply's own text and reasoning, searches of the open web, generated pictures, and the
+# checkpoint a context compaction leaves (its summary is made from this same safe view).
+_REPLAY_ITEM_TYPES = frozenset(
+    {'message', 'reasoning', 'web_search_call', 'image_generation_call', 'open_webui:context_compaction'}
+)
+
+
 def replay_safe_message(message, keep_calls: frozenset = frozenset()):
     """A stored message as it may be sent to the model of whoever takes the next turn in a conversation
     that is not theirs alone. Unlike the projection for readers this keeps the stored items whole (the
-    provider needs them as they were), and only leaves out what must not travel: hidden items, the calls
-    and results of every tool not named in `keep_calls`, tool blocks and memory contexts in the plain
-    text, and the summary of earlier context.
+    provider needs them as they were), and only leaves out what must not travel: hidden items, every
+    output item whose type is not named above, the calls and results of every tool not named in
+    `keep_calls`, and tool blocks and memory contexts in the text.
     """
     if not isinstance(message, dict):
         return message
-    safe = {key: value for key, value in message.items() if key not in ('contextSummary', 'context_summary')}
-    if isinstance(message.get('content'), str):
-        safe['content'] = shareable_text(message['content'])
+    safe = dict(message)
+    content = message.get('content')
+    if isinstance(content, str):
+        safe['content'] = shareable_text(content)
+    elif isinstance(content, list):
+        safe['content'] = [
+            {**part, 'text': shareable_text(part['text'])}
+            if isinstance(part, dict) and isinstance(part.get('text'), str)
+            else part
+            for part in content
+        ]
     if isinstance(message.get('output'), list):
         kept_calls = _kept_call_ids(message['output'], keep_calls)
         safe['output'] = [
@@ -312,7 +328,11 @@ def replay_safe_message(message, keep_calls: frozenset = frozenset()):
             for item in message['output']
             if isinstance(item, dict)
             and not item.get('hidden')
-            and (item.get('type') not in ('function_call', 'function_call_output') or item.get('call_id') in kept_calls)
+            and (
+                item.get('call_id') in kept_calls
+                if item.get('type') in ('function_call', 'function_call_output')
+                else item.get('type') in _REPLAY_ITEM_TYPES
+            )
         ]
     return safe
 
