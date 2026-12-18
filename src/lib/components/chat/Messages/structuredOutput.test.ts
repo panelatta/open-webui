@@ -92,6 +92,23 @@ describe('pictures in a reply', () => {
 		expect([...getOutputImageFileIds([picture('a'), drawing, text('t', 'x')])]).toEqual(['file-a']);
 		expect(getOutputImageFileIds(null).size).toBe(0);
 	});
+
+	it('gives each picture its request, in the order drawn, and an id of its own', () => {
+		const output = [
+			{ ...picture('a'), revised_prompt: ' Remove a leg ' },
+			thinking('1'),
+			{ ...picture('b'), id: 'a', revised_prompt: 'Add a leg' },
+			{ ...picture('c'), revised_prompt: null }
+		];
+		const items = buildOutputDisplayItems(output);
+		const images = items.flatMap((item) => (item.type === 'images' ? item.images : []));
+		expect(images.map((image) => image.prompt)).toEqual(['Remove a leg', 'Add a leg', '']);
+		const ids = (...names: string[]) =>
+			buildOutputDisplayItems(names.map(picture)).flatMap((item) =>
+				item.type === 'images' ? item.images.map((image) => image.id) : []
+			);
+		expect(new Set(ids('a', 'a-2', 'a', 'a')).size).toBe(4);
+	});
 });
 
 describe('citation markers', () => {

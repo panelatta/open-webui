@@ -92,6 +92,7 @@
 	export let topPadding = false;
 	export let allowEmbeds = false;
 	export let allowToolApproval = false;
+	export let showDrawingSteps = false;
 
 	export let onSave = (e) => {};
 	export let onSourceClick = (e) => {};
@@ -286,6 +287,7 @@
 			{done}
 			{allowEmbeds}
 			{allowToolApproval}
+			{showDrawingSteps}
 			{editCodeBlock}
 			{topPadding}
 			{sourceIds}

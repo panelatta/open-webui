@@ -56,6 +56,14 @@ export type OutputDetailToken = {
 	};
 };
 
+export type OutputImage = {
+	id: string;
+	/** Without a src, the picture is still being drawn. */
+	src: string | null;
+	/** What the model asked the drawing tool for. */
+	prompt: string;
+};
+
 export type OutputDisplayItem =
 	| { type: 'visualization'; id: string; call: OutputItem; result?: OutputItem }
 	| {
@@ -66,8 +74,7 @@ export type OutputDisplayItem =
 	| {
 			type: 'images';
 			id: string;
-			/** Without a src, the picture is still being drawn. */
-			images: { id: string; src: string | null }[];
+			images: OutputImage[];
 	  }
 	| {
 			type: 'detail_single';
@@ -423,7 +430,8 @@ export function buildOutputDisplayItems(
 ): OutputDisplayItem[] {
 	const displayItems: OutputDisplayItem[] = [];
 	const currentDetailTokens: OutputDetailToken[] = [];
-	const currentImages: { id: string; src: string | null }[] = [];
+	const currentImages: OutputImage[] = [];
+	const imageIds = new Set<string>();
 	const toolOutputByCallId: Record<string, OutputItem> = {};
 	const toolCallByCallId: Record<string, OutputItem> = {};
 
@@ -555,7 +563,13 @@ export function buildOutputDisplayItems(
 		if (item.type === 'image_generation_call') {
 			const src = getImageSrc(item);
 			if (src || (running && !isDoneStatus(item.status))) {
-				currentImages.push({ id: item.id ?? `image-${index}`, src });
+				let id = item.id ?? `image-${index}`;
+				while (imageIds.has(id)) {
+					id += `-${index}`;
+				}
+				imageIds.add(id);
+				const prompt = typeof item.revised_prompt === 'string' ? item.revised_prompt.trim() : '';
+				currentImages.push({ id, src, prompt });
 			}
 			return;
 		}

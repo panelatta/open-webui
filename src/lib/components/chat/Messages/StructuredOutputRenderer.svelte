@@ -10,6 +10,7 @@
 	import { settings } from '$lib/stores';
 	import { toast } from 'svelte-sonner';
 
+	import ImagePrompt from './ImagePrompt.svelte';
 	import Markdown from './Markdown.svelte';
 	import ConsecutiveDetailsGroup from './Markdown/ConsecutiveDetailsGroup.svelte';
 	import ContextCompactionLabel from './ContextCompactionLabel.svelte';
@@ -35,6 +36,9 @@
 	export let topPadding = false;
 	export let allowEmbeds = false;
 	export let allowToolApproval: boolean = false;
+	/** Show the request the model sent to the drawing tool above each picture. Only in the owner's
+	 * view: requests can repeat private context that the pictures do not show. */
+	export let showDrawingSteps = false;
 	export let sourceIds: string[] = [];
 	export let formatMessageContent: (content: string) => string = (content) => content;
 	export let onSave: any = () => {};
@@ -152,8 +156,12 @@
 			class="my-1 w-full flex overflow-x-auto gap-2 flex-wrap"
 			dir={$settings?.chatDirection ?? 'auto'}
 		>
-			{#each displayItem.images as image}
-				<div>
+			{#each displayItem.images as image (image.id)}
+				{@const prompt = showDrawingSteps ? image.prompt : ''}
+				<div class={prompt ? 'w-full mb-2' : ''}>
+					{#if prompt}
+						<ImagePrompt text={prompt} />
+					{/if}
 					{#if image.src}
 						<Image src={image.src} alt={$i18n.t('Generated Image')} thumbnail />
 					{:else}

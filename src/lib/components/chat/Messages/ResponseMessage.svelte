@@ -1034,6 +1034,8 @@
 									allowEmbeds={!readOnly}
 									allowToolApproval={allowToolApproval &&
 										(!message.user_id || message.user_id === $user?.id)}
+									showDrawingSteps={!readOnly &&
+										(!message.user_id || message.user_id === $user?.id)}
 									{model}
 									onTaskClick={async (e) => {
 										console.log(e);

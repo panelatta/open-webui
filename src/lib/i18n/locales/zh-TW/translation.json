@@ -1859,6 +1859,7 @@
 	"Image Max Compression Size height": "圖片最大壓縮高度",
 	"Image Max Compression Size width": "圖片最大壓縮寬度",
 	"Image model": "",
+	"Image prompt": "繪圖要求",
 	"Image Size": "",
 	"Image unavailable": "無法取得圖片",
 	"Image, resources, network, and environment variables. Unset values use the server defaults.": "",
